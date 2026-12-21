@@ -252,13 +252,42 @@ width of each decoded health value.
 **Unknown:** runtime threshold comparison, the initial visibility of
 single-state parts, the meaning and timing of whole-building collapse,
 part-link propagation, spawned physics, effect timing, and Xbox 360
-equivalence. The warehouse stores `DestroyRuinPartPercentage = 75` and
+equivalence. The importer treats single-state parts as intact. The warehouse
+stores `DestroyRuinPartPercentage = 75` and
 `ManyPartsDestroyedPercentage = 80`, but their runtime semantics are not
 established. Effects referenced by a health state corroborate a relationship
 between damage and effects; they do not prove that particles conceal a
-transition. The current whole-map importer does not select building health
-states, and standalone composite imports do not interpret this building DBX
+transition. Standalone composite imports do not interpret this building DBX
 graph. These previews are not an exporter-safe destruction specification.
+
+### Default map state
+
+**Implemented:** complete-map import shows each placement in its intact
+state. For the blueprint entity's `Components[]`, including nested components,
+the highest `Health` state is intact. A `MeshName` used only by lower states
+is matched case-insensitively to the ordered LOD0 mesh-set part names, and the
+triangles with that part ID are left out of the shared map mesh. This applies
+to any composite placement with health states, not only buildings.
+
+Compact model groups have no component graph in the sampled levels. For a
+grouped `<Object>_Mesh`, the importer reads the sibling blueprint
+`<Object>.dbx` and uses its health states only when exactly one entity there
+has the same `Mesh` reference. Otherwise the grouped object keeps every part.
+All 947 grouped composite placements in `MP_001` and 1,005 in `MP_006` had one
+such entity.
+
+| PC level | Mesh variants with damaged parts | Direct + grouped placements | Their LOD0 triangles before | After |
+|---|---:|---:|---:|---:|
+| `MP_001` | 22 | 209 + 413 | 798,921 | 431,639 |
+| `MP_006` | 40 | 272 + 288 | 719,739 | 454,421 |
+
+Every damaged part name matched a mesh-set part in both levels. A name that
+does not match is kept visible and reported as
+`destroyed_part_names_unmatched`. The hidden names are stored on the mesh as
+`bc2_hidden_destroyed_parts`. The geometry is **omitted**, not hidden in
+Blender, so reimport with **Composite Visibility** set to **Show All Imported
+Parts** to get it back. The same rule runs for BF1943 maps but has not been
+checked on BF1943 media.
 
 ## Required PC archives
 

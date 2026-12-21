@@ -51,11 +51,14 @@ from bc2_frostbite_importer.core.level import (
     xbox360_level_archive_paths,
 )
 from bc2_frostbite_importer.core.mesh import (
+    MeshAsset,
+    MeshSubset,
     _position_format,
     parse_composite_lod_part_names,
     parse_composite_lod_parts,
     parse_meshdata,
     parse_watermesh,
+    remove_mesh_parts,
     split_mesh_subset_by_parts,
 )
 from bc2_frostbite_importer.core.records import ArchiveDescriptor
@@ -1383,6 +1386,72 @@ class MeshTests(unittest.TestCase):
             (((42, 1.0),), ((9, 1.0),), ((89, 1.0),)),
         )
 
+    def test_eight_influences_use_two_index_then_two_weight_blocks(self):
+        stride = 64
+        metadata = bytearray(struct.pack("<IHB", 1, 0, 1))
+        metadata.extend(b"mask\0")
+        metadata.extend(
+            struct.pack("<IIIIBBBBH", 1, 3, 0, 0, stride, 3, 8, 6, 6)
+        )
+        metadata.extend(struct.pack("<6H", 10, 11, 12, 13, 14, 15))
+        vertices = bytearray()
+        for position, uv in (
+            ((0.0, 0.0, 0.0), (0.0, 0.0)),
+            ((1.0, 0.0, 0.0), (1.0, 0.0)),
+            ((0.0, 1.0, 0.0), (0.0, 1.0)),
+        ):
+            vertex = bytearray(stride)
+            struct.pack_into("<eee", vertex, 0, *position)
+            vertex[8:16] = bytes((1, 0, 0, 0, 5, 0, 0, 0))
+            vertex[16:24] = bytes((192, 0, 0, 0, 64, 0, 0, 0))
+            struct.pack_into("<4e", vertex, 24, 0.0, 0.0, 1.0, 1.0)
+            struct.pack_into("<ee", vertex, 32, *uv)
+            vertices.extend(vertex)
+        indices = struct.pack("<3H", 0, 1, 2)
+        metadata.extend(struct.pack("<III", len(vertices), len(indices), 0))
+        subset = parse_meshdata(
+            bytes(metadata + vertices + indices), "pc"
+        ).subsets[0]
+        self.assertEqual(
+            subset.influences, (((11, 0.75), (15, 0.25)),) * 3
+        )
+        # Neither the weights at 16-23 nor the normal at 24 may become UVs.
+        self.assertEqual(subset.uv_offsets[0], 32)
+        self.assertEqual(subset.uvs, ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)))
+
+    def test_remove_mesh_parts_compacts_and_keeps_subset_order(self):
+        def subset(name, parts):
+            count = len(parts) * 3
+            return MeshSubset(
+                name=name,
+                positions=tuple((float(i), 0.0, 0.0) for i in range(count)),
+                faces=tuple(
+                    (i * 3, i * 3 + 1, i * 3 + 2) for i in range(len(parts))
+                ),
+                uvs=tuple((float(i), 0.0) for i in range(count)),
+                influences=tuple(() for _ in range(count)),
+                vertex_stride=48,
+                part_indices=tuple(p for p in parts for _ in range(3)),
+            )
+
+        asset = MeshAsset(
+            mesh_type=2,
+            endian="<",
+            subsets=(subset("Wall", (0, 1, 2)), subset("Debris", (1,))),
+        )
+        result = remove_mesh_parts(asset, (1,))
+        self.assertEqual(
+            [item.name for item in result.subsets], ["Wall", "Debris"]
+        )
+        wall, debris = result.subsets
+        self.assertEqual(wall.faces, ((0, 1, 2), (3, 4, 5)))
+        self.assertEqual(wall.part_indices, (0, 0, 0, 2, 2, 2))
+        self.assertEqual(
+            [value[0] for value in wall.uvs], [0.0, 1.0, 2.0, 6.0, 7.0, 8.0]
+        )
+        self.assertEqual((debris.faces, debris.positions), ((), ()))
+        self.assertEqual(remove_mesh_parts(asset, ()), asset)
+
     def test_composite_palette_does_not_select_skinned_layout(self):
         for stride in (48, 64):
             with self.subTest(stride=stride):
@@ -2305,6 +2374,67 @@ class TextureTests(unittest.TestCase):
         dds = create_luminance_dds(2, 2, b"\x00\x01\x02\x03")
         self.assertEqual(dds[:4], b"DDS ")
         self.assertEqual(dds[128:], b"\x00\x01\x02\x03")
+
+    @staticmethod
+    def _pc_texture(format_code, size, mip_sizes, payload, flag=0):
+        header = bytearray(92)
+        struct.pack_into("<I", header, 4, flag)
+        struct.pack_into("<I", header, 8, format_code)
+        struct.pack_into("<II", header, 16, size, size)
+        struct.pack_into("<I", header, 28, len(mip_sizes))
+        struct.pack_into(f"<{len(mip_sizes)}I", header, 32, *mip_sizes)
+        return bytes(header) + payload
+
+    def test_pc_format_13_is_rgba16f_with_exr_for_blender(self):
+        pixels = [
+            (0.25, 0.5, 2.0, 1.0),
+            (1.0, 0.0, 0.0, 0.5),
+            (0.0, 1.0, 0.0, 0.25),
+            (8.0, 4.0, 2.0, 0.0),
+        ]
+        payload = b"".join(struct.pack("<4e", *pixel) for pixel in pixels)
+        converted = convert_texture(
+            self._pc_texture(13, 2, [32], payload), "pc"
+        )
+        self.assertEqual(converted.format_name, "RGBA16F")
+        self.assertEqual(struct.unpack_from("<I", converted.dds, 84)[0], 113)
+        self.assertEqual(converted.dds[128:], payload)
+        self.assertEqual(converted.image_extension, ".exr")
+        exr = converted.image_data
+        self.assertEqual(struct.unpack_from("<I", exr)[0], 20000630)
+        # Two rows: offset table, then y, byte count and planar A, B, G, R.
+        table = len(exr) - 2 * (8 + 16) - 2 * 8
+        for y, offset in enumerate(struct.unpack_from("<2Q", exr, table)):
+            self.assertEqual(struct.unpack_from("<iI", exr, offset), (y, 16))
+            planes = struct.unpack_from("<8e", exr, offset + 8)
+            row = pixels[y * 2 : y * 2 + 2]
+            self.assertEqual(
+                planes,
+                tuple(pixel[c] for c in (3, 2, 1, 0) for pixel in row),
+            )
+
+    def test_format_13_is_rejected_on_unverified_xbox(self):
+        header = bytearray(92)
+        struct.pack_into(">I", header, 8, 13)
+        struct.pack_into(">II", header, 16, 4, 4)
+        struct.pack_into(">I", header, 28, 1)
+        with self.assertRaisesRegex(CorruptDataError, "only verified for PC"):
+            convert_texture(bytes(header) + b"\0" * 128, "xbox360")
+
+    def test_pc_cube_map_header_marks_all_faces(self):
+        payload = bytes(range(48))
+        cube = convert_texture(
+            self._pc_texture(0, 4, [8], payload, flag=1), "pc"
+        )
+        self.assertEqual(cube.face_count, 6)
+        self.assertEqual(struct.unpack_from("<I", cube.dds, 112)[0], 0xFE00)
+        self.assertEqual(cube.dds[128:], payload)
+        # Without six complete faces the resource stays an ordinary texture.
+        flat = convert_texture(
+            self._pc_texture(0, 4, [8], payload[:8], flag=1), "pc"
+        )
+        self.assertEqual(flat.face_count, 1)
+        self.assertEqual(struct.unpack_from("<I", flat.dds, 112)[0], 0)
 
     def test_xbox_luminance_texture_is_untiled(self):
         width = height = 64
@@ -3539,6 +3669,77 @@ class LevelTests(unittest.TestCase):
             )
         )
 
+    def test_blueprint_reports_only_lower_health_parts(self):
+        def state(guid, health, mesh_name):
+            return element(
+                "instance",
+                element("field", value=str(health), name="Health"),
+                element("field", value=mesh_name, name="MeshName"),
+                guid=guid,
+            )
+
+        def references(name, *guids):
+            return element(
+                "array",
+                *(element("item", ref=guid) for guid in guids),
+                name=name,
+            )
+
+        document = DbxDocument(
+            element(
+                "partition",
+                element(
+                    "instance",
+                    element("field", name="Object", ref="ENTITY"),
+                    guid="BLUEPRINT",
+                ),
+                element(
+                    "instance",
+                    element("field", name="Mesh", ref="Objects/T/Mesh/M"),
+                    references("Components", "ROOF", "RUIN", "SHARED"),
+                    guid="ENTITY",
+                    type="GameSharedResources.StaticModelEntityData",
+                ),
+                element(
+                    "instance",
+                    # Listed lowest first: order must not matter.
+                    references("HealthStates", "R0", "R100"),
+                    references("Components", "NESTED"),
+                    guid="ROOF",
+                ),
+                element(
+                    "instance", references("HealthStates", "ONLY"), guid="RUIN"
+                ),
+                element(
+                    "instance",
+                    references("HealthStates", "S1", "S0"),
+                    guid="SHARED",
+                ),
+                element(
+                    "instance",
+                    references("HealthStates", "N1", "N0"),
+                    guid="NESTED",
+                ),
+                state("R100", 100, "Roof"),
+                state("R0", 0, "Roof_dest"),
+                state("ONLY", 0, "ruin"),
+                state("S1", 1, "Pillar"),
+                state("S0", 0, "Roof"),
+                state("N1", 1, ""),
+                state("N0", 0, "Beam_dest"),
+                guid="PARTITION",
+            )
+        )
+        resolver = LevelResolver(SimpleNamespace(), "TEST")
+        with mock.patch.object(
+            resolver, "_document", return_value=document
+        ):
+            blueprint = resolver._blueprint("Objects/T/T/BLUEPRINT")
+        # "Roof" is intact elsewhere and "ruin" has no other state.
+        self.assertEqual(
+            blueprint.destroyed_parts, ("beam_dest", "roof_dest")
+        )
+
     def _group_documents(self, second_spawn: int = 9):
         mesh_reference = "Objects/Test/Mesh/GUID"
         group = element(
@@ -3642,6 +3843,65 @@ class LevelTests(unittest.TestCase):
             ["Physics/Test/A", "Physics/Test/B"],
         )
         self.assertEqual(placements[1].transform.translation, (4.0, 5.0, 6.0))
+
+    def test_grouped_mesh_uses_matching_sibling_blueprint_states(self):
+        def references(name, *guids):
+            return element(
+                "array",
+                *(element("item", ref=guid) for guid in guids),
+                name=name,
+            )
+
+        def state(guid, health, mesh_name):
+            return element(
+                "instance",
+                element("field", value=health, name="Health"),
+                element("field", value=mesh_name, name="MeshName"),
+                guid=guid,
+            )
+
+        def entity(guid):
+            return element(
+                "instance",
+                element("field", name="Mesh", ref="Objects/T/Wall_Mesh/M"),
+                references("Components", "PART"),
+                guid=guid,
+            )
+
+        part = element(
+            "instance", references("HealthStates", "HI", "LO"), guid="PART"
+        )
+        states = (state("HI", "100", "wall"), state("LO", "0", "wall_dest"))
+        for entities, reference, expected in (
+            (("A",), "objects/t/wall_mesh/m", ("wall_dest",)),
+            # Another mesh, or an ambiguous owner, must not be guessed.
+            (("A",), "Objects/T/Wall_Mesh/OTHER", ()),
+            (("A", "B"), "Objects/T/Wall_Mesh/M", ()),
+            (("A",), "Objects/T/Wall/M", ()),
+        ):
+            with self.subTest(entities=entities, reference=reference):
+                document = DbxDocument(
+                    element(
+                        "partition",
+                        *(entity(guid) for guid in entities),
+                        part,
+                        *states,
+                        guid="PARTITION",
+                    )
+                )
+                resolver = LevelResolver(
+                    SimpleNamespace(
+                        catalog=SimpleNamespace(find_asset=lambda *_: {"id": 1})
+                    ),
+                    "TEST",
+                )
+                with mock.patch.object(
+                    resolver, "_document", return_value=document
+                ):
+                    self.assertEqual(
+                        resolver._grouped_mesh_destroyed_parts(reference),
+                        expected,
+                    )
 
     def test_group_enumeration_mismatch_is_rejected(self):
         level, group, havok = self._group_documents(second_spawn=8)

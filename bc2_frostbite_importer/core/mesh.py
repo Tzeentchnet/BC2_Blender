@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 
 from .errors import CorruptDataError
 
@@ -290,6 +290,28 @@ def _uv_non_degenerate_ratio(
     return non_degenerate / len(sampled)
 
 
+def _is_unit_half_vector(
+    data: bytes,
+    start: int,
+    count: int,
+    stride: int,
+    offset: int,
+    endian: str,
+) -> bool:
+    """Whether at least 90% of sampled half3 values have unit length."""
+    if offset + 6 > stride:
+        return False
+    step = max(1, count // 256)
+    samples = range(0, count, step)
+    unit = 0
+    for vertex in samples:
+        vector = struct.unpack_from(
+            endian + "3e", data, start + vertex * stride + offset
+        )
+        unit += abs(math.hypot(*vector) - 1.0) < 0.03
+    return unit >= 0.9 * len(samples)
+
+
 def _detect_uv_offset(
     data: bytes,
     start: int,
@@ -297,6 +319,7 @@ def _detect_uv_offset(
     stride: int,
     endian: str,
     faces: tuple[tuple[int, int, int], ...] = (),
+    first_offset: int = 16,
 ) -> int | None:
     preferred_by_stride = {
         20: 16,
@@ -316,7 +339,18 @@ def _detect_uv_offset(
     sample_count = min(count, 64)
     best: tuple[float, int] | None = None
     step = 4 if faces else 2
-    for offset in range(16, stride - 3, step):
+    vector_bytes = set()
+    if first_offset > 16:
+        # Skinned layouts with two skin blocks put half4 normals and tangents
+        # next to the UVs, and curved surfaces give those UV-like area too.
+        for offset in range(first_offset, stride - 7, 4):
+            if offset not in vector_bytes and _is_unit_half_vector(
+                data, start, count, stride, offset, endian
+            ):
+                vector_bytes.update((offset, offset + 4))
+    for offset in range(first_offset, stride - 3, step):
+        if offset in vector_bytes:
+            continue
         values = []
         for index in range(sample_count):
             value = _decode_half_pair(
@@ -598,6 +632,11 @@ def _pc_composite_uv_offsets(
     return tuple(ordered[:6])
 
 
+def _influence_field_width(mesh_type: int, bones_per_vertex: int) -> int:
+    """Byte width of one skin field; >4 influences store two 4-byte blocks."""
+    return 8 if mesh_type == 1 and bones_per_vertex > 4 else 4
+
+
 def _read_influences(
     data: bytes,
     vertex_offset: int,
@@ -611,18 +650,24 @@ def _read_influences(
     if not palette:
         return tuple(() for _ in range(vertex_count))
     index_offset = 12 if position_encoding == "FLOAT" else 8
-    weight_offset = index_offset + 4
+    # Both index blocks precede both weight blocks.
+    field_width = _influence_field_width(mesh_type, bones_per_vertex)
+    weight_offset = index_offset + field_width
     if (
         mesh_type != 1
         or bones_per_vertex <= 0
-        or stride < weight_offset + 4
+        or stride < weight_offset + field_width
     ):
         return tuple(((palette[0], 1.0),) for _ in range(vertex_count))
     result = []
     for index in range(vertex_count):
         start = vertex_offset + index * stride
-        indices = data[start + index_offset : start + index_offset + 4]
-        weights = data[start + weight_offset : start + weight_offset + 4]
+        indices = data[
+            start + index_offset : start + index_offset + field_width
+        ]
+        weights = data[
+            start + weight_offset : start + weight_offset + field_width
+        ]
         if bones_per_vertex <= 1:
             palette_index = indices[0]
             if palette_index >= len(palette):
@@ -917,7 +962,15 @@ def parse_meshdata(
         declaration_part_offset = declaration_part_offsets.get(header)
         explicit_uv_offsets = ()
         uv_source = "none"
-        if endian == "<":
+        # The declared skinned offsets only hold for one 4-byte skin block.
+        # With two, bytes 16-23 are weights, so UVs are searched after them.
+        extended_skin = (
+            mesh_type == 1
+            and bool(header.palette)
+            and header.bones_per_vertex > 4
+        )
+        require_uv_topology = endian == ">" or extended_skin
+        if endian == "<" and not extended_skin:
             explicit_uv_offsets = _pc_skinned_uv_offsets(
                 mesh_type,
                 header.stride,
@@ -1020,7 +1073,12 @@ def parse_meshdata(
                 header.vertex_count,
                 header.stride,
                 endian,
-                faces if endian == ">" else (),
+                faces if require_uv_topology else (),
+                first_offset=(
+                    (12 if encoding == "FLOAT" else 8) + 16
+                    if extended_skin
+                    else 16
+                ),
             )
         if not explicit_uv_offsets and uv_offset is None:
             uvs = tuple((0.0, 0.0) for _ in range(header.vertex_count))
@@ -1054,7 +1112,7 @@ def parse_meshdata(
                 else None
             ) or ()
             if (
-                endian == ">"
+                require_uv_topology
                 and secondary_uvs
                 and (
                     _uv_non_degenerate_ratio(
@@ -1153,6 +1211,73 @@ def parse_meshdata(
     return MeshAsset(mesh_type=mesh_type, endian=endian, subsets=tuple(subsets))
 
 
+def _subset_with_faces(
+    subset: MeshSubset,
+    faces: list[tuple[int, int, int]],
+) -> MeshSubset:
+    """Copy a subset with only these faces and the vertices they use."""
+    source_indices = []
+    remap = {}
+    remapped_faces = []
+    for face in faces:
+        remapped = []
+        for source_index in face:
+            target_index = remap.get(source_index)
+            if target_index is None:
+                target_index = len(source_indices)
+                remap[source_index] = target_index
+                source_indices.append(source_index)
+            remapped.append(target_index)
+        remapped_faces.append(tuple(remapped))
+
+    def project(values):
+        return (
+            tuple(values[index] for index in source_indices)
+            if values
+            else ()
+        )
+
+    return replace(
+        subset,
+        positions=project(subset.positions),
+        faces=tuple(remapped_faces),
+        uvs=project(subset.uvs),
+        influences=project(subset.influences),
+        secondary_uvs=project(subset.secondary_uvs),
+        additional_uvs=tuple(
+            project(channel) for channel in subset.additional_uvs
+        ),
+        part_indices=project(subset.part_indices),
+    )
+
+
+def remove_mesh_parts(
+    asset: MeshAsset,
+    part_indices: Iterable[int],
+) -> MeshAsset:
+    """Drop faces owned by the given parts, keeping every subset in place.
+
+    Subset order and count stay unchanged so surface assignments still line
+    up, even when a subset loses all of its faces. A face whose vertices do
+    not all belong to removed parts is kept.
+    """
+    removed = frozenset(part_indices)
+    subsets = []
+    for subset in asset.subsets:
+        if subset.part_indices and removed:
+            faces = [
+                face
+                for face in subset.faces
+                if not all(
+                    subset.part_indices[index] in removed for index in face
+                )
+            ]
+            if len(faces) != len(subset.faces):
+                subset = _subset_with_faces(subset, faces)
+        subsets.append(subset)
+    return replace(asset, subsets=tuple(subsets))
+
+
 def split_mesh_subset_by_parts(
     subset: MeshSubset,
 ) -> tuple[tuple[int, MeshSubset], ...]:
@@ -1173,53 +1298,10 @@ def split_mesh_subset_by_parts(
         part_index = next(iter(part_values))
         grouped_faces.setdefault(part_index, []).append(face)
 
-    result = []
-    for part_index, faces in grouped_faces.items():
-        source_indices = []
-        remap = {}
-        remapped_faces = []
-        for face in faces:
-            remapped = []
-            for source_index in face:
-                target_index = remap.get(source_index)
-                if target_index is None:
-                    target_index = len(source_indices)
-                    remap[source_index] = target_index
-                    source_indices.append(source_index)
-                remapped.append(target_index)
-            remapped_faces.append(tuple(remapped))
-
-        def project(values):
-            return (
-                tuple(values[index] for index in source_indices)
-                if values
-                else ()
-            )
-
-        result.append(
-            (
-                part_index,
-                MeshSubset(
-                    name=subset.name,
-                    positions=project(subset.positions),
-                    faces=tuple(remapped_faces),
-                    uvs=project(subset.uvs),
-                    influences=project(subset.influences),
-                    vertex_stride=subset.vertex_stride,
-                    secondary_uvs=project(subset.secondary_uvs),
-                    uv_offsets=subset.uv_offsets,
-                    additional_uvs=tuple(
-                        project(channel)
-                        for channel in subset.additional_uvs
-                    ),
-                    palette=subset.palette,
-                    part_indices=(part_index,) * len(source_indices),
-                    part_index_offset=subset.part_index_offset,
-                    uv_source=subset.uv_source,
-                ),
-            )
-        )
-    return tuple(result)
+    return tuple(
+        (part_index, _subset_with_faces(subset, faces))
+        for part_index, faces in grouped_faces.items()
+    )
 
 
 def _composite_part_payload(

@@ -138,7 +138,9 @@ Material mode controls dependency work:
 Directly importing a selected texture still creates an Image in every mode.
 **Composite Visibility** can preserve the verified default-state hiding rules
 or show every imported part while retaining the original state metadata. It
-does not implement runtime destruction-state selection.
+does not implement runtime destruction-state selection. For complete maps, the
+default leaves out the geometry that objects only show once damaged; choose
+**Show All Imported Parts** before importing to include it.
 
 For a complete PC character, select its high-level soldier `.dbx` rather than
 an individual mesh set. The importer follows `Meshes3p`, creates one shared
@@ -523,9 +525,9 @@ scoped derivatives and may likewise be deleted when Blender is closed.
   blend arithmetic are not decoded. Water geometry is complete; its Blender
   material remains an explicit approximation.
 - Effects, game logic, collision, destruction states, audio, lights, weather,
-  and animation are not reconstructed by the static map importer. It does not
-  select destructible-building health-state meshes; standalone composite
-  imports do not interpret the building's part graph. See the
+  and animation are not reconstructed by the static map importer. Objects are
+  imported intact; other health states cannot be selected, and standalone
+  composite imports do not interpret the building's part graph. See the
   [PC building destruction research](formats/levels-and-maps.md#research-pc-building-destruction-assemblies).
 - Deleted Frostbite archive entries are intentionally omitted from the asset browser.
 - Writing modified resources, rebuilding `.fbrb` archives, cabinets, disc

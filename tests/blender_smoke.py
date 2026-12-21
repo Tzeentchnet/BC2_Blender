@@ -1201,6 +1201,60 @@ def _test_native_image(context):
                 "Native image is not backed by the DDS cache"
             )
 
+        # One stale same-size file must be replaced, not reused.
+        def texture(format_code, size, payload, flag):
+            header = bytearray(92)
+            struct.pack_into("<I", header, 4, flag)
+            struct.pack_into("<I", header, 8, format_code)
+            struct.pack_into("<II", header, 16, size, size)
+            struct.pack_into("<I", header, 28, 1)
+            struct.pack_into(
+                "<I", header, 32, len(payload) // (6 if flag else 1)
+            )
+            return bytes(header) + payload
+
+        # Solid red, green, blue, white, black and yellow DXT1 faces.
+        colors = (0xF800, 0x07E0, 0x001F, 0xFFFF, 0x0000, 0xFFE0)
+        cube_asset = {**asset, "path": "Textures/Test/Cube.res"}
+        cube_raw = texture(
+            0,
+            4,
+            b"".join(struct.pack("<HHI", c, c, 0) for c in colors),
+            1,
+        )
+        cached = (
+            Path(temporary)
+            / "textures"
+            / blender_addon.safe_cache_name(cube_asset["path"], ".dds")
+        )
+        current = blender_addon.convert_texture(cube_raw, "pc").dds
+        cached.write_bytes(b"\0" * len(current))
+        cube, _ = blender_addon._load_texture_image(
+            repository, cube_asset, cube_raw
+        )
+        if cached.read_bytes() != current or tuple(cube.size) != (4, 24):
+            raise AssertionError("Cube map did not load as a six-face strip")
+        if [round(v) for v in cube.pixels[-4:]] != [1, 0, 0, 1]:
+            raise AssertionError("Cube map does not start with its +X face")
+
+        pixels = (
+            (0.25, 0.5, 2.0, 1.0),
+            (1.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0, 1.0),
+            (8.0, 4.0, 2.0, 1.0),
+        )
+        hdr, _ = blender_addon._load_texture_image(
+            repository,
+            {**asset, "path": "Textures/Test/Sky.res"},
+            texture(
+                13, 2, b"".join(struct.pack("<4e", *p) for p in pixels), 0
+            ),
+        )
+        # Blender stores rows bottom-up.
+        expected = [v for i in (2, 3, 0, 1) for v in pixels[i]]
+        if not hdr.is_float or list(hdr.pixels) != expected:
+            raise AssertionError("RGBA16F texture lost its HDR pixel values")
+
 
 def _test_python_fallback():
     mesh = bpy.data.meshes.new("FallbackMesh")
@@ -1396,6 +1450,63 @@ def _test_linked_map_geometry(context):
         raise AssertionError("Map instances do not share mesh data")
     _assert_vector(objects[0].location, (2.0, -6.0, 4.0))
     _assert_vector(objects[1].location, (8.0, -12.0, 10.0))
+
+
+def _test_destroyed_map_parts():
+    def subset(name, parts):
+        count = 3 * len(parts)
+        return MeshSubset(
+            name=name,
+            positions=tuple((float(i), float(i % 2), 0.0) for i in range(count)),
+            faces=tuple((i, i + 1, i + 2) for i in range(0, count, 3)),
+            uvs=((0.0, 0.0),) * count,
+            influences=((),) * count,
+            vertex_stride=48,
+            part_indices=tuple(part for part in parts for _ in range(3)),
+        )
+
+    parsed = MeshAsset(2, "<", (subset("Wall", (0, 1)), subset("Rubble", (1,))))
+    paths = []
+
+    def find_asset(path, _archives):
+        paths.append(path)
+        return {"id": 1, "platform": "pc"}
+
+    repository = SimpleNamespace(
+        catalog=SimpleNamespace(find_asset=find_asset),
+        read_asset=lambda *_args, **_kwargs: (
+            None,
+            b"lod0|Roof\0lod0|Roof_dest\0",
+        ),
+    )
+    definition = MeshDefinition(
+        key="mesh",
+        reference="Objects/Test/House_Mesh/GUID",
+        name="House",
+        mesh_data_path="Objects/Test/House_Mesh_lod0_data.res",
+        shader_set_reference=None,
+        surfaces=(),
+        destroyed_parts=("lost_dest", "roof_dest"),
+    )
+    diagnostics = []
+    result, hidden = blender_addon._without_destroyed_parts(
+        repository, parsed, definition, (), diagnostics
+    )
+    if paths != ["Objects/Test/House_Mesh.res"] or hidden != ("roof_dest",):
+        raise AssertionError("Destroyed map parts were not resolved by name")
+    if [len(item.faces) for item in result.subsets] != [1, 0]:
+        raise AssertionError("Destroyed map parts were not removed")
+    if [item["code"] for item in diagnostics] != [
+        "destroyed_part_names_unmatched"
+    ]:
+        raise AssertionError("Unmatched destroyed parts were not reported")
+    mesh = blender_addon._combined_level_mesh(
+        result,
+        "DestroyedParts",
+        SimpleNamespace(axis_conversion=True, unit_scale=1.0, flip_v=True),
+    )
+    if [polygon.material_index for polygon in mesh.polygons] != [0]:
+        raise AssertionError("An emptied subset shifted the material slots")
 
 
 def _test_verified_normal_graph():
@@ -3441,6 +3552,7 @@ def main():
     _test_native_image(bpy.context)
     _test_python_fallback()
     _test_linked_map_geometry(bpy.context)
+    _test_destroyed_map_parts()
     _test_verified_normal_graph()
     _test_shader_key_alias()
     _test_shader_driven_vehicle_routes()

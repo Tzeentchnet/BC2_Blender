@@ -21,6 +21,18 @@ class TextureAsset:
     format_code: int
     format_name: str
     dds: bytes
+    # Blender cannot open RGBA16F DDS files, so those also carry an EXR copy
+    # of the base level (all faces stacked vertically for a cube map).
+    exr: bytes | None = None
+    face_count: int = 1
+
+    @property
+    def image_data(self) -> bytes:
+        return self.dds if self.exr is None else self.exr
+
+    @property
+    def image_extension(self) -> str:
+        return ".dds" if self.exr is None else ".exr"
 
 
 _FORMATS = {
@@ -30,11 +42,15 @@ _FORMATS = {
     3: ("DXT1", b"DXT1", 4, 8),
     9: ("ARGB8888", None, 1, 4),
     10: ("L8", None, 1, 1),
-    13: ("DXT5", b"DXT5", 4, 16),
+    13: ("RGBA16F", None, 1, 8),
     18: ("DXT1", b"DXT1", 4, 8),
     19: ("DXT5", b"DXT5", 4, 16),
     20: ("DXT5", b"DXT5", 4, 16),
 }
+
+_RGBA16F_FORMAT = 13
+_D3DFMT_A16B16G16R16F = 113
+_DDSCAPS2_CUBEMAP_ALL_FACES = 0xFE00
 
 _NUMPY_MIN_BLOCKS = 1024
 _NUMPY_MIN_SWAP_BYTES = 4096
@@ -298,6 +314,7 @@ def _dds_header(
     fourcc: bytes | None,
     pitch: int,
     format_name: str,
+    cube: bool = False,
 ) -> bytes:
     header = bytearray(128)
     header[:4] = b"DDS "
@@ -319,6 +336,9 @@ def _dds_header(
     if compressed:
         struct.pack_into("<I", header, 80, 0x4)
         header[84:88] = fourcc
+    elif format_name == "RGBA16F":
+        struct.pack_into("<I", header, 80, 0x4)
+        struct.pack_into("<I", header, 84, _D3DFMT_A16B16G16R16F)
     elif format_name == "L8":
         struct.pack_into("<I", header, 80, 0x20000)
         struct.pack_into("<I", header, 88, 8)
@@ -330,8 +350,58 @@ def _dds_header(
     caps = 0x1000
     if mip_count > 1:
         caps |= 0x8 | 0x400000
+    if cube:
+        caps |= 0x8
+        struct.pack_into("<I", header, 112, _DDSCAPS2_CUBEMAP_ALL_FACES)
     struct.pack_into("<I", header, 108, caps)
     return bytes(header)
+
+
+def _rgba16f_exr(width: int, height: int, pixels: bytes) -> bytes:
+    """Wrap top-down little-endian RGBA half floats in an uncompressed EXR."""
+    row_size = width * 8
+    if len(pixels) != row_size * height:
+        raise CorruptDataError(
+            f"RGBA16F surface has {len(pixels):,} bytes, expected "
+            f"{row_size * height:,}"
+        )
+
+    def attribute(name: bytes, kind: bytes, value: bytes) -> bytes:
+        return (
+            name + b"\0" + kind + b"\0" + struct.pack("<I", len(value)) + value
+        )
+
+    window = struct.pack("<4i", 0, 0, width - 1, height - 1)
+    channels = (
+        b"".join(
+            name + b"\0" + struct.pack("<iB3xii", 1, 0, 1, 1)
+            for name in (b"A", b"B", b"G", b"R")
+        )
+        + b"\0"
+    )
+    header = (
+        struct.pack("<II", 20000630, 2)
+        + attribute(b"channels", b"chlist", channels)
+        + attribute(b"compression", b"compression", b"\0")
+        + attribute(b"dataWindow", b"box2i", window)
+        + attribute(b"displayWindow", b"box2i", window)
+        + attribute(b"lineOrder", b"lineOrder", b"\0")
+        + attribute(b"pixelAspectRatio", b"float", struct.pack("<f", 1.0))
+        + attribute(b"screenWindowCenter", b"v2f", struct.pack("<ff", 0, 0))
+        + attribute(b"screenWindowWidth", b"float", struct.pack("<f", 1.0))
+        + b"\0"
+    )
+    first_row = len(header) + height * 8
+    output = bytearray(header)
+    for y in range(height):
+        output.extend(struct.pack("<Q", first_row + y * (8 + row_size)))
+    for y in range(height):
+        row = struct.unpack_from(f"<{width * 4}H", pixels, y * row_size)
+        output.extend(struct.pack("<iI", y, row_size))
+        # EXR stores each scanline as planar channels in name order: A, B, G, R.
+        for channel in (3, 2, 1, 0):
+            output.extend(struct.pack(f"<{width}H", *row[channel::4]))
+    return bytes(output)
 
 
 def create_luminance_dds(
@@ -362,6 +432,21 @@ def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
         mip_sizes.append(struct.unpack_from(endian + "I", data, offset)[0])
     payload = data[header_size:]
     is_xbox = platform == "xbox360" or (wrapped and endian == ">")
+    if format_code == _RGBA16F_FORMAT and (is_xbox or endian == ">"):
+        raise CorruptDataError(
+            "Texture format 13 (RGBA16F) is only verified for PC resources"
+        )
+    face_size = sum(mip_sizes)
+    # Cube maps are verified on bare PC headers only: field 0x04 is 1 and six
+    # complete mip chains follow in D3D face order.
+    is_cube = (
+        not is_xbox
+        and not wrapped
+        and endian == "<"
+        and struct.unpack_from("<I", data, 4)[0] == 1
+        and face_size > 0
+        and len(payload) == face_size * 6
+    )
     if is_xbox:
         if (
             mip_count > 1
@@ -387,7 +472,27 @@ def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
             mip_sizes,
             compressed=fourcc is not None,
         )
-    header = _dds_header(width, height, mip_count, fourcc, pitch, format_name)
+    header = _dds_header(
+        width,
+        height,
+        mip_count,
+        fourcc,
+        pitch,
+        format_name,
+        cube=is_cube,
+    )
+    face_count = 6 if is_cube else 1
+    exr = None
+    if format_code == _RGBA16F_FORMAT:
+        base_size = width * height * pitch
+        exr = _rgba16f_exr(
+            width,
+            height * face_count,
+            b"".join(
+                payload[face * face_size : face * face_size + base_size]
+                for face in range(face_count)
+            ),
+        )
     return TextureAsset(
         width=width,
         height=height,
@@ -395,4 +500,6 @@ def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
         format_code=format_code,
         format_name=format_name,
         dds=header + payload,
+        exr=exr,
+        face_count=face_count,
     )

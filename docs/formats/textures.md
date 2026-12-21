@@ -1,6 +1,7 @@
 # Texture formats
 
-The importer converts supported Frostbite texture resources to DDS. Storage
+The importer converts supported Frostbite texture resources to DDS, plus an
+OpenEXR copy for RGBA16F, which Blender cannot read from DDS. Storage
 decoding and material interpretation are separate: the resource header tells
 the importer how to obtain pixels or blocks, while a shader determines color
 space, channel meaning, UV transforms, and blending.
@@ -13,6 +14,7 @@ Two layouts are implemented.
 
 | Offset | Type | Meaning |
 |---:|---|---|
+| `0x04` | `uint32` | `1` for a cube map, otherwise `0` (PC) |
 | `0x08` | `uint32` | format code |
 | `0x10` | `uint32` | width |
 | `0x14` | `uint32` | height |
@@ -43,12 +45,31 @@ mip count, but a known platform should always be supplied.
 |---|---|---:|---:|
 | `0`, `3`, `18` | DXT1 / BC1 | 4 x 4 | 8 |
 | `1` | DXT3 / BC2 | 4 x 4 | 16 |
-| `2`, `13`, `19`, `20` | DXT5 / BC3 | 4 x 4 | 16 |
+| `2`, `19`, `20` | DXT5 / BC3 | 4 x 4 | 16 |
 | `9` | ARGB8888 | 1 x 1 | 4 |
 | `10` | L8 | 1 x 1 | 1 |
+| `13` | RGBA16F (PC only) | 1 x 1 | 8 |
 
 The DDS writer emits a standard 128-byte little-endian header. L8 uses an
 8-bit luminance mask. ARGB8888 uses explicit channel masks.
+
+Format code `13` is **verified** as little-endian RGBA half floats on PC. The
+one indexed retail sample, `Textures/Sky/Sky_Beach_Generic_RGBA16f.res`, is a
+128 x 128 cube map whose base mip is 131,072 bytes: 8 bytes per pixel, with
+values above 1.0. Earlier versions mislabeled it as DXT5. The DDS uses legacy
+FourCC value `113` (`D3DFMT_A16B16G16R16F`). Blender 5.2.2 rejects RGBA16F DDS
+files with either legacy or `DX10` headers, so the importer loads a generated
+uncompressed half-float EXR instead. The EXR keeps the exact base-level pixels
+but **drops the lower mips**; the DDS keeps them. Code `13` on Xbox 360 is
+unknown and is rejected explicitly.
+
+PC cube maps are **verified** on all 21 indexed `ITexture` samples with field
+`0x04` equal to `1`: the payload is exactly six complete mip chains. The DDS
+sets the cube-map capability bits for all six faces, and the source order is
+kept as D3D face order (+X, -X, +Y, -Y, +Z, -Z), which is assumed rather than
+independently verified. Blender loads these files as a vertical strip six
+faces high. Cube flags in `RES`-wrapped and big-endian resources are not
+interpreted.
 
 Format code `3` is an **implemented BC1 storage alias**. In the verified
 BF1943 package, all 160 code-3 resources have the same logical block size,

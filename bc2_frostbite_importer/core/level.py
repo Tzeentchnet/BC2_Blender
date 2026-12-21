@@ -221,6 +221,7 @@ class MeshDefinition:
     mesh_data_path: str
     shader_set_reference: str | None
     surfaces: tuple[SurfaceShader, ...]
+    destroyed_parts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -262,6 +263,7 @@ class _Blueprint:
     entity_type: str
     mesh_reference: str | None
     shader_set_reference: str | None
+    destroyed_parts: tuple[str, ...] = ()
 
 
 def _matrix_multiply(left, right):
@@ -340,6 +342,50 @@ def _transform(element: DbxElement | None) -> FrostbiteTransform | None:
         raise CorruptDataError("Invalid DBX Transform values") from exc
 
 
+def _destroyed_part_names(
+    document: DbxDocument,
+    entity: DbxElement,
+) -> tuple[str, ...]:
+    """Mesh parts an entity only shows below its highest health state.
+
+    Each component's highest-health state is its intact appearance. A name
+    that is intact for any component is never reported, and a component with
+    a single state counts as intact.
+    """
+    intact = set()
+    lower = set()
+    visited = set()
+    pending = list(_array_references(entity, "Components"))
+    while pending:
+        component = document.instance(pending.pop())
+        if component is None or id(component) in visited:
+            continue
+        visited.add(id(component))
+        pending.extend(_array_references(component, "Components"))
+        states = []
+        for reference in _array_references(component, "HealthStates"):
+            state = document.instance(reference)
+            health = _field_value(state, "Health")
+            if health is None:
+                continue
+            try:
+                threshold = float(health)
+            except ValueError as exc:
+                raise CorruptDataError(
+                    "Part health-state threshold is not numeric"
+                ) from exc
+            states.append(
+                (threshold, (_field_value(state, "MeshName") or "").casefold())
+            )
+        if not states:
+            continue
+        highest = max(threshold for threshold, _ in states)
+        for threshold, mesh_name in states:
+            if mesh_name:
+                (intact if threshold == highest else lower).add(mesh_name)
+    return tuple(sorted(lower - intact))
+
+
 def split_reference(reference: str) -> tuple[str, str]:
     if "/" not in reference:
         raise CorruptDataError(f"DBX reference has no partition path: {reference}")
@@ -410,6 +456,7 @@ class LevelResolver:
         self._blueprints: dict[str, _Blueprint] = {}
         self._meshes: dict[str, MeshDefinition] = {}
         self._issues: list[LevelIssue] = []
+        self._grouped_destroyed_parts: dict[str, tuple[str, ...]] = {}
 
     def _document(self, path: str) -> DbxDocument:
         key = path.casefold()
@@ -459,6 +506,7 @@ class LevelResolver:
             entity_type=entity.attribute("type") or "<unknown>",
             mesh_reference=_field_reference(entity, "Mesh"),
             shader_set_reference=_field_reference(entity, "MeshShaderSet"),
+            destroyed_parts=_destroyed_part_names(document, entity),
         )
         self._blueprints[key] = blueprint
         return blueprint
@@ -490,12 +538,16 @@ class LevelResolver:
         self,
         mesh_reference: str,
         shader_set_override: str | None,
+        destroyed_parts: tuple[str, ...] = (),
     ) -> MeshDefinition:
         key = (
             mesh_reference.casefold()
             + "|"
             + (shader_set_override or "").casefold()
         )
+        if destroyed_parts:
+            # Blueprints can share a mesh but define different damage states.
+            key += "|destroyed:" + ",".join(destroyed_parts)
         cached = self._meshes.get(key)
         if cached is not None:
             return cached
@@ -561,6 +613,7 @@ class LevelResolver:
             mesh_data_path=str(mesh_row["path"]),
             shader_set_reference=shader_set_reference,
             surfaces=surfaces,
+            destroyed_parts=destroyed_parts,
         )
         if not surfaces:
             self._issues.append(
@@ -640,7 +693,11 @@ class LevelResolver:
                 _field_reference(instance, "MeshShaderSet")
                 or blueprint.shader_set_reference
             )
-            mesh = self._mesh(blueprint.mesh_reference, shader_override)
+            mesh = self._mesh(
+                blueprint.mesh_reference,
+                shader_override,
+                blueprint.destroyed_parts,
+            )
             enumeration_text = _field_value(instance, "Enumeration")
             placements.append(
                 LevelPlacement(
@@ -659,6 +716,39 @@ class LevelResolver:
                 )
             )
         return placements
+
+    def _grouped_mesh_destroyed_parts(
+        self,
+        mesh_reference: str,
+    ) -> tuple[str, ...]:
+        """Find damage states for a grouped mesh, whose member has none.
+
+        `<Object>_Mesh` belongs to the sibling blueprint `<Object>.dbx`. It is
+        used only when exactly one of its entities references this mesh.
+        """
+        key = mesh_reference.casefold()
+        cached = self._grouped_destroyed_parts.get(key)
+        if cached is not None:
+            return cached
+        result = ()
+        partition, _ = split_reference(mesh_reference)
+        if partition.casefold().endswith("_mesh"):
+            path = partition[: -len("_mesh")] + ".dbx"
+            if self.repository.catalog.find_asset(
+                path,
+                self.preferred_archives,
+            ):
+                document = self._document(path)
+                entities = [
+                    instance
+                    for instance in document.root.children_named("instance")
+                    if (_field_reference(instance, "Mesh") or "").casefold()
+                    == key
+                ]
+                if len(entities) == 1:
+                    result = _destroyed_part_names(document, entities[0])
+        self._grouped_destroyed_parts[key] = result
+        return result
 
     def _group_havok_document(
         self,
@@ -718,6 +808,12 @@ class LevelResolver:
                     f"Grouped member has no visual mesh: {member_guid}"
                 )
             member_shader_set = _field_reference(mesh_entity, "MeshShaderSet")
+            destroyed_parts = (
+                self._grouped_mesh_destroyed_parts(mesh_reference)
+                if mesh_entity.attribute("type")
+                == "WorldRender.CompositeMeshEntityData"
+                else ()
+            )
             member_name = (
                 _field_value(member, "Name")
                 or PurePosixPath(split_reference(mesh_reference)[0]).name
@@ -747,7 +843,11 @@ class LevelResolver:
                     _field_reference(spawn, "MeshShaderSet")
                     or member_shader_set
                 )
-                mesh = self._mesh(mesh_reference, shader_override)
+                mesh = self._mesh(
+                    mesh_reference,
+                    shader_override,
+                    destroyed_parts,
+                )
                 placements.append(
                     LevelPlacement(
                         guid=(

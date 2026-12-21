@@ -60,6 +60,7 @@ from .core.level import (
     discover_levels,
     index_level_archives,
     level_archive_paths,
+    split_reference,
 )
 from .core.mesh import (
     CompositePart,
@@ -68,6 +69,7 @@ from .core.mesh import (
     parse_composite_lod_parts,
     parse_meshdata,
     parse_watermesh,
+    remove_mesh_parts,
     split_mesh_subset_by_parts,
 )
 from .core.repository import AssetRepository
@@ -975,7 +977,7 @@ def _new_child_collection(parent, name: str):
 def _mesh_positions(values, settings: BC2Settings):
     if _np is None:
         return [_mesh_position(value, settings) for value in values]
-    source = _np.asarray(values, dtype=_np.float64)
+    source = _np.asarray(values, dtype=_np.float64).reshape(-1, 3)
     result = _np.empty_like(source)
     if settings.axis_conversion:
         result[:, 0] = source[:, 0]
@@ -3311,6 +3313,14 @@ def _create_terrain_object(
     return obj
 
 
+def _cached_image_matches(path: Path, data: bytes) -> bool:
+    """Compare size and header, so files from older converters are replaced."""
+    if not path.exists() or path.stat().st_size != len(data):
+        return False
+    with open(path, "rb") as stream:
+        return stream.read(128) == data[:128]
+
+
 def _load_texture_image(
     repository,
     asset,
@@ -3321,12 +3331,15 @@ def _load_texture_image(
     converted = convert_texture(raw, asset["platform"])
     texture_directory = repository.source_cache / "textures"
     texture_directory.mkdir(parents=True, exist_ok=True)
-    dds_path = texture_directory / safe_cache_name(asset["path"], ".dds")
-    if not dds_path.exists() or dds_path.stat().st_size != len(converted.dds):
-        temporary = dds_path.with_name(dds_path.name + ".partial")
-        temporary.write_bytes(converted.dds)
-        os.replace(temporary, dds_path)
-    image = bpy.data.images.load(str(dds_path), check_existing=True)
+    image_path = texture_directory / safe_cache_name(
+        asset["path"],
+        converted.image_extension,
+    )
+    if not _cached_image_matches(image_path, converted.image_data):
+        temporary = image_path.with_name(image_path.name + ".partial")
+        temporary.write_bytes(converted.image_data)
+        os.replace(temporary, image_path)
+    image = bpy.data.images.load(str(image_path), check_existing=True)
     image.name = Path(asset["path"]).stem
     image["bc2_asset_path"] = asset["path"]
     image["bc2_archive_path"] = asset["archive_path"]
@@ -3481,6 +3494,54 @@ def _combined_level_mesh(
         separators=(",", ":"),
     )
     return mesh
+
+
+def _without_destroyed_parts(
+    repository,
+    parsed: MeshAsset,
+    definition: MeshDefinition,
+    preferred_archives,
+    diagnostics,
+) -> tuple[MeshAsset, tuple[str, ...]]:
+    """Remove the parts a map object only shows once it is damaged."""
+    if parsed.mesh_type != 2:
+        return parsed, ()
+    mesh_set_path = split_reference(definition.reference)[0] + ".res"
+    asset = repository.catalog.find_asset(mesh_set_path, preferred_archives)
+    names = ()
+    if asset is not None:
+        _, raw = repository.read_asset(int(asset["id"]), max_size=256 << 20)
+        names = tuple(
+            part.name.casefold()
+            for part in parse_composite_lod_parts(
+                raw,
+                platform=str(asset["platform"]),
+            )
+        )
+    destroyed = frozenset(definition.destroyed_parts)
+    missing = sorted(destroyed.difference(names))
+    if missing:
+        diagnostics.append(
+            {
+                "code": "destroyed_part_names_unmatched",
+                "reference": definition.reference,
+                "message": (
+                    "Damaged-state parts were not found in the composite "
+                    "mesh set and could not be hidden: " + ", ".join(missing)
+                ),
+            }
+        )
+    return (
+        remove_mesh_parts(
+            parsed,
+            (
+                index
+                for index, name in enumerate(names)
+                if name in destroyed
+            ),
+        ),
+        tuple(sorted(destroyed.intersection(names))),
+    )
 
 
 def _surface_assignments(
@@ -6748,7 +6809,13 @@ def _create_level_scene(
                 0.05 + 0.35 * (index / mesh_count),
                 f"Creating mesh {index + 1:,}/{len(level_scene.meshes):,}",
             )
-        geometry_key = definition.mesh_data_path.casefold()
+        mesh_data_key = definition.mesh_data_path.casefold()
+        destroyed_parts = (
+            ()
+            if _shows_all_composite_parts(settings)
+            else definition.destroyed_parts
+        )
+        geometry_key = (mesh_data_key, destroyed_parts)
         cached_geometry = geometry_cache.get(geometry_key)
         if cached_geometry is None:
             asset, raw = repository.read_asset_path(
@@ -6766,14 +6833,28 @@ def _create_level_scene(
                     )
                 ),
                 declared_uv_offsets_by_stride=shader_uv_offsets.get(
-                    geometry_key,
+                    mesh_data_key,
                 ),
             )
+            hidden_parts = ()
+            if destroyed_parts:
+                parsed, hidden_parts = _without_destroyed_parts(
+                    repository,
+                    parsed,
+                    definition,
+                    preferred_archives,
+                    diagnostics,
+                )
             mesh = _combined_level_mesh(
                 parsed,
                 f"BC2_{index:03d}_{PurePosixPath(definition.name).name}",
                 settings,
             )
+            if hidden_parts:
+                mesh["bc2_hidden_destroyed_parts"] = json.dumps(
+                    hidden_parts,
+                    separators=(",", ":"),
+                )
             geometry_cache[geometry_key] = (parsed, mesh)
         else:
             parsed, source_mesh = cached_geometry

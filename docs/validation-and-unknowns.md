@@ -592,8 +592,8 @@ python -m compileall -q bc2_frostbite_importer
 python -m unittest discover -s tests -v
 ```
 
-The 2026-11-02 audit ran both commands successfully; `unittest` reported 66
-passing tests.
+The 2026-12-21 run of both commands succeeded; `unittest` reported 96 passing
+tests.
 
 Current tests cover:
 
@@ -652,6 +652,12 @@ Current tests cover:
   constant curves; BF1943 `DaKeyframes32f`; quadratic boundaries; and a
   degree-3 `D3I1K32fC32f` fixture;
 - PC L8-to-DDS conversion;
+- PC RGBA16F DDS and EXR output, its explicit rejection on Xbox, and six-face
+  PC cube-map headers;
+- eight-influence skin blocks and their exclusion from UV detection;
+- intact-state part selection from blueprint health states,
+  including a grouped mesh's sibling blueprint, and removal of the
+  damaged parts without changing subset order;
 - generated L8 DDS output for decoded material-index images;
 - Xbox tiled L8 conversion;
 - NumPy and pure-Python untile parity for 1-, 4-, 8-, and 16-byte pitches;

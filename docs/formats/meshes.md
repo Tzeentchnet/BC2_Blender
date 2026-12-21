@@ -272,6 +272,19 @@ usable Blender preview:
   indices and four byte weights immediately follow the position declaration.
   Half-float positions use index/weight offsets `8/12`; full-float positions
   use offsets `12/16`.
+- When a type-1 subset has `bones_per_vertex > 4`, two four-byte index blocks
+  are followed by two four-byte weight blocks. With half-float positions the
+  indices are bytes `8..15` and the weights bytes `16..23`. This is
+  **verified** on all 34 PC retail subsets that declare eight influences, in
+  14 building `MatMask` meshes: every weighted index is inside its palette.
+  Their stored weights are not normalized; the first is `255` and others are
+  multiples of `64`, which suggests a destruction mask rather than ordinary
+  skinning. The importer still normalizes them, so an exporter must keep the
+  raw bytes. UV offsets declared for one skin block do not apply here. The
+  importer searches after the weights, skips half vectors with unit length
+  in at least 90% of sampled vertices (normals and tangents), and rejects
+  channels with too little UV-triangle area. The chosen channel is
+  **heuristic**: on those 34 subsets it falls at bytes `32..52`.
 - `bones_per_vertex == 1` in that skinned layout still uses the first
   per-vertex palette-index byte. A subset palette can contain multiple rigid
   attachment bones; assigning every such vertex to palette entry zero is

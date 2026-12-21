@@ -131,6 +131,7 @@ Format behavior was studied and validated with help from:
 
 - [AnirohDev/FBOneTools](https://github.com/AnirohDev/FBOneTools)
 - [Powback/Bad-Company-2-Map-Editor](https://github.com/Powback/Bad-Company-2-Map-Editor)
+- [openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter)
 - Local Frostbite research tools supplied for this project
 
 This project does not bundle code, executables, or copyrighted game assets
