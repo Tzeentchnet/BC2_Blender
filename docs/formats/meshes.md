@@ -42,6 +42,51 @@ Each subset begins with a NUL-terminated Latin-1 name, followed by:
 Subset names containing `ZOnly` identify shadow/depth-only geometry in tested
 assets and are skipped by default.
 
+## PC normals and tangent frames
+
+**Verified (PC).** Each vertex stores a half-float normal `XYZW` followed by a
+half-float tangent `XYZW`, 8 bytes each. All values are little-endian. The
+importer reads the normal's `XYZ` and does not import the tangent or either
+`W`. Offsets are relative to the start of the vertex:
+
+| Part | Bytes |
+|---|---|
+| Position | 8 for half-float (6 plus 2), 12 for float32 |
+| Skin block, type-1 meshes with a palette | 8, or 16 with more than four influences |
+| Optional unknown fields | multiples of 8 |
+| Normal, then tangent | 8 + 8 |
+
+The observed normal offsets are 8, 16, 24, and 32 with half-float positions,
+and 12, 20, and 28 with float32 positions.
+
+**Implemented:** the parser steps through the vertex in 8-byte units after the
+position and skin block. It takes the first field that has unit length in at
+least 90% of sampled vertices and is followed by a perpendicular unit field.
+With more than four influences the tangent sits further on (bytes 56 or 64 in
+tested data), so there any later step is accepted. No name or stride table is
+involved.
+
+Evidence, from the unique MeshData resources in the PC level archives
+(all LODs, 3,176 resources):
+
+- Shader layouts reached through the maps' surface keys declare field code
+  `1032` at a single offset for 2,638 subsets. The parser finds the same
+  offset for all 2,638.
+- Of 7,172 parsed visible subsets, 7,169 have a normal. The other three are
+  undergrowth.
+- The median agreement with the geometric face normal is 0.997, which also
+  confirms that winding and axis conversion match. Fifteen subsets disagree
+  (below -0.1). They are mostly foliage and cables, plus one ammunition
+  subset. Their stored values are imported unchanged.
+
+The same offsets also settle the position encoding. This corrected 21 subsets
+in 20 resources, mostly simple low-detail props, that range scoring had read
+as float32 and collapsed to near-zero size.
+
+**Unknown:** the meaning of `W`, the optional fields before the normal, and
+all Xbox 360 normal layouts. Big-endian meshes keep Blender's computed
+normals.
+
 ## Locating the geometry payload
 
 Unknown metadata can follow the subset records. The parser searches for three
@@ -81,7 +126,9 @@ usable Blender preview:
 
 - Position starts at byte zero of each vertex.
 - Position is either three half-floats (6 bytes) or three floats (12 bytes).
-  In automatic mode, finite range, variation, implausible magnitude, and
+  In automatic mode, PC meshes first use the
+  [tangent frame](#pc-normals-and-tangent-frames), whose offset differs by
+  encoding. Where that is absent or undecided, finite range, variation, implausible magnitude, and
   extreme axis imbalance are scored over distributed sample vertices.
   Selection is performed once across all subsets sharing a stride in one
   MeshData resource, not independently per subset.
@@ -408,13 +455,28 @@ Triangles must have one part ID across all three vertices; crossing triangles
 are rejected rather than duplicated or silently assigned. Per-part output
 compacts positions, every retained UV channel, influences, and face indices.
 
-Ordered NUL-terminated strings in the mesh-set resource provide global names:
+The mesh-set resource names the parts in order. On PC, the first part list in
+the resource belongs to LOD0:
 
-```text
-lod0|MainFuselage
-lod0|Door_Left
-...
-```
+| Field | Type | Meaning |
+|---|---|---|
+| part count | little-endian `uint32` | records that follow |
+| per part: unknown | little-endian `uint32` | possibly a name hash |
+| per part: name | NUL-terminated ASCII | see below |
+| per part: placement | 18 little-endian `float32` | bounds and transform, below |
+
+Names can have prefixes, as in `lod0|Door_Left`, `export|dam`, or
+`x|lod1|ruin`. Only the text after the last `|` is the part name. A `lod1|`
+prefix does not mean the list belongs to LOD1.
+
+**Verified (PC retail):** on all 275 composite mesh sets, the stored bounds of
+each listed part match the part's LOD0 geometry. The importer finds the list
+by scanning for a count whose records are all valid; the bytes before it are
+not decoded.
+
+Other platforms, and PC data without such a list, use a **heuristic** scan for
+ordered `lod0|` names. On PC that scan found no names for 27 of the 275 mesh
+sets, and a wrong list for `Humvee_Wrecked`, `AH60_Sp`, and `RustyBoatNew_02`.
 
 For records with decoded placement data, the bytes immediately after the name
 terminator are 18 platform-endian `float32` values:
@@ -427,7 +489,7 @@ translation[3]
 ```
 
 PC records are little-endian; Xbox 360 and PS3 records are big-endian. Part ID
-`n` maps to the `n`th `lod0|` record. Geometry remains in its authored local
+`n` maps to the `n`th record. Geometry remains in its authored local
 coordinates and the 3x3 plus translation is applied as the Blender object
 matrix. The matrix uses the same Frostbite-to-Blender basis conversion as map
 placements, `(x, y, z) -> (x, -z, y)`; only the translation is multiplied by
@@ -444,7 +506,9 @@ The decoded matrix is the mesh-set bind placement, not evidence of a runtime
 pivot or hierarchy. Composite runtime pivots, parent links, state switching,
 and animation remain unknown and are not inferred.
 
-Normals, tangents, colors, morph data, complete shader semantics, and every
+PC normals are decoded as described in
+[PC normals and tangent frames](#pc-normals-and-tangent-frames). Xbox normals,
+tangents, colors, morph data, complete shader semantics, and every
 vertex declaration variant are not yet decoded generically. Unknown PC
 composite coordinate fields are topology-resolved as described above, but
 that preview heuristic is not a complete vertex-layout specification and is
@@ -508,8 +572,8 @@ Shared-stride selection yields coherent bounds for both complete resources.
 `RigidMeshSet`, `SkinnedMeshSet`, `CompositeMeshSet`, and `TreeMeshSet` locate
 geometry by asset naming. The catalog looks for `<base>_lod%_data.res`,
 prefers LOD0, and prefers a resource in the same FbRB. Composite payloads are
-also scanned for ordered `lod0|PartName` records and their 18-float
-bounds/bind-transform payloads used by the type-2 split path.
+also read for the ordered part names and their 18-float bounds/bind-transform
+payloads used by the type-2 split path.
 
 For a direct PC or BF1943 STFS rigid/tree mesh-set import, the implemented
 material path looks up only the same-partition DBX descriptor:

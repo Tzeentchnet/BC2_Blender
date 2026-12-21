@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import struct
 import sys
 import tempfile
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import bpy
+from mathutils import Vector
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 from bc2_frostbite_importer import blender_addon
 from bc2_frostbite_importer.core.assembly import AssemblyPart
+from bc2_frostbite_importer.core.dbx import DbxDocument, DbxElement
 from bc2_frostbite_importer.core.errors import BC2Error
 from bc2_frostbite_importer.core.level import (
     FrostbiteTransform,
@@ -40,13 +46,28 @@ from bc2_frostbite_importer.core.mesh import (
 from bc2_frostbite_importer.core.shaderdb import (
     ShaderDatabase,
     ShaderMaterial,
+    ShaderRenderState,
     ShaderTextureBinding,
     ShaderTextureRoute,
     ShaderVariant,
     ShaderVertexField,
     ShaderVertexLayout,
 )
+from bc2_frostbite_importer.core.shadergraph import (
+    ExpressionGraph,
+    ShaderSurface,
+)
 from bc2_frostbite_importer.core.terrain import TerrainMesh
+from bc2_frostbite_importer.core.visualterrain import (
+    TerrainCombination,
+    TerrainDecalMesh,
+    TerrainDecalSection,
+    TerrainLayerMasks,
+    TerrainLayerTile,
+    VisualTerrain,
+)
+from bc2_frostbite_importer.core.weather import LevelWeather, sun_direction
+from bc2_frostbite_importer.expression_nodes import ExpressionNodes
 
 
 def _assert_vector(actual, expected):
@@ -62,6 +83,10 @@ def _test_settings_registration(context):
     try:
         if not hasattr(bpy.types.WindowManager, "bc2_settings"):
             raise AssertionError("WindowManager session settings were not registered")
+        if "directory" not in (
+            bpy.ops.bc2.choose_folder.get_rna_type().properties
+        ):
+            raise AssertionError("The installed-game folder picker is missing")
         if hasattr(bpy.types.Scene, "bc2_settings"):
             raise AssertionError("BC2 settings are still stored on Scene")
         diagnostics_property = (
@@ -172,6 +197,8 @@ def _test_settings_registration(context):
             default_terrain_resolution=256,
             default_material_mode="MATERIALS_ONLY",
             default_composite_visibility="SHOW_ALL",
+            default_destruction_state="DAMAGED",
+            default_import_lighting=False,
             default_import_vehicle_assemblies=False,
             default_import_related_animations=False,
             default_import_core_gameplay_animations=False,
@@ -189,6 +216,7 @@ def _test_settings_registration(context):
             or settings.terrain_resolution != 256
             or settings.material_mode != "MATERIALS_ONLY"
             or settings.composite_visibility != "SHOW_ALL"
+            or settings.destruction_state != "DAMAGED"
             or settings.import_vehicle_assemblies is not False
             or settings.import_related_animations is not False
             or settings.import_core_gameplay_animations is not False
@@ -630,6 +658,7 @@ def _test_direct_mesh_set_dispatch(context):
             )
 
     settings = SimpleNamespace(
+        import_lighting=True,
         import_vehicle_assemblies=False,
         include_z_only=False,
         material_mode="FULL",
@@ -1164,6 +1193,499 @@ def _test_terrain(context):
         raise AssertionError("Terrain layer texture selection is incorrect")
 
 
+def _evaluate(expression, leaf):
+    """Reference value of an expression, following the shader's own rules."""
+    if expression.value is not None:
+        return expression.value
+    operations = {
+        "add": lambda a, b: a + b,
+        "mul": lambda a, b: a * b,
+        "div": lambda a, b: a / b,
+        "min": min,
+        "max": max,
+        "lt": lambda a, b: float(a < b),
+        "eq": lambda a, b: float(a == b),
+        "select": lambda condition, a, b: a if condition else b,
+        "sqrt": math.sqrt,
+        "exp2": lambda a: 2.0**a,
+        "log2": math.log2,
+        "frac": lambda a: a - math.floor(a),
+        "floor": math.floor,
+        "sin": math.sin,
+        "cos": math.cos,
+    }
+    if expression.op not in operations:
+        return leaf(expression)
+    return operations[expression.op](
+        *(_evaluate(argument, leaf) for argument in expression.args)
+    )
+
+
+def _test_expression_nodes():
+    """Render shader expressions and compare them with their exact values."""
+    graph = ExpressionGraph()
+    constant, node = graph.constant, graph.node
+    x, height, z = (node("position", axis) for axis in range(3))
+    ramp = graph.add(graph.mul(x, constant(0.25)), constant(1.0))
+    wave = node("frac", graph.mul(z, constant(0.3)))
+    camera = graph.subtract(node("camera", 1), height)
+
+    def texel(channel):
+        # Texel centers of a 4 x 4 image, four world units across.
+        return node(
+            "texture",
+            7,
+            channel,
+            *(
+                graph.mul(
+                    graph.add(node("floor", axis), constant(0.5)),
+                    constant(0.25),
+                )
+                for axis in (x, z)
+            ),
+        )
+
+    surfaces = (
+        (
+            graph.select(graph.less(wave, constant(0.5)), ramp, wave),
+            graph.divide(wave, ramp),
+            graph.square_root(graph.maximum(ramp, wave)),
+        ),
+        (
+            node("exp2", graph.minimum(x, constant(1.0))),
+            node("log2", graph.add(ramp, constant(2.0))),
+            graph.mul(node("sin", x), node("cos", z)),
+        ),
+        (texel(0), texel(1), texel(2)),
+        (texel(3), node("mask", 0), node("mask", 3)),
+        (
+            graph.add(graph.mul(x, constant(0.1)), height),
+            graph.add(graph.mul(z, constant(0.1)), height),
+            graph.mul(camera, constant(0.01)),
+        ),
+        (
+            node("slope", 0),
+            node("slope", 2),
+            graph.equal(node("floor", x), constant(1.0)),
+        ),
+    )
+    scene = bpy.data.scenes.new("Expression test")
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 1
+    scene.cycles.use_denoising = False
+    scene.cycles.filter_width = 0.01
+    scene.render.resolution_x = scene.render.resolution_y = 8
+    scene.render.image_settings.file_format = "OPEN_EXR"
+    scene.render.image_settings.color_depth = "32"
+    camera_data = bpy.data.cameras.new("Expression test")
+    camera_data.type = "ORTHO"
+    camera_data.ortho_scale = 4.0
+    camera_object = bpy.data.objects.new("Expression test", camera_data)
+    camera_object.location = (2.0, -2.0, 20.0)
+    scene.collection.objects.link(camera_object)
+    scene.camera = camera_object
+    # A slope of 0.5 along X and -0.25 along Frostbite Z.
+    mesh = bpy.data.meshes.new("Expression test")
+    mesh.from_pydata(
+        [
+            (px, -pz, 1.0 + 0.5 * px - 0.25 * pz)
+            for px, pz in ((-1, -1), (-1, 5), (5, 5), (5, -1))
+        ],
+        [],
+        [(0, 1, 2, 3)],
+    )
+    scene.collection.objects.link(
+        bpy.data.objects.new("Expression test", mesh)
+    )
+    image = bpy.data.images.new("Expression test", 4, 4, alpha=True)
+    image.colorspace_settings.name = "Non-Color"
+    image.alpha_mode = "CHANNEL_PACKED"
+    texels = [
+        [
+            [round((row * 4 + column) * step % 256) / 255 for step in
+             (7, 11, 13, 5)]
+            for column in range(4)
+        ]
+        for row in range(4)
+    ]
+    # Blender stores the bottom row first.
+    image.pixels = [
+        value for row in reversed(texels) for pixel in row for value in pixel
+    ]
+    masks = TerrainLayerMasks(0.0, 0.0, 2.0, 2, 4, 4, b"")
+
+    def texel_at(u, v, channel):
+        return texels[int(v * 4) % 4][int(u * 4) % 4][channel]
+
+    material = bpy.data.materials.new("Expression test")
+    mesh.materials.append(material)
+    with tempfile.TemporaryDirectory(prefix="bc2-expressions-") as temporary:
+        for index, color in enumerate(surfaces):
+            material.use_nodes = True
+            nodes = material.node_tree.nodes
+            nodes.clear()
+            emission = nodes.new("ShaderNodeEmission")
+            target = nodes.new("ShaderNodeOutputMaterial")
+            material.node_tree.links.new(
+                emission.outputs[0], target.inputs["Surface"]
+            )
+            builder = ExpressionNodes(
+                material.node_tree,
+                ShaderSurface(color, graph.one, graph),
+                images={7: image},
+                mask_image=(image, masks),
+                axis_conversion=True,
+                unit_scale=1.0,
+            )
+            builder.connect(builder.color_socket(), emission.inputs["Color"])
+            scene.render.filepath = str(Path(temporary) / f"{index}.exr")
+            bpy.ops.render.render(scene=scene.name, write_still=True)
+            rendered = bpy.data.images.load(scene.render.filepath)
+            pixels = list(rendered.pixels)
+            for row in range(8):
+                for column in range(8):
+                    px, pz = (column + 0.5) / 2, (7.5 - row) / 2
+                    py = 1.0 + 0.5 * px - 0.25 * pz
+                    position = (px, py, pz)
+
+                    def leaf(expression):
+                        op, args = expression.op, expression.args
+                        if op == "position":
+                            return position[args[0]]
+                        if op == "camera":
+                            return 20.0
+                        if op == "slope":
+                            return (0.5, None, -0.25)[args[0]]
+                        if op == "mask":
+                            # Sampling stays inside each two-pixel cell.
+                            # These pixel centers sit between two texels.
+                            total = 0.0
+                            for du in (0, 1):
+                                for dv in (0, 1):
+                                    weights = 1.0
+                                    taps = []
+                                    for value, step in ((px, du), (pz, dv)):
+                                        cell = math.floor(value / 2)
+                                        inside = min(
+                                            max(value / 2 - cell, 0.25), 0.75
+                                        )
+                                        point = (cell + inside) * 2 - 0.5
+                                        first = math.floor(point)
+                                        part = point - first
+                                        weights *= part if step else 1 - part
+                                        taps.append(min(first + step, 3))
+                                    if weights:
+                                        total += weights * texels[taps[1]][
+                                            taps[0]
+                                        ][args[0]]
+                            return total
+                        u, v = (
+                            _evaluate(argument, leaf) for argument in args[2:]
+                        )
+                        return texel_at(u, v, args[1])
+
+                    offset = (row * 8 + column) * 4
+                    for channel, expression in enumerate(color):
+                        expected = _evaluate(expression, leaf)
+                        actual = pixels[offset + channel]
+                        if abs(actual - expected) > 0.01:
+                            raise AssertionError(
+                                f"Expression {expression} rendered as "
+                                f"{actual:.4f}, expected {expected:.4f} at "
+                                f"{position}"
+                            )
+            bpy.data.images.remove(rendered)
+    bpy.data.scenes.remove(scene)
+
+
+def _render_values(scene, width: int, height: int):
+    """Render one noise-free frame and return its rows from the bottom."""
+    scene.render.engine = "CYCLES"
+    scene.cycles.use_denoising = False
+    scene.render.resolution_x, scene.render.resolution_y = width, height
+    scene.render.image_settings.file_format = "OPEN_EXR"
+    scene.render.image_settings.color_depth = "32"
+    with tempfile.TemporaryDirectory(prefix="bc2-render-") as temporary:
+        scene.render.filepath = str(Path(temporary) / "frame.exr")
+        bpy.ops.render.render(scene=scene.name, write_still=True)
+        image = bpy.data.images.load(scene.render.filepath)
+        pixels = list(image.pixels)
+        bpy.data.images.remove(image)
+    return [
+        [pixels[(row * width + column) * 4:][:3] for column in range(width)]
+        for row in range(height)
+    ]
+
+
+def _test_level_weather():
+    """Surfaces and the sky render with the light the game shaders compute."""
+    key, top, bottom = (2.0, 1.0, 0.5), (0.2, 0.3, 0.4), (0.4, 0.2, 0.1)
+    weather = LevelWeather(
+        state="weather/test/day",
+        choice="spawn",
+        spawn_states=("weather/test/day",),
+        sun_direction=sun_direction(30.0, 130.0),
+        key_color=key,
+        top_color=top,
+        bottom_color=bottom,
+        sky_constants={},
+        panorama_path=None,
+        panorama_alpha_path=None,
+        fog_points=((0.1, 0.0), (0.3, 0.25), (0.5, 0.5)),
+        view_distance=1000.0,
+    )
+    scene = bpy.data.scenes.new("Weather test")
+    diagnostics = []
+
+    def sky_color(tree, *_):
+        # Half of the direction, plus a power of zero below the horizon.
+        graph = ExpressionGraph()
+        direction = [graph.node("direction", axis) for axis in range(3)]
+        power = graph.node(
+            "exp2",
+            graph.mul(
+                graph.node("log2", graph.maximum(direction[1], graph.zero)),
+                graph.constant(2.0),
+            ),
+        )
+        half = graph.constant(0.5)
+        builder = ExpressionNodes(
+            tree,
+            ShaderSurface(
+                (
+                    graph.add(graph.mul(direction[0], half), half),
+                    power,
+                    graph.add(graph.mul(direction[2], half), half),
+                ),
+                graph.one,
+                graph,
+            ),
+            images={},
+            axis_conversion=True,
+            unit_scale=1.0,
+        )
+        return builder.color_socket()
+
+    with patch.object(blender_addon, "_sky_nodes", sky_color):
+        sun, world = blender_addon._create_weather(
+            SimpleNamespace(scene=scene),
+            None,
+            SimpleNamespace(name="TEST", weather=weather),
+            None,
+            (),
+            SimpleNamespace(axis_conversion=True, unit_scale=0.5),
+            diagnostics,
+            {},
+            scene.collection,
+            import_textures=True,
+        )
+    if diagnostics or scene.world != world:
+        raise AssertionError(f"Unexpected weather result: {diagnostics}")
+    mist = world.mist_settings
+    if abs(mist.start - 50.0) > 0.01 or abs(mist.depth - 400.0) > 0.01:
+        raise AssertionError(f"Mist range is {mist.start}, {mist.depth}")
+
+    camera_data = bpy.data.cameras.new("Weather test")
+    camera = bpy.data.objects.new("Weather test", camera_data)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    camera_data.type = "PANO"
+    camera_data.panorama_type = "EQUIRECTANGULAR"
+    camera.rotation_euler = (math.pi / 2, 0.0, 0.0)
+    scene.cycles.samples = 1
+    scene.cycles.pixel_filter_type = "BOX"
+    scene.cycles.filter_width = 0.01
+    rows = _render_values(scene, 16, 8)
+    for row in range(8):
+        polar = math.pi * (1.0 - (row + 0.5) / 8)
+        for column in range(16):
+            # The camera looks along Blender +Y, which is Frostbite -Z.
+            turn = 2.0 * math.pi * ((column + 0.5) / 16 - 0.5)
+            x = math.sin(polar) * math.sin(turn)
+            z = -math.sin(polar) * math.cos(turn)
+            expected = (
+                x / 2 + 0.5, max(math.cos(polar), 0.0) ** 2, z / 2 + 0.5
+            )
+            if any(
+                abs(actual - value) > 0.02
+                for actual, value in zip(rows[row][column], expected)
+            ):
+                raise AssertionError(
+                    f"Sky is {rows[row][column]} at {row}, {column}, "
+                    f"expected {expected}"
+                )
+
+    # A tilted wall that faces the sun at an angle, seen head on.
+    normal = Vector((-0.6, -0.1, 0.4)).normalized()
+    mesh = bpy.data.meshes.new("Weather test")
+    mesh.from_pydata(
+        [(-9, -9, 0), (9, -9, 0), (9, 9, 0), (-9, 9, 0)], [], [(0, 1, 2, 3)]
+    )
+    material = bpy.data.materials.new("Weather test")
+    material.use_nodes = True
+    nodes = material.node_tree.nodes
+    nodes.clear()
+    diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+    diffuse.inputs["Color"].default_value = (0.5, 0.5, 0.5, 1.0)
+    material.node_tree.links.new(
+        diffuse.outputs[0],
+        nodes.new("ShaderNodeOutputMaterial").inputs["Surface"],
+    )
+    mesh.materials.append(material)
+    wall = bpy.data.objects.new("Weather test", mesh)
+    rotation = normal.to_track_quat("Z", "Y").to_euler()
+    wall.rotation_euler = camera.rotation_euler = rotation
+    camera.location = normal * 5.0
+    camera_data.type = "ORTHO"
+    camera_data.ortho_scale = 1.0
+    scene.collection.objects.link(wall)
+    scene.cycles.samples = 4096
+    scene.cycles.max_bounces = 0
+    color = _render_values(scene, 4, 4)
+    x, y, z = weather.sun_direction
+    toward_sun = -(normal.x * x + normal.z * y - normal.y * z)
+    if not 0.2 < toward_sun < 0.9:
+        raise AssertionError("The wall does not test the angle to the sun")
+    for channel in range(3):
+        actual = sum(pixel[channel] for row in color for pixel in row) / 16
+        expected = 0.5 * (
+            toward_sun * key[channel]
+            + bottom[channel]
+            + (top[channel] - bottom[channel]) * (0.5 + 0.5 * normal.z)
+        )
+        if abs(actual - expected) > 0.02 * expected:
+            raise AssertionError(
+                f"Lit wall is {actual:.4f}, expected {expected:.4f}"
+            )
+    bpy.data.scenes.remove(scene)
+
+
+def _test_visual_terrain():
+    """Terrain faces use their cell's layers, and decals skip empty shaders."""
+    graph = ExpressionGraph()
+    builder = object.__new__(blender_addon._VisualTerrainBuilder)
+    builder.settings = SimpleNamespace(
+        axis_conversion=True, unit_scale=1.0, flip_v=True
+    )
+    builder.import_textures = True
+    builder.use_source_materials = True
+    builder.level_name = "Test"
+    builder.shader_database = ShaderDatabase(materials=(), trailing_bytes=0)
+    builder.diagnostics = []
+    builder.materials = {}
+    known = bpy.data.materials.new("Known layers")
+    builder.materials["terrains/test/known", None] = known
+    road = bpy.data.materials.new("Road")
+    builder.materials["decal", "road"] = (road, True)
+    builder.materials["decal", "empty"] = (None, False)
+
+    def section(shader, first, order):
+        return TerrainDecalSection(
+            shader, "", "", first, 1, (0.0,) * 6, order
+        )
+
+    decals = TerrainDecalMesh(
+        sections=(section("Empty", 0, 0), section("Road", 3, 2)),
+        positions=(
+            (0, 0, 0), (1, 0, 0), (0, 0, 1), (4, 2, 0), (4, 2, 4), (8, 2, 0)
+        ),
+        uvs=((0, 0), (0, 0), (0, 0), (0, 0), (0.5, 3), (1, 0)),
+        colors=((0, 0, 0, 0),) * 3 + ((0.1, 0.2, 0.3, 0.5),) * 3,
+        indices=(0, 1, 2, 3, 4, 5),
+    )
+    tile = TerrainLayerTile(
+        bounds=(0, 0, 0, 2, 10, 2),
+        slot_pitch=66,
+        slot_border=1,
+        slots_across=1,
+        slots_down=1,
+        grid=2,
+        slots=(0,) * 16,
+        cells_per_slot=bytes(16),
+        combinations=bytes((0, 1, 1, 1)),
+        heightfield="Terrains/Test/Test.Heightfield-000",
+        mask_atlas="",
+    )
+    builder.terrain = VisualTerrain(
+        (decals,),
+        (None,),
+        (
+            TerrainCombination("Terrains/Test/Known", "", 1, 0, ()),
+            TerrainCombination("Terrains/Test/Missing", "", 1, 0, ()),
+        ),
+        (tile,),
+    )
+    builder.tiles = {"terrains/test/test.heightfield-000": 0}
+    parsed = TerrainMesh(
+        bounds=(0.0, 0.0, 0.0, 2.0, 10.0, 2.0),
+        source_resolution=3,
+        sample_endian="<",
+        positions=tuple(
+            (float(x), float(z), 0.0) for z in range(3) for x in range(3)
+        ),
+        faces=tuple(
+            face
+            for z in range(2)
+            for x in range(2)
+            for corner in (z * 3 + x,)
+            for face in (
+                (corner, corner + 3, corner + 4),
+                (corner, corner + 4, corner + 1),
+            )
+        ),
+    )
+    obj = blender_addon._create_terrain_object(
+        bpy.context,
+        parsed,
+        {
+            "path": "Terrains/Test/Test.Heightfield-000.res",
+            "archive_path": "Dist/Test.fbrb",
+        },
+        builder.settings,
+    )
+    fallback = bpy.data.materials.new("Fallback")
+    if builder.assign_layers(obj, parsed, lambda: fallback) != 1:
+        raise AssertionError("An undecoded layer combination was not counted")
+    if [slot.material for slot in obj.material_slots] != [known, fallback]:
+        raise AssertionError("Terrain layer material slots are incorrect")
+    if [p.material_index for p in obj.data.polygons] != [0, 0, *(1,) * 6]:
+        raise AssertionError("Terrain faces do not follow their layer cells")
+    if [item["code"] for item in builder.diagnostics] != ["missing_shader_key"]:
+        raise AssertionError("The missing layer shader was not reported")
+
+    (decal,) = builder.create_decals(bpy.context.scene.collection)
+    mesh = decal.data
+    if len(mesh.vertices) != 3 or list(mesh.materials) != [road]:
+        raise AssertionError("Decals that draw nothing were not left out")
+    lift = blender_addon._DECAL_LIFT + 2 * blender_addon._DECAL_ORDER_LIFT
+    _assert_vector(mesh.vertices[1].co, (4.0, -4.0, 2.0 + lift))
+    if json.loads(decal["bc2_decal_sections_not_drawn"]) != ["Empty"]:
+        raise AssertionError("Skipped decals were not recorded")
+    stored = mesh.attributes[blender_addon._DECAL_VERTEX_ATTRIBUTE].data[0]
+    if abs(stored.color[3] - 0.5) > 1e-6:
+        raise AssertionError("Decal vertex opacity was not preserved")
+
+    # Multiplied decals tint what is behind them instead of covering it.
+    surface = ShaderSurface(
+        (graph.constant(0.5),) * 3, graph.one, graph
+    )
+    program = SimpleNamespace(textures=())
+    for flags, linked in ((0x2001, "BSDF_TRANSPARENT"), (0x401, "BSDF_PRINCIPLED")):
+        material = builder._decal_nodes(
+            "Terrains/Test/Puddle",
+            program,
+            surface,
+            ShaderRenderState(flags, 0),
+        )
+        output = next(
+            node
+            for node in material.node_tree.nodes
+            if node.type == "OUTPUT_MATERIAL"
+        )
+        if output.inputs["Surface"].links[0].from_node.type != linked:
+            raise AssertionError("Decal blend mode was not applied")
+
+
 def _test_native_image(context):
     with tempfile.TemporaryDirectory(
         prefix="bc2-native-image-"
@@ -1292,6 +1814,143 @@ def _map_transform(x, y, z):
     values[14] = z
     values[15] = 1.0
     return FrostbiteTransform(tuple(values))
+
+
+def _test_stored_normals():
+    tilted = (0.6, 0.0, 0.8)
+    subset = MeshSubset(
+        name="Lit",
+        positions=((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+        faces=((0, 1, 2),),
+        uvs=((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)),
+        influences=((), (), ()),
+        vertex_stride=32,
+        normals=(tilted, (0.0, 1.0, 0.0), (0.0, 0.0, 0.0)),
+        normal_offset=8,
+    )
+    plain = replace(subset, name="Plain", normals=(), normal_offset=None)
+    settings = SimpleNamespace(
+        axis_conversion=True, unit_scale=2.0, flip_v=True
+    )
+    mesh = blender_addon._combined_level_mesh(
+        MeshAsset(mesh_type=0, endian="<", subsets=(subset, plain)),
+        "StoredNormals",
+        settings,
+    )
+    # Source +Y is up, so it becomes Blender +Z. A zero vector and a subset
+    # without normals both keep the geometric normal.
+    up = (0.0, 0.0, 1.0)
+    expected = ((0.6, -0.8, 0.0), up, up, up, up, up)
+
+    def check(target):
+        for loop, normal in zip(target.loops, target.corner_normals):
+            for actual, wanted in zip(
+                normal.vector, expected[loop.vertex_index]
+            ):
+                if abs(actual - wanted) > 1e-3:
+                    raise AssertionError(
+                        f"Stored normal {loop.vertex_index} is "
+                        f"{tuple(normal.vector)}"
+                    )
+
+    check(mesh)
+    if json.loads(mesh["bc2_normal_offsets"]) != [8, None]:
+        raise AssertionError("Normal offsets were not recorded")
+    with tempfile.TemporaryDirectory() as directory:
+        path = str(Path(directory) / "normals.blend")
+        bpy.data.libraries.write(path, {mesh})
+        with bpy.data.libraries.load(path) as (source, target):
+            target.meshes = list(source.meshes)
+        check(target.meshes[0])
+        bpy.data.meshes.remove(target.meshes[0])
+    numpy_module = blender_addon._np
+    blender_addon._np = None
+    try:
+        fallback = blender_addon._combined_level_mesh(
+            MeshAsset(mesh_type=0, endian="<", subsets=(subset, plain)),
+            "StoredNormalsFallback",
+            settings,
+        )
+    finally:
+        blender_addon._np = numpy_module
+    check(fallback)
+    bpy.data.meshes.remove(mesh)
+    bpy.data.meshes.remove(fallback)
+
+
+def _test_source_render_state():
+    color = ShaderTextureBinding(3, "Textures/Test/Metal_C")
+    grille = ShaderTextureBinding(4, "Textures/Test/Dt_Mesh")
+    noise = ShaderTextureBinding(5, "Textures/TestNoise2")
+    bindings = (color, grille, noise)
+    roles = ("COLOR", "DETAIL", "NOISE")
+    cutout_name = SurfaceShader("Barbwire_Metal", "", "Test/Barbwire_Metal")
+    plain_name = SurfaceShader("Bars", "", "Test/Bars")
+    metal, mesh, fade = "Textures/Test/metal_c", "Textures/Test/Dt_Mesh", (
+        "Textures/TestNoise2",
+        0,
+    )
+
+    def build(surface, flags, sources):
+        material = bpy.data.materials.new("RenderState")
+        nodes, links, shader = blender_addon._material_nodes(material)
+        texture_nodes = []
+        for binding, role in zip(bindings, roles):
+            node = nodes.new("ShaderNodeTexImage")
+            node.name = binding.path
+            texture_nodes.append((binding, role, node))
+        diagnostics = []
+        blender_addon._apply_render_state(
+            material,
+            surface,
+            ShaderMaterial("Test", bindings, (), sources),
+            roles,
+            ShaderRenderState(flags, 51) if flags is not None else None,
+            nodes,
+            links,
+            shader,
+            texture_nodes,
+            diagnostics,
+            texture_nodes[0][2],
+        )
+        alpha = shader.inputs["Alpha"]
+        source = alpha.links[0].from_node if alpha.is_linked else None
+        return material, source, [item["code"] for item in diagnostics]
+
+    # The state wins over a cutout-like name.
+    _, source, codes = build(cutout_name, 0x180, ())
+    if source is not None or codes:
+        raise AssertionError("Opaque source state was cut out by its name")
+
+    # Alpha test on a non-alpha channel, ignoring the distance-fade noise.
+    material, source, codes = build(plain_name, 0x190, ((mesh, 1), fade))
+    separate = material.node_tree.nodes.get("BC2 source coverage channel")
+    if (
+        codes
+        or source is None
+        or source.operation != "GREATER_THAN"
+        or abs(source.inputs[1].default_value - 0.2) > 1e-6
+        or source.inputs[0].links[0].from_socket != separate.outputs[1]
+        or separate.inputs[0].links[0].from_node.name != grille.path
+        or material.surface_render_method != "DITHERED"
+    ):
+        raise AssertionError("Alpha-test channel or cutoff is incorrect")
+
+    material, source, codes = build(plain_name, 0x581, ((metal, 3),))
+    if codes or source is None or source.name != color.path:
+        raise AssertionError("Blended color alpha was not connected")
+
+    _, source, codes = build(plain_name, 0x190, (fade,))
+    if source is not None or codes:
+        raise AssertionError("A distance fade must stay opaque")
+
+    _, source, codes = build(plain_name, 0x581, ((metal, 0), (mesh, 1)))
+    if source is not None or codes != ["shader_alpha_unresolved"]:
+        raise AssertionError("Combined coverage must be reported, not guessed")
+
+    material, source, _ = build(cutout_name, None, ())
+    if source is None or not material["bc2_alpha_mode"].startswith("heuristic"):
+        raise AssertionError("Name fallback is missing without source state")
 
 
 def _test_linked_map_geometry(context):
@@ -1486,11 +2145,11 @@ def _test_destroyed_map_parts():
         mesh_data_path="Objects/Test/House_Mesh_lod0_data.res",
         shader_set_reference=None,
         surfaces=(),
-        destroyed_parts=("lost_dest", "roof_dest"),
+        part_states=(("roof", "lost_dest"), ("roof", "roof_dest")),
     )
     diagnostics = []
-    result, hidden = blender_addon._without_destroyed_parts(
-        repository, parsed, definition, (), diagnostics
+    result, hidden = blender_addon._with_destruction_state(
+        repository, parsed, definition, "INTACT", (), diagnostics
     )
     if paths != ["Objects/Test/House_Mesh.res"] or hidden != ("roof_dest",):
         raise AssertionError("Destroyed map parts were not resolved by name")
@@ -1507,6 +2166,145 @@ def _test_destroyed_map_parts():
     )
     if [polygon.material_index for polygon in mesh.polygons] != [0]:
         raise AssertionError("An emptied subset shifted the material slots")
+
+    # A destroyed object can lose every face and still needs a valid mesh.
+    gone = replace(definition, part_states=(("roof", ""), ("roof_dest", "")))
+    result, hidden = blender_addon._with_destruction_state(
+        repository, parsed, gone, "DESTROYED", (), diagnostics
+    )
+    mesh = blender_addon._combined_level_mesh(
+        result,
+        "GoneParts",
+        SimpleNamespace(axis_conversion=True, unit_scale=1.0, flip_v=True),
+    )
+    if hidden != ("roof", "roof_dest") or len(mesh.polygons):
+        raise AssertionError("Destroyed parts were not removed")
+
+    # A mesh without parts stays whole and says so, except when intact.
+    for state, codes in (
+        ("INTACT", []),
+        ("DAMAGED", []),
+        ("DESTROYED", ["destruction_state_unsupported"]),
+    ):
+        issues = []
+        rigid = replace(parsed, mesh_type=0)
+        result, hidden = blender_addon._with_destruction_state(
+            repository, rigid, gone, state, (), issues
+        )
+        if result is not rigid or hidden or [i["code"] for i in issues] != codes:
+            raise AssertionError("A mesh without parts changed with its state")
+
+
+def _test_standalone_destruction_state():
+    def field(name, value=None, ref=None):
+        return DbxElement(
+            "field",
+            (("name", name), *((("ref", ref),) if ref else ())),
+            value,
+        )
+
+    def references(name, *guids):
+        return DbxElement(
+            "array",
+            (("name", name),),
+            None,
+            tuple(DbxElement("item", (("ref", guid),)) for guid in guids),
+        )
+
+    def instance(guid, *children, kind="GameSharedResources.StaticModelEntityData"):
+        return DbxElement(
+            "instance", (("guid", guid), ("type", kind)), None, children
+        )
+
+    def document(kind):
+        return DbxDocument(
+            DbxElement(
+                "partition",
+                (),
+                None,
+                (
+                    instance(
+                        "E",
+                        field("Mesh", ref="Objects/T/House_Mesh/M"),
+                        references("Components", "P"),
+                        kind=kind,
+                    ),
+                    instance("P", references("HealthStates", "HI", "LO")),
+                    instance("HI", field("Health", "100"), field("MeshName", "Wall")),
+                    instance("LO", field("Health", "0"), field("MeshName", "Wall_dest")),
+                ),
+            )
+        )
+
+    paths = []
+
+    def find_asset(path, _archives):
+        paths.append(path)
+        return {"id": 1, "asset_type": "<non-resource>"}
+
+    repository = SimpleNamespace(
+        catalog=SimpleNamespace(find_asset=find_asset),
+        read_asset=lambda *_args, **_kwargs: (None, b""),
+    )
+    asset = {
+        "path": "Objects/T/House_Mesh.res",
+        "archive_path": "a.fbrb",
+        "platform": "pc",
+    }
+    composite = tuple(
+        CompositePart(name, None, None, 0) for name in ("Wall", "Wall_dest", "Debris")
+    )
+    triangle = MeshSubset(
+        name="Wall",
+        positions=tuple((float(i), float(i % 2), 0.0) for i in range(9)),
+        faces=((0, 1, 2), (3, 4, 5), (6, 7, 8)),
+        uvs=((0.0, 0.0),) * 9,
+        influences=((),) * 9,
+        vertex_stride=48,
+        part_indices=(0,) * 3 + (1,) * 3 + (2,) * 3,
+    )
+    original = blender_addon.parse_dbx
+    try:
+        for state, kind, visible in (
+            ("INTACT", "StaticModelEntityData", {"Wall"}),
+            ("DESTROYED", "StaticModelEntityData", {"Wall_dest"}),
+            # Vehicles keep the part-name rules, which do not know `_dest`.
+            ("DESTROYED", "VehicleEntityData", {"Wall", "Wall_dest"}),
+        ):
+            blender_addon.parse_dbx = lambda _raw, kind=kind: document(kind)
+            settings = SimpleNamespace(
+                axis_conversion=True,
+                unit_scale=1.0,
+                flip_v=True,
+                destruction_state=state,
+            )
+            part_states, hidden = blender_addon._blueprint_part_visibility(
+                repository, asset, composite, settings, []
+            )
+            collection = bpy.data.collections.new("House")
+            bpy.context.scene.collection.children.link(collection)
+            blender_addon._create_mesh_objects(
+                bpy.context,
+                MeshAsset(2, "<", (triangle,)),
+                asset,
+                settings,
+                collection=collection,
+                split_parts=True,
+                composite_parts=composite,
+                part_states=part_states,
+                hidden_parts=hidden,
+            )
+            shown = {
+                child["bc2_part_name"]
+                for child in collection.children_recursive
+                if "bc2_part_name" in child and not child.hide_render
+            }
+            if shown != visible:
+                raise AssertionError(f"{state} {kind} shows {shown}")
+    finally:
+        blender_addon.parse_dbx = original
+    if set(paths) != {"Objects/T/House.dbx"}:
+        raise AssertionError("The sibling blueprint path is wrong")
 
 
 def _test_verified_normal_graph():
@@ -1807,6 +2605,10 @@ def _test_reflected_material_roles():
             ("texture_Texture3",),
         ),
     )
+    if blender_addon._texture_role(
+        "Objects/Test/Textures/Test_Occ_RGB", (), 2
+    ) != "OCCLUSION":
+        raise AssertionError("An Occ_RGB mask was used as a color texture")
     if blender_addon._binding_roles(bark) != (
         "NORMAL",
         "COLOR",
@@ -3549,10 +4351,16 @@ def main():
     _test_mesh(bpy.context)
     _test_composite_parts(bpy.context)
     _test_terrain(bpy.context)
+    _test_expression_nodes()
+    _test_visual_terrain()
+    _test_level_weather()
     _test_native_image(bpy.context)
     _test_python_fallback()
+    _test_stored_normals()
+    _test_source_render_state()
     _test_linked_map_geometry(bpy.context)
     _test_destroyed_map_parts()
+    _test_standalone_destruction_state()
     _test_verified_normal_graph()
     _test_shader_key_alias()
     _test_shader_driven_vehicle_routes()

@@ -55,6 +55,11 @@ def _arguments():
     parser.add_argument("--cache", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--installed", action="store_true")
+    parser.add_argument(
+        "--shard",
+        default="1/1",
+        help="audit only part N of M of the maps, for parallel runs",
+    )
     return parser.parse_args(values)
 
 
@@ -235,6 +240,38 @@ def _binding_record(
     }
 
 
+def _render_state_record(surface, shader_material, roles, variant):
+    """Source state beside the name guess it replaces."""
+    state = shader_material.render_state(variant)
+    guess = blender_addon._surface_uses_alpha(surface)
+    if state is None:
+        return {"state": "unknown", "name_guess": guess, "verdict": "unknown"}
+    channels = blender_addon._coverage_channels(shader_material, roles)
+    if state.alpha_test:
+        kind = "alpha_test" if channels else "distance_fade"
+    elif state.transparent or state.decal:
+        kind = "blend"
+    else:
+        kind = "opaque"
+    needs_alpha = kind in {"alpha_test", "blend"}
+    verdict = (
+        "agree"
+        if needs_alpha == guess
+        else "name_missed_coverage"
+        if needs_alpha
+        else "name_cut_opaque_surface"
+    )
+    return {
+        "state": kind,
+        "flags": state.flags,
+        "alpha_reference": state.alpha_reference,
+        "two_sided": state.two_sided,
+        "channels": [list(channel) for channel in channels],
+        "name_guess": guess,
+        "verdict": verdict,
+    }
+
+
 def _surface_record(
     repository,
     preferred_archives,
@@ -282,6 +319,9 @@ def _surface_record(
         shader_material,
         subset.vertex_stride,
         subset.uv_offsets,
+    )
+    record["render_state"] = _render_state_record(
+        surface, shader_material, roles, variant
     )
     if variant is not None:
         record["variant"] = {
@@ -736,6 +776,8 @@ def main():
             raise AssertionError(
                 f"Expected {EXPECTED_MAPS} PC maps, found {len(levels)}"
             )
+        part, parts = (int(value) for value in arguments.shard.split("/"))
+        levels = levels[part - 1 :: parts]
         results = []
         errors = []
         mesh_cache = {}

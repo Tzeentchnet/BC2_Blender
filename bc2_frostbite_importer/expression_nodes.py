@@ -1,0 +1,410 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""Build Blender shader nodes from ``core.shadergraph`` expressions."""
+
+from __future__ import annotations
+
+from .core.shadergraph import Expression, ShaderSurface
+
+
+_SCALAR_OPERATIONS = {
+    "add": "ADD",
+    "mul": "MULTIPLY",
+    "div": "DIVIDE",
+    "min": "MINIMUM",
+    "max": "MAXIMUM",
+    "lt": "LESS_THAN",
+    "eq": "COMPARE",
+    "sqrt": "SQRT",
+    "exp2": "POWER",
+    "log2": "LOGARITHM",
+    "frac": "FRACT",
+    "floor": "FLOOR",
+    "sin": "SINE",
+    "cos": "COSINE",
+}
+_VECTOR_OPERATIONS = {
+    "add": "ADD",
+    "mul": "MULTIPLY",
+    "div": "DIVIDE",
+    "min": "MINIMUM",
+    "max": "MAXIMUM",
+    "frac": "FRACTION",
+    "floor": "FLOOR",
+    "sin": "SINE",
+    "cos": "COSINE",
+}
+_ROW_NODES = 24
+
+
+class ExpressionNodes:
+    """Turns the expressions of one surface into nodes of one material.
+
+    Matching red, green, and blue expressions share vector nodes, which keeps
+    the graphs small enough to read and to compile quickly.
+    """
+
+    def __init__(
+        self,
+        node_tree,
+        surface: ShaderSurface,
+        *,
+        images: dict[int, object],
+        mask_image: tuple | None = None,
+        axis_conversion: bool,
+        unit_scale: float,
+        uv_flipped: bool = False,
+        uv_map: str = "UVMap",
+        vertex_attribute: str = "",
+    ):
+        self.nodes = node_tree.nodes
+        self.links = node_tree.links
+        self.surface = surface
+        self.graph = surface.graph
+        self.images = images
+        self.mask_image = mask_image
+        self.axis_conversion = axis_conversion
+        self.unit_scale = unit_scale
+        self.uv_flipped = uv_flipped
+        self.uv_map = uv_map
+        self.vertex_attribute = vertex_attribute
+        self._scalars: dict[Expression, object] = {}
+        self._vectors: dict[tuple, object] = {}
+        self._shared: dict[object, object] = {}
+        self._count = 0
+
+    def color_socket(self):
+        return self.vector(self.surface.color)
+
+    def alpha_socket(self):
+        return self.scalar(self.surface.alpha)
+
+    def connect(self, value, socket):
+        """Link a socket, or store a constant as the input's own value."""
+        if hasattr(value, "is_output"):
+            self.links.new(value, socket)
+            return
+        default = socket.default_value
+        if hasattr(default, "__len__"):
+            if not isinstance(value, tuple):
+                value = (value,) * 3
+            socket.default_value = (*value, 1.0)[: len(default)]
+        else:
+            socket.default_value = value
+
+    def _node(self, kind: str):
+        node = self.nodes.new(kind)
+        node.location = (
+            -300 - 190 * (self._count % _ROW_NODES),
+            -600 - 220 * (self._count // _ROW_NODES),
+        )
+        node.hide = True
+        self._count += 1
+        return node
+
+    def _math(self, operation: str, *values):
+        node = self._node("ShaderNodeMath")
+        node.operation = operation
+        for value, socket in zip(values, node.inputs):
+            self.connect(value, socket)
+        return node.outputs[0]
+
+    def _vector_math(self, operation: str, *values):
+        node = self._node("ShaderNodeVectorMath")
+        node.operation = operation
+        for value, socket in zip(values, node.inputs):
+            self.connect(value, socket)
+        return node.outputs["Vector"]
+
+    def _mix(self, data_type: str, condition, a, b):
+        node = self._node("ShaderNodeMix")
+        node.data_type = data_type
+        first = {"FLOAT": 2, "VECTOR": 4}[data_type]
+        self.connect(condition, node.inputs[0])
+        self.connect(b, node.inputs[first])
+        self.connect(a, node.inputs[first + 1])
+        return node.outputs[first // 2 - 1]
+
+    def _components(self, key, create):
+        """Separate a shared vector source once and return its X, Y, Z."""
+        outputs = self._shared.get(key)
+        if outputs is None:
+            node = self._node("ShaderNodeSeparateXYZ")
+            self.links.new(create(), node.inputs[0])
+            outputs = self._shared[key] = tuple(node.outputs)
+        return outputs
+
+    def _source_axis(self, components, axis: int):
+        """Read a Frostbite axis from a Blender-space vector."""
+        if not self.axis_conversion:
+            return components[axis], 1.0
+        return (
+            (components[0], 1.0),
+            (components[2], 1.0),
+            (components[1], -1.0),
+        )[axis]
+
+    def _coordinates(self):
+        node = self._shared.get("coordinates")
+        if node is None:
+            node = self._node("ShaderNodeTexCoord")
+            self._shared["coordinates"] = node
+        return node
+
+    def _camera(self):
+        geometry = self._node("ShaderNodeNewGeometry")
+        distance = self._node("ShaderNodeCameraData").outputs["View Distance"]
+        offset = self._node("ShaderNodeVectorMath")
+        offset.operation = "SCALE"
+        self.links.new(geometry.outputs["Incoming"], offset.inputs[0])
+        self.links.new(distance, offset.inputs["Scale"])
+        return self._vector_math(
+            "ADD",
+            self._coordinates().outputs["Object"],
+            offset.outputs["Vector"],
+        )
+
+    def _leaf(self, expression: Expression):
+        op, args = expression.op, expression.args
+        if op == "position":
+            value, sign = self._source_axis(
+                self._components(
+                    "position", lambda: self._coordinates().outputs["Object"]
+                ),
+                args[0],
+            )
+            scale = sign / self.unit_scale
+            return value if scale == 1.0 else self._math(
+                "MULTIPLY", value, scale
+            )
+        if op == "direction":
+            # In a World, generated coordinates are the view direction.
+            value, sign = self._source_axis(
+                self._components(
+                    "direction",
+                    lambda: self._coordinates().outputs["Generated"],
+                ),
+                args[0],
+            )
+            return value if sign == 1.0 else self._math(
+                "MULTIPLY", value, sign
+            )
+        if op == "camera":
+            value, sign = self._source_axis(
+                self._components("camera", self._camera), args[0]
+            )
+            return self._math("MULTIPLY", value, sign / self.unit_scale)
+        if op == "slope":
+            normal = self._components(
+                "normal", lambda: self._coordinates().outputs["Normal"]
+            )
+            run, sign = self._source_axis(normal, args[0])
+            rise, _ = self._source_axis(normal, 1)
+            return self._math(
+                "DIVIDE",
+                self._math("MULTIPLY", run, -sign),
+                self._math("MAXIMUM", rise, 0.01),
+            )
+        if op == "uv":
+            def uv_output():
+                node = self._node("ShaderNodeUVMap")
+                node.uv_map = self.uv_map
+                return node.outputs["UV"]
+
+            value = self._components("uv", uv_output)[args[0]]
+            if args[0] == 1 and self.uv_flipped:
+                return self._math("SUBTRACT", 1.0, value)
+            return value
+        if op == "vertex":
+            node = self._shared.get("vertex")
+            if node is None:
+                node = self._node("ShaderNodeAttribute")
+                node.attribute_name = self.vertex_attribute
+                self._shared["vertex"] = node
+            if args[0] == 3:
+                return node.outputs["Alpha"]
+            return self._components(
+                "vertex color", lambda: node.outputs["Color"]
+            )[args[0]]
+        if op == "mask":
+            node = self._mask_node()
+            if node is None:
+                return 0.0
+            if args[0] == 3:
+                return node.outputs["Alpha"]
+            return self._components("mask color", lambda: node.outputs["Color"])[
+                args[0]
+            ]
+        if op == "texture":
+            node = self._texture_node(args[0], args[2], args[3])
+            if node is None:
+                # An unbound register; mid grey keeps products plausible.
+                return 0.5
+            if args[1] == 3:
+                return node.outputs["Alpha"]
+            return self._components(
+                ("texture color", args[0], args[2], args[3]),
+                lambda: node.outputs["Color"],
+            )[args[1]]
+        raise ValueError(f"Unknown shader expression: {op}")
+
+    def _image_node(self, image, u: Expression, v: Expression):
+        # Source rows run downward, Blender's V runs upward.
+        graph = self.graph
+        coordinate = self.vector((u, graph.subtract(graph.one, v), None))
+        node = self._node("ShaderNodeTexImage")
+        node.image = image
+        self.connect(coordinate, node.inputs["Vector"])
+        return node
+
+    def _texture_node(self, register: int, u: Expression, v: Expression):
+        key = ("texture", register, u, v)
+        if key not in self._shared:
+            image = self.images.get(register)
+            node = None
+            if image is not None:
+                node = self._image_node(image, u, v)
+                node.label = f"t{register} {image.name}"
+                node["bc2_binding_index"] = register
+            self._shared[key] = node
+        return self._shared[key]
+
+    def _mask_node(self):
+        if "mask" not in self._shared:
+            node = None
+            if self.mask_image is not None:
+                image, masks = self.mask_image
+                graph = self.graph
+                coordinates = []
+                for axis, start, size in (
+                    (0, masks.min_x, masks.width),
+                    (2, masks.min_z, masks.height),
+                ):
+                    # Stay half a pixel inside each cell: the next cell may
+                    # use the same channel for another layer.
+                    cell = graph.mul(
+                        graph.add(
+                            graph.node("position", axis),
+                            graph.constant(-start),
+                        ),
+                        graph.constant(1.0 / masks.cell_size),
+                    )
+                    half = 0.5 / masks.cell_pixels
+                    inside = graph.minimum(
+                        graph.maximum(
+                            graph.node("frac", cell), graph.constant(half)
+                        ),
+                        graph.constant(1.0 - half),
+                    )
+                    coordinates.append(
+                        graph.mul(
+                            graph.add(graph.node("floor", cell), inside),
+                            graph.constant(masks.cell_pixels / size),
+                        )
+                    )
+                node = self._image_node(image, *coordinates)
+                node.name = "BC2 terrain layer masks"
+                node.label = "Terrain layer masks"
+                node.extension = "EXTEND"
+            self._shared["mask"] = node
+        return self._shared["mask"]
+
+    def scalar(self, expression: Expression):
+        if expression.value is not None:
+            return expression.value
+        known = self._scalars.get(expression)
+        if known is None:
+            known = self._scalars[expression] = self._build_scalar(expression)
+        return known
+
+    def _build_scalar(self, expression: Expression):
+        op, args = expression.op, expression.args
+        if op == "select":
+            condition, a, b = args
+            return self._mix(
+                "FLOAT",
+                self.scalar(condition),
+                self.scalar(a),
+                self.scalar(b),
+            )
+        operation = _SCALAR_OPERATIONS.get(op)
+        if operation is None:
+            return self._leaf(expression)
+        if op == "add" and args[0].op == "mul":
+            return self._math(
+                "MULTIPLY_ADD",
+                *(self.scalar(value) for value in args[0].args),
+                self.scalar(args[1]),
+            )
+        values = [self.scalar(value) for value in args]
+        if op == "exp2":
+            values.insert(0, 2.0)
+        elif op == "log2":
+            # Blender returns 0 for log(0), which would turn 0 ** n into 1.
+            values = [self._math("MAXIMUM", values[0], 2.0**-126), 2.0]
+        elif op == "eq":
+            values.append(0.0)
+        return self._math(operation, *values)
+
+    def vector(self, lanes: tuple):
+        """Build three expressions; a lane of None may hold anything."""
+        used = [lane for lane in lanes if lane is not None]
+        if all(lane.value is not None for lane in used):
+            return tuple(
+                0.0 if lane is None else lane.value for lane in lanes
+            )
+        if all(lane is used[0] for lane in used):
+            return self.scalar(used[0])
+        known = self._vectors.get(lanes)
+        if known is None:
+            known = self._vectors[lanes] = self._build_vector(lanes, used)
+        return known
+
+    def _build_vector(self, lanes: tuple, used: list):
+        op = used[0].op
+        if all(lane.op == op for lane in used):
+            if op == "texture" and None not in lanes:
+                sources = {
+                    (lane.args[0], lane.args[2], lane.args[3])
+                    for lane in lanes
+                }
+                if len(sources) == 1 and [
+                    lane.args[1] for lane in lanes
+                ] == [0, 1, 2]:
+                    node = self._texture_node(*sources.pop())
+                    return 0.5 if node is None else node.outputs["Color"]
+            if op == "select" and len({lane.args[0] for lane in used}) == 1:
+                return self._mix(
+                    "VECTOR",
+                    self.scalar(used[0].args[0]),
+                    self.vector(self._argument(lanes, 1)),
+                    self.vector(self._argument(lanes, 2)),
+                )
+            if op == "add" and all(lane.args[0].op == "mul" for lane in used):
+                products = self._argument(lanes, 0)
+                return self._vector_math(
+                    "MULTIPLY_ADD",
+                    self.vector(self._argument(products, 0)),
+                    self.vector(self._argument(products, 1)),
+                    self.vector(self._argument(lanes, 1)),
+                )
+            operation = _VECTOR_OPERATIONS.get(op)
+            if operation is not None:
+                return self._vector_math(
+                    operation,
+                    *(
+                        self.vector(self._argument(lanes, index))
+                        for index in range(len(used[0].args))
+                    ),
+                )
+        node = self._node("ShaderNodeCombineXYZ")
+        for lane, socket in zip(lanes, node.inputs):
+            if lane is not None:
+                self.connect(self.scalar(lane), socket)
+        return node.outputs[0]
+
+    @staticmethod
+    def _argument(lanes: tuple, index: int) -> tuple:
+        return tuple(
+            None if lane is None else lane.args[index] for lane in lanes
+        )

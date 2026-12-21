@@ -147,7 +147,9 @@ Stone
 SeaBed
 ```
 
-The importer writes the decoded indices to a file-backed L8 DDS, samples it
+BF1943 terrain uses this map for color. PC terrain uses it only when its
+[`VisualTerrain`](#pc-visualterrain) or shaders cannot be read. The importer
+writes the decoded indices to a file-backed L8 DDS, samples it
 with nearest filtering over global `-1024..1024` terrain UVs, and selects
 source detail textures recovered from the level shader database. Current
 source-backed layer choices cover default ground, grass, dirt, tarmac,
@@ -187,9 +189,8 @@ Instead it contains `MP_001.MaskTileAtlas.res` and `MP_001.Visual.res`.
 
 The Xbox atlas header identifies a 2048 x 1024, one-mip texture with format
 code `3` and a 1,048,576-byte BC1 block payload. Format-code-3 BC1 storage is
-implemented by the texture decoder. `VisualTerrain` retains compiled terrain
-shader paths and the runtime tile/material records, but their record
-boundaries and mapping back to the DBX mask regions are not decoded.
+implemented by the texture decoder. The Xbox `VisualTerrain` has not been
+checked against the PC layout below and is not read.
 
 The level DBX separately contains 22 `TerrainSplineData` records: 20 Road, one
 River, and one Lake plane. Spline control points use a four-component
@@ -202,14 +203,114 @@ The public
 [`Bad-Company-2-Map-Editor`](https://github.com/Powback/Bad-Company-2-Map-Editor)
 corroborates the spline relationships, but only triangulates a plane when
 `PlaneType` is `Lake`; it does not implement Road/River rendering, full decals,
-the mask atlas, or blend arithmetic. The importer now reports the full/group/
-spline record counts in map diagnostics rather than silently implying that
-the physical-material approximation includes them.
+the mask atlas, or blend arithmetic. The importer does not read these authoring
+records for color. On PC it uses the compiled `VisualTerrain` described next.
+On BF1943 it reports the full/group/spline record counts in map diagnostics,
+because the physical-material approximation does not include them.
 
-Still unknown are `VisualTerrain` tile records, the exact decoded mask-atlas
-region mapping, layer composition order at runtime, and the shader
-arithmetic/constants. These remain blockers for faithful terrain decal
-rendering.
+## PC VisualTerrain
+
+`<terrain>.Visual.res` holds the compiled decal meshes and the layer choice
+for every terrain cell. The layout comes from
+[openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter). It is
+**verified** here on PC retail: every distinct file behind the 33 maps reads to
+its exact last byte. The parser is
+[`visualterrain.py`](../../bc2_frostbite_importer/core/visualterrain.py). It
+accepts only this little-endian PC form. Xbox 360, BF1943, and PS3 files are
+**unknown**.
+
+All integers and floats are little-endian and unaligned. `text` is a
+NUL-terminated string. The file has no header or stored offsets, so each part
+starts where the previous one ends:
+
+| Order | Type | Meaning |
+|---:|---|---|
+| 1 | `uint32` | tile count `N` |
+| 2 | decal mesh x `N` | full decal geometry, one per tile |
+| 3 | decal mesh x `N` | the same sections with fewer triangles |
+| 4 | `uint32` + records | layer combinations |
+| 5 | `uint32` + records | layer tiles; the count equals `N` |
+
+bc2-exporter treats part 3 as zero padding. That holds only for tiles without
+decals, whose empty meshes are four zero words. Where a tile has decals, part 3
+is a second, coarser mesh.
+
+### Decal mesh
+
+| Order | Type | Meaning |
+|---:|---|---|
+| 1 | `uint32` | section count |
+| 2 | sections | see below |
+| 3 | `uint32` | vertex count |
+| 4 | `uint32` | vertex bytes, always vertex count x 28 |
+| 5 | `uint32` | index count |
+| 6 | bytes | vertices |
+| 7 | `uint32[]` | indices, a triangle list |
+
+A section is three `text` fields (shader key, a second name of **unknown** use,
+undergrowth shader), then `uint32` first index, `uint32` triangle count,
+`float32[6]` bounds, and a `uint32` flag. Using the flag as a draw order is
+**heuristic**.
+
+| Vertex offset | Type | Meaning |
+|---:|---|---|
+| `0x00` | `float32[3]` | world position |
+| `0x0C` | `float32[2]` | texture coordinate |
+| `0x14` | `float16[4]` | component 3 is opacity; 0-2 are **unknown** |
+
+### Layer combinations
+
+| Order | Type | Meaning |
+|---:|---|---|
+| 1 | `text` x 2 | terrain shader key, undergrowth shader key |
+| 2 | `uint32` | layer count |
+| 3 | `uint32` | masked layer count |
+| 4 | `uint32` + groups | undergrowth groups |
+
+Each undergrowth group is a `uint32` count of items. An item is three `text`
+names, `float32[12]` parameters, and two bytes. They are parsed but their
+meaning is **unknown**, and undergrowth is not created.
+
+### Layer tile
+
+`G` is the grid size; the tile is split into `G` x `G` square cells.
+
+| Relative offset | Type | Meaning |
+|---:|---|---|
+| `0x00` | `float32[6]` | minimum XYZ, maximum XYZ in world space |
+| `0x18` | `uint32` | mask slot pitch in pixels |
+| `0x1C` | `uint32` | slot border in pixels |
+| `0x20` | `uint32` | slots across the atlas |
+| `0x24` | `uint32` | slots down the atlas |
+| `0x28` | `uint32` | `G` |
+| `0x2C` | `uint16[G*G][4]` | atlas slot for each of four masked layers |
+| `0x2C + 8*G*G` | `uint8[G*G][4]` | cells covered by that slot, per axis |
+| `0x2C + 12*G*G` | `uint32` | `G` again |
+| `0x30 + 12*G*G` | `uint8[G*G]` | layer combination index |
+| `0x30 + 13*G*G` | `text` x 2 | heightfield path, mask atlas path |
+
+The cell index is `row * G + column`. Columns run along +X and rows along +Z.
+This orientation is **verified** two ways: cell combinations line up best with
+the physical-material map in this orientation, and masks continue across cell
+edges.
+
+### Mask atlas
+
+The PC `MaskTileAtlas` is an L8 texture. Retail slots have a 66-pixel pitch and
+a one-pixel border, leaving 64 usable pixels. A slot can cover several cells.
+It then spans a block of `n` x `n` cells aligned to multiples of `n`, where `n`
+is the `uint8` above. The importer unpacks the slots into one RGBA image per
+cell size at the density of the finest slot, with masked layers 0-3 in R, G,
+B, and A.
+
+How the layers combine is not in this file. It exists only in the compiled
+shaders; see
+[Terrain layer and decal shaders](../shaders-and-materials.md#pc-terrain-layer-and-decal-shaders).
+
+This reader is for preview. It keeps the unknown fields it reads, but no writer
+exists. Unpacking the atlas, dropping undrawn decals, and lifting decals off
+the ground are one-way changes and must not be used to rebuild a
+`VisualTerrain`.
 
 See [`terrain.py`](../../bc2_frostbite_importer/core/terrain.py).
 
@@ -363,6 +464,19 @@ information. It is why unused transform words can appear as large decimal
 integers even when the meaningful 3x3 and translation values decode as
 floats.
 
+#### Numeric values in float fields
+
+A positive `float32` below about 2.4e-38 also has a zero top byte, so the
+heuristic renders it as an integer. For example, word `0x00025000` is about
+2.1e-40 but is rendered as `151552`. **Verified (PC retail):** this happens in
+the near-zero rotation terms of real placement transforms.
+
+**Implemented:** placement, grouped Havok, and vehicle-component transforms
+convert integer text back to the original word and read it as `float32`
+(`float32_from_text`). The generic tree and XML output still show the integer
+text. BF1943 maps use the same code but were not rerun with this change. Other
+consumers of generic DBX float fields must do the same.
+
 The parser rejects unmatched close records, unclosed containers, documents
 with zero or multiple roots, and roots whose tag is not `partition`.
 `DbxDocument` indexes direct child `instance` elements by case-insensitive
@@ -432,8 +546,9 @@ retail instance type names.
 | General vehicle child transforms, pivots, constraints, health switching, detachable/loose-part behavior, and destruction sequencing | Not reconstructed; only verified mesh-set bind transforms, named state visibility, and direct track transforms are applied |
 | Havok shapes, collision meshes, rigid bodies, constraints, fake hinges/springs, and physics materials | Not imported; the group path consumes only the companion placement arrays |
 | Soldier gameplay, AI, kit/weapon logic, damage, movement state machines, and arbitrary animation-graph nodes, conditions, blends, transitions, or playback-rate logic | Not imported; only the explicit mesh and bounded clip-reference links above are followed |
-| Lights, particles, effects, sounds, weather, triggers, objectives, spawn/game-mode logic, dynamic culling, and other non-visual level systems | Ignored by complete-map visual assembly; references without a supported static mesh are reported or skipped |
-| Terrain full/group/spline decal contents, spline geometry, authoring mask entries, layer order, and `VisualTerrain` runtime records | Counts and source evidence may be reported, but no faithful Blender terrain-decal graph is produced |
+| PC weather system, start state, sun, ambient light, and sky | Imported as a sun lamp and World; see [Weather, sun, and sky](weather.md) |
+| Local lights, particles, effects, sounds, weather changes, triggers, objectives, spawn/game-mode logic, dynamic culling, and other non-visual level systems | Ignored by complete-map visual assembly; references without a supported static mesh are reported or skipped |
+| Terrain full/group/spline decal contents, spline geometry, authoring mask entries, and layer order | Not read from DBX. PC maps use the compiled [`VisualTerrain`](#pc-visualterrain) instead; BF1943 maps only report record counts |
 | Unknown value-type nibbles, exact scalar types, and unsupported numeric widths | No reliable binary decode; the generic fallback must not be treated as proof of correctness |
 | DBX editing, binary writing, or XML-to-DBX conversion | Unsupported |
 

@@ -5,8 +5,8 @@
 The implemented whole-map path targets both the **PC retail** build and the
 verified **Battlefield 1943 Xbox LIVE** package. PC resolver, MeshData,
 material, and terrain-material-map coverage has been audited across all 33
-discovered level/terrain archive pairs; its strict Blender scene save/reopen
-integration remains `MP_001`. All five BF1943 level graphs resolve, and
+discovered level/terrain archive pairs. Four maps pass Blender import, save,
+and reopen: `MP_001`, `MP_005`, `MP_007`, and `SP_04`. All five BF1943 level graphs resolve, and
 representative one-tile and 13-tile maps pass Blender construction and
 save/reopen validation.
 
@@ -16,12 +16,14 @@ Both paths import the verified static visual foundation:
 - Forest, Middlegrowth, Rigid, and Static compact model groups;
 - all indexed terrain heightfields;
 - the level WaterMesh;
+- on PC, the sun, ambient light, and sky of the state the map starts in; see
+  [Weather, sun, and sky](weather.md);
 - PC mesh surface sets and texture bindings from the level DX11 shader
   database;
 - BF1943 mesh surface keys and texture bindings from the level version-117
   Xbox shader database.
 
-Dynamic game logic, effects, weather, collision, AI, destruction state, audio,
+Dynamic game logic, effects, weather changes, collision, AI, destruction state, audio,
 and runtime culling are not reconstructed as Blender scene behavior.
 
 BF1943 material reconstruction is intentionally narrower than PC. Its
@@ -252,42 +254,76 @@ width of each decoded health value.
 **Unknown:** runtime threshold comparison, the initial visibility of
 single-state parts, the meaning and timing of whole-building collapse,
 part-link propagation, spawned physics, effect timing, and Xbox 360
-equivalence. The importer treats single-state parts as intact. The warehouse
+equivalence. The importer shows single-state parts in every state. The warehouse
 stores `DestroyRuinPartPercentage = 75` and
 `ManyPartsDestroyedPercentage = 80`, but their runtime semantics are not
 established. Effects referenced by a health state corroborate a relationship
 between damage and effects; they do not prove that particles conceal a
-transition. Standalone composite imports do not interpret this building DBX
-graph. These previews are not an exporter-safe destruction specification.
+transition. These previews are not an exporter-safe destruction specification.
 
-### Default map state
+### Destruction states
 
-**Implemented:** complete-map import shows each placement in its intact
-state. For the blueprint entity's `Components[]`, including nested components,
-the highest `Health` state is intact. A `MeshName` used only by lower states
-is matched case-insensitively to the ordered LOD0 mesh-set part names, and the
-triangles with that part ID are left out of the shared map mesh. This applies
-to any composite placement with health states, not only buildings.
+**Implemented:** a map, and a directly imported building or prop, can show
+its destructible objects in one of three states. Each entry of the blueprint
+entity's `Components[]`, including nested components, shows one of its own
+health states:
+
+| Destruction state | Health state shown for each component |
+|---|---|
+| Intact (default) | The highest `Health` |
+| Damaged | The lowest `Health` that still names a mesh |
+| Destroyed | The lowest `Health`, which often has no mesh |
+
+The three choices are **heuristic** presets. Nothing in the data says that a
+whole object is ever in one of them, and the game changes each component
+separately.
+
+`MeshName` is matched case-insensitively to the ordered
+[mesh-set part names](meshes.md). A part stays visible if any component shows
+it. A component with a single state always shows that state, and a part that no
+state names always stays. The rule applies to any composite with health states,
+not only buildings.
+
+A name that matches no part never hides anything in its place. The component
+shows its nearest healthier state that does match, and the mesh is reported as
+`destroyed_part_names_unmatched`. Rigid and skinned meshes have no separate
+parts, so their health states cannot be matched. They stay whole, and are
+reported as `destruction_state_unsupported` when the chosen state would have
+changed them.
 
 Compact model groups have no component graph in the sampled levels. For a
 grouped `<Object>_Mesh`, the importer reads the sibling blueprint
 `<Object>.dbx` and uses its health states only when exactly one entity there
 has the same `Mesh` reference. Otherwise the grouped object keeps every part.
 All 947 grouped composite placements in `MP_001` and 1,005 in `MP_006` had one
-such entity.
+such entity. Direct imports of an `<Object>_Mesh.res` use the same sibling
+rule. Vehicles are excluded and keep their
+[assembly rules](#modular-entity-assembly-versus-map-placement).
 
-| PC level | Mesh variants with damaged parts | Direct + grouped placements | Their LOD0 triangles before | After |
-|---|---:|---:|---:|---:|
-| `MP_001` | 22 | 209 + 413 | 798,921 | 431,639 |
-| `MP_006` | 40 | 272 + 288 | 719,739 | 454,421 |
+**Verified (PC retail):** the rule was run on all 33 PC maps. Totals count each
+map's mesh variants once, not each placement.
 
-Every damaged part name matched a mesh-set part in both levels. A name that
-does not match is kept visible and reported as
-`destroyed_part_names_unmatched`. The hidden names are stored on the mesh as
-`bc2_hidden_destroyed_parts`. The geometry is **omitted**, not hidden in
-Blender, so reimport with **Composite Visibility** set to **Show All Imported
-Parts** to get it back. The same rule runs for BF1943 maps but has not been
-checked on BF1943 media.
+| | Intact | Damaged | Destroyed |
+|---|---:|---:|---:|
+| Composite variants with hidden parts, of 1,962 | 823 | 823 | 1,962 |
+| Their LOD0 triangles, of 5,344,485 | 4,689,204 | 4,371,576 | 2,272,892 |
+| Variants left without triangles | 0 | 0 | 425 |
+| Unmatched part names | 0 | 0 | 0 |
+| Rigid or skinned variants that stay whole | - | 20 | 1,123 |
+
+The last row matters for **Destroyed**: 16,124 placements, mostly small
+single-piece props, stay whole. Of the 2,292 components surveyed, most have
+one mesh and an empty lowest state, so **Damaged** leaves them whole too. No
+component has two states with the same `Health`. How the states look has not
+been compared with the game.
+
+In maps, hidden parts are **omitted** from the mesh and listed in its
+`bc2_hidden_parts` property. A fully destroyed object keeps its placement with
+an empty mesh. Reimport to change the state, or set **Composite Visibility**
+to **Show All Imported Parts** to keep every part. A direct import keeps the
+hidden parts in hidden collections. The map or root collection records the
+choice in `bc2_destruction_state`. The same rule runs for BF1943 maps but has
+not been checked on BF1943 media.
 
 ## Required PC archives
 
@@ -431,6 +467,12 @@ serialized order is not necessarily numerically sorted.
 
 ## Placement transforms
 
+**Verified (PC retail):** all placements in the 33 PC maps have axis scales
+between 0.1 and 10. Transform words must be read as big-endian `float32`. The
+generic DBX text shows very small floats as large integers, which once
+stretched 56 placements across eight maps by up to about 190,000 times. See
+[numeric arrays](terrain-and-dbx.md#numeric-values-in-float-fields).
+
 A placement transform is a 16-value column-major numeric DBX field. Its source
 matrix is reconstructed as:
 
@@ -492,28 +534,32 @@ material map.
 |---|---:|
 | Completed level/terrain pairs | 33 of 33 |
 | Serialized placements | 192,022 |
-| Mesh/material variants | 6,425 |
+| Mesh/material variants | 6,508 |
 | Unique MeshData paths parsed | 1,194 |
-| Assigned visible subsets | 14,367 |
-| Exact shader-key resolutions | 14,367 |
-| Texture bindings / missing indexed textures | 60,664 / 0 |
+| Assigned visible subsets | 14,553 |
+| Exact shader-key resolutions | 14,553 |
+| Texture bindings / missing indexed textures | 61,352 / 0 |
 | Resolved heightfield paths | 321 |
 | Resolved WaterMesh paths | 33 |
 | Terrain material classes / source-textured classes | 223 / 184 |
 
+Mesh/material variants here are resolver definitions, which also differ by their
+health states. A scene shares one mesh between those that look the same.
+
 All subset/surface assignments used the longest normalized suffix; no
 index-order fallback was required. The audit also retains 791 expected
-nonvisual references, one explicit unsupported-terrain-decal diagnostic per
-map, and two missing shader-reference reports for the same unused MP_005
+nonvisual references and two missing shader-reference reports for the same unused MP_005
 industry-skyline surface in its base and SR graphs.
 
 This establishes broad parser and source-resolution coverage. It does not
 claim visual parity for 33 generated Blender scenes: arbitrary shader
-arithmetic, 345 routes to currently unexposed vertex offsets, 7,005 semantic
-UV fallbacks, terrain decals, and 39 terrain classes without an
-evidence-backed source texture remain explicit limitations. `MP_001` remains
-the saved/reopened scene with strict placement, collection, terrain-contact,
-material-graph, and image checks.
+arithmetic, 345 routes to currently unexposed vertex offsets, 7,029 semantic
+UV fallbacks, and approximated terrain terms remain explicit limitations. The
+39 unmatched terrain classes now matter only where a map falls back to its
+material map. `MP_001` has the
+strictest saved-scene checks, including terrain contact and named placements.
+`MP_005`, `MP_007`, and `SP_04` have recorded counts for placements, meshes,
+triangles, images, and diagnostics, plus finite-transform and scale checks.
 
 ## Mesh and instance strategy
 
@@ -581,7 +627,9 @@ BC2_<LEVEL>
   Rigid Group
   Static Group
   Terrain
+  Terrain Decals
   Water
+  Lighting
   Diagnostics
 ```
 
@@ -600,15 +648,17 @@ The saved validation scene reopens with these collection counts:
 | Rigid Group | 97 |
 | Static Group | 1,554 |
 | Terrain | 13 |
+| Terrain Decals | 2 |
 | Water | 1 |
+| Lighting | 1 |
 | Diagnostics | 1 |
 
 ## Remaining map work
 
-- Terrain physical-material indices are decoded and approximated with source
-  detail textures. Full/group/spline decal records and their authoring mask
-  bounds are now identified, but compiled `VisualTerrain` records, atlas
-  regions, exact shader constants, and blend arithmetic are not decoded.
+- PC terrain color and decals come from `VisualTerrain` and the compiled
+  shaders. They have not been compared with in-game images, and terrain normal
+  maps and undergrowth are not imported. BF1943 terrain still uses the
+  physical-material approximation, without decals.
 - Water geometry imports with its complete 32-bit topology, including the
   `MP_001` harbor. Its material is an explicit approximation.
 - Shader binding recovery does not yet recover every shader constant,
@@ -620,7 +670,7 @@ The saved validation scene reopens with these collection counts:
 - Static cull trees are visibility structures and are not required for the
   verified placement set; importing them as visibility metadata is optional
   future work.
-- Destructible states, collision, lights, particles, weather, sound, animation,
+- Changing destruction states after import, collision, local lights, particles, fog, sound, animation,
   and game logic remain outside the current static scene foundation.
 
 See also [Terrain and DBX](terrain-and-dbx.md),

@@ -26,6 +26,7 @@ from bc2_frostbite_importer.core.level import (
     index_level_archives,
 )
 from bc2_frostbite_importer.core.repository import AssetRepository
+from bc2_frostbite_importer.core.source import PC_SOURCE_KINDS
 
 
 def _arguments():
@@ -38,6 +39,11 @@ def _arguments():
     parser.add_argument("--terrain-resolution", type=int, default=1024)
     parser.add_argument("--no-materials", action="store_true")
     parser.add_argument("--pack-images", action="store_true")
+    parser.add_argument(
+        "--destruction-state",
+        choices=("INTACT", "DAMAGED", "DESTROYED"),
+        default="INTACT",
+    )
     return parser.parse_args(arguments)
 
 
@@ -66,7 +72,7 @@ def _validate_resolved_model(level_scene):
         return
     checks = {
         "placements": (len(level_scene.placements), 5380),
-        "mesh variants": (len(level_scene.meshes), 211),
+        "mesh variants": (len(level_scene.meshes), 213),
         "unique mesh resources": (
             len(
                 {
@@ -84,14 +90,12 @@ def _validate_resolved_model(level_scene):
         for name, (actual, expected) in checks.items()
         if actual != expected
     ]
+    if level_scene.visual_terrain_path is None:
+        failures.append("terrain layers and decals were not resolved")
     issue_codes = [issue.code for issue in level_scene.issues]
-    if issue_codes != (
-        ["non_visual_reference"] * 24
-        + ["unsupported_terrain_visual_decals"]
-    ):
+    if issue_codes != ["non_visual_reference"] * 24:
         failures.append(
-            "issues: expected 24 non_visual_reference entries and one "
-            "unsupported_terrain_visual_decals entry, got "
+            "issues: expected 24 non_visual_reference entries, got "
             + json.dumps(issue_codes)
         )
     if level_scene.terrain_material_map_path is None:
@@ -636,6 +640,343 @@ def _validate_bf1943_saved_scene(
     }
 
 
+MP_001_TERRAIN = {
+    "decal_materials": 3,
+    "decal_objects": 2,
+    "decal_triangles": 9_330,
+    "layer_materials": 57,
+    "masked_materials": 52,
+}
+
+MP_001_WEATHER = {
+    "sky": "resolved sky shader",
+    "state": "weather/r_mp01/states/mp01_midday_sunny2",
+    "sun_direction": [-0.903, -0.299, -0.309],
+}
+
+# Counts recorded from the PC retail disc. MP_001 has its own, deeper checks.
+PC_LEVELS = {
+    "MP_005": {
+        "alpha_modes": {
+            "source alpha test on A": 16,
+            "source alpha test on R": 1,
+            "source alpha test without a texture channel; kept opaque": 5,
+            "unresolved source coverage; kept opaque": 5,
+        },
+        "diagnostics": {
+            "missing_shader_reference": 1,
+            "non_visual_reference": 3,
+            "shader_alpha_unresolved": 5,
+            "shader_uv_route_unavailable": 10,
+            "shader_uv_transform_unsupported": 158,
+        },
+        "heightfields": 1,
+        "images": 194,
+        "mesh_variants": 174,
+        "meshes_with_hidden_parts": 20,
+        "meshes_with_stored_normals": 174,
+        "placements": 4807,
+        "terrain": {
+            "decal_materials": 1,
+            "decal_objects": 1,
+            "decal_triangles": 6_458,
+            "layer_materials": 50,
+            "masked_materials": 45,
+        },
+        "triangles": 302_983,
+        "water_meshes": 1,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/r_mp005/states/day_1",
+            "sun_direction": [0.653, 0.743, -0.146],
+        },
+    },
+    "MP_007": {
+        "alpha_modes": {
+            "source alpha test on A": 28,
+            "source alpha test on G": 3,
+            "source alpha test without a texture channel; kept opaque": 10,
+            "unresolved source coverage; kept opaque": 8,
+        },
+        "diagnostics": {
+            "non_visual_reference": 2,
+            "shader_alpha_unresolved": 8,
+            "shader_uv_route_unavailable": 4,
+            "shader_uv_transform_unsupported": 185,
+        },
+        "heightfields": 13,
+        "images": 195,
+        "mesh_variants": 187,
+        "meshes_with_hidden_parts": 30,
+        "meshes_with_stored_normals": 187,
+        "placements": 5352,
+        "terrain": {
+            "decal_materials": 2,
+            "decal_objects": 1,
+            "decal_triangles": 7_896,
+            "layer_materials": 33,
+            "masked_materials": 29,
+        },
+        "triangles": 255_139,
+        "water_meshes": 1,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/r_mp07/states/state1",
+            "sun_direction": [-0.026, -0.763, -0.646],
+        },
+    },
+    "SP_04": {
+        "alpha_modes": {
+            "source alpha test on A": 26,
+            "source alpha test on G": 3,
+            "source alpha test without a texture channel; kept opaque": 8,
+            "source blend on A": 3,
+            "unresolved source coverage; kept opaque": 18,
+        },
+        "diagnostics": {
+            "non_visual_reference": 27,
+            "shader_alpha_unresolved": 18,
+            "shader_uv_route_unavailable": 5,
+            "shader_uv_transform_unsupported": 173,
+        },
+        "heightfields": 37,
+        "images": 205,
+        "mesh_variants": 223,
+        "meshes_with_hidden_parts": 30,
+        "meshes_with_stored_normals": 223,
+        "placements": 4547,
+        "terrain": {
+            "decal_materials": 2,
+            "decal_objects": 1,
+            "decal_triangles": 14_512,
+            "layer_materials": 29,
+            "masked_materials": 27,
+        },
+        "triangles": 202_716,
+        "water_meshes": 1,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/r_sp04/states/sp04_intro_minigunrun",
+            "sun_direction": [-0.2, -0.923, -0.328],
+        },
+    },
+}
+
+
+# Recorded for the states that are not the default.
+DESTRUCTION_STATES = {
+    ("MP_001", "DAMAGED"): {
+        "empty_meshes": 0,
+        "meshes_with_hidden_parts": 22,
+        "triangles": 270_805,
+        "unsupported": 0,
+        "unmatched": 0,
+    },
+    ("MP_001", "DESTROYED"): {
+        "empty_meshes": 14,
+        "meshes_with_hidden_parts": 64,
+        "triangles": 223_925,
+        "unsupported": 18,
+        "unmatched": 0,
+    },
+    ("MP_007", "DAMAGED"): {
+        "empty_meshes": 0,
+        "meshes_with_hidden_parts": 30,
+        "triangles": 238_776,
+        "unsupported": 1,
+        "unmatched": 0,
+    },
+    ("MP_007", "DESTROYED"): {
+        "empty_meshes": 14,
+        "meshes_with_hidden_parts": 67,
+        "triangles": 141_420,
+        "unsupported": 36,
+        "unmatched": 0,
+    },
+}
+
+
+def _terrain_observations(root):
+    """Check saved terrain layers and decals, and count what they contain."""
+    terrain = list(root.children["Terrain"].objects)
+    decals = list(root.children["Terrain Decals"].objects)
+    layers = {
+        slot.material for obj in terrain for slot in obj.material_slots
+    }
+    decal_materials = {
+        slot.material for obj in decals for slot in obj.material_slots
+    }
+    for material, status in (
+        *((item, "resolved terrain layer shader") for item in layers),
+        *((item, "resolved terrain decal shader") for item in decal_materials),
+    ):
+        if material is None or material["bc2_material_status"] != status:
+            raise AssertionError(f"Terrain material is unresolved: {material}")
+        for node in material.node_tree.nodes:
+            if node.type != "TEX_IMAGE":
+                continue
+            path = Path(bpy.path.abspath(node.image.filepath))
+            if node.image.alpha_mode != "CHANNEL_PACKED" or not path.is_file():
+                raise AssertionError(f"Terrain image is unusable: {path}")
+    for obj in terrain:
+        indices = [0] * len(obj.data.polygons)
+        obj.data.polygons.foreach_get("material_index", indices)
+        if set(indices) != set(range(len(obj.material_slots))):
+            raise AssertionError(f"{obj.name} has unused layer materials")
+    if any(
+        "BC2 Decal Vertex" not in obj.data.attributes
+        or "UVMap" not in obj.data.uv_layers
+        for obj in decals
+    ):
+        raise AssertionError("Terrain decals lost their vertex data")
+    return {
+        "layer_materials": len(layers),
+        "masked_materials": sum(
+            "BC2 terrain layer masks" in item.node_tree.nodes
+            for item in layers
+        ),
+        "decal_objects": len(decals),
+        "decal_materials": len(decal_materials),
+        "decal_triangles": sum(len(obj.data.polygons) for obj in decals),
+    }
+
+
+def _weather_observations(root):
+    """Describe the saved sun and World of a map."""
+    (sun,) = root.children["Lighting"].objects
+    world = bpy.context.scene.world
+    if world["bc2_level"] != root["bc2_level"]:
+        raise AssertionError(f"Scene uses another World: {world.name}")
+    direction = sun.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))
+    return {
+        "sky": world["bc2_sky_status"],
+        "state": world["bc2_weather_state"],
+        "sun_direction": [round(value, 3) for value in direction],
+    }
+
+
+def _validate_pc_saved_scene(root_name, expected, *, expect_source_materials):
+    """Check a reopened PC map against its own summary and recorded counts."""
+    root = bpy.data.collections.get(root_name)
+    if root is None:
+        raise AssertionError(f"Saved map collection is missing: {root_name}")
+    placements = [
+        obj
+        for collection in root.children_recursive
+        for obj in collection.objects
+        if "bc2_mesh_key" in obj
+    ]
+    meshes = list({obj.data.as_pointer(): obj.data for obj in placements}.values())
+    collection_counts = {
+        collection.name: len(collection.objects) for collection in root.children
+    }
+    diagnostics = json.loads(
+        bpy.data.texts[root["bc2_diagnostics_text"]].as_string()
+    )
+    observed = {
+        "placements": len(placements),
+        "mesh_variants": len(meshes),
+        "heightfields": collection_counts.get("Terrain", 0),
+        "water_meshes": collection_counts.get("Water", 0),
+    }
+    for name, count in observed.items():
+        if count != expected[name]:
+            raise AssertionError(
+                f"Saved {name} is {count:,}, expected {expected[name]:,}"
+            )
+    observed["triangles"] = sum(len(mesh.polygons) for mesh in meshes)
+    observed["meshes_with_stored_normals"] = sum(
+        "bc2_normal_offsets" in mesh for mesh in meshes
+    )
+    observed["meshes_with_hidden_parts"] = sum(
+        "bc2_hidden_parts" in mesh for mesh in meshes
+    )
+    observed["diagnostics"] = dict(
+        sorted(
+            collections.Counter(
+                issue["code"] for issue in diagnostics["issues"]
+            ).items()
+        )
+    )
+    state = root["bc2_destruction_state"]
+    empty = [mesh.name for mesh in meshes if not mesh.polygons]
+    if state != "DESTROYED" and empty:
+        raise AssertionError("A placed map mesh has no geometry")
+    if any("bc2_hidden_parts" not in bpy.data.meshes[name] for name in empty):
+        raise AssertionError("A mesh lost its geometry without hidden parts")
+    if any(
+        mesh.has_custom_normals != ("bc2_normal_offsets" in mesh)
+        for mesh in meshes
+    ):
+        raise AssertionError("Stored normals did not survive save and reopen")
+    if any(
+        not math.isfinite(value)
+        for obj in placements
+        for row in obj.matrix_world
+        for value in row
+    ):
+        raise AssertionError("A placement transform is not finite")
+    # Every placement in the 33 retail maps has an axis scale in this range.
+    stretched = [
+        obj.name
+        for obj in placements
+        if any(
+            not 0.1 <= obj.matrix_world.col[axis].xyz.length <= 10.0
+            for axis in range(3)
+        )
+    ]
+    if stretched:
+        raise AssertionError(f"Placements are stretched: {stretched[:5]}")
+    if expect_source_materials:
+        observed["terrain"] = _terrain_observations(root)
+        observed["weather"] = _weather_observations(root)
+        images = [
+            image for image in bpy.data.images if "bc2_asset_path" in image
+        ]
+        missing = [
+            image.name
+            for image in images
+            if not Path(bpy.path.abspath(image.filepath)).is_file()
+        ]
+        if missing:
+            raise AssertionError(f"Images are not available: {missing[:5]}")
+        observed["images"] = len(images)
+        observed["alpha_modes"] = dict(
+            sorted(
+                collections.Counter(
+                    material["bc2_alpha_mode"]
+                    for material in bpy.data.materials
+                    if "bc2_alpha_mode" in material
+                ).items()
+            )
+        )
+        if state != "INTACT":
+            observed = {
+                "empty_meshes": len(empty),
+                "meshes_with_hidden_parts": observed[
+                    "meshes_with_hidden_parts"
+                ],
+                "triangles": observed["triangles"],
+                "unsupported": observed["diagnostics"].get(
+                    "destruction_state_unsupported", 0
+                ),
+                "unmatched": observed["diagnostics"].get(
+                    "destroyed_part_names_unmatched", 0
+                ),
+            }
+            recorded = DESTRUCTION_STATES.get((expected["level"], state))
+        else:
+            recorded = PC_LEVELS.get(expected["level"])
+        if recorded is None:
+            print(f"NOTE no recorded counts for {expected['level']}")
+        elif observed != recorded:
+            raise AssertionError(
+                f"{expected['level']} counts changed: "
+                f"{json.dumps(observed)} != {json.dumps(recorded)}"
+            )
+    return observed
+
+
 def _validate_saved_scene(root_name, expected):
     root = bpy.data.collections.get(root_name)
     if root is None:
@@ -701,9 +1042,9 @@ def _validate_saved_scene(root_name, expected):
     )
     unexpected_codes = set(diagnostic_counts) - {
         "non_visual_reference",
+        "shader_alpha_unresolved",
         "shader_uv_route_unavailable",
         "shader_uv_transform_unsupported",
-        "unsupported_terrain_visual_decals",
     }
     if unexpected_codes:
         raise AssertionError(
@@ -712,9 +1053,9 @@ def _validate_saved_scene(root_name, expected):
     if expected["level"] == "MP_001":
         expected_diagnostics = {
             "non_visual_reference": 10,
+            "shader_alpha_unresolved": 8,
             "shader_uv_route_unavailable": 3,
             "shader_uv_transform_unsupported": 176,
-            "unsupported_terrain_visual_decals": 1,
         }
         if dict(diagnostic_counts) != expected_diagnostics:
             raise AssertionError(
@@ -863,40 +1204,21 @@ def _validate_saved_scene(root_name, expected):
                 f"{len(water_mesh.vertices)} vertices referenced"
             )
 
-    terrain_materials = [
-        material
-        for material in bpy.data.materials
-        if material.get("bc2_material_status")
-        == "resolved terrain material map"
-    ]
-    if len(terrain_materials) != 1:
+    terrain_counts = _terrain_observations(root)
+    if terrain_counts != MP_001_TERRAIN:
         raise AssertionError(
-            "Expected one resolved terrain material, got "
-            f"{len(terrain_materials)}"
+            f"MP_001 terrain changed: {terrain_counts} != {MP_001_TERRAIN}"
         )
-    if any(
-        not obj.data.materials
-        or obj.data.materials[0] is not terrain_materials[0]
-        for obj in root.children["Terrain"].objects
-    ):
-        raise AssertionError("Terrain tiles do not share the resolved material")
+    weather = _weather_observations(root)
+    if weather != MP_001_WEATHER:
+        raise AssertionError(
+            f"MP_001 weather changed: {weather} != {MP_001_WEATHER}"
+        )
     if any(
         int(obj.get("bc2_terrain_material_map_side", 0)) != 4096
         for obj in root.children["Terrain"].objects
     ):
         raise AssertionError("Terrain tile material-map metadata is missing")
-    material_map_nodes = [
-        node
-        for node in terrain_materials[0].node_tree.nodes
-        if node.type == "TEX_IMAGE"
-        and node.label == "Terrain material indices"
-    ]
-    if (
-        len(material_map_nodes) != 1
-        or material_map_nodes[0].interpolation != "Closest"
-        or material_map_nodes[0].image.source != "FILE"
-    ):
-        raise AssertionError("Terrain material-index image is not file-backed")
 
     material_status = collections.Counter(
         material.get("bc2_material_status", "<none>")
@@ -1241,6 +1563,7 @@ def main():
         terrain_resolution=args.terrain_resolution,
         material_mode=("PLACEHOLDER" if args.no_materials else "FULL"),
         composite_visibility="DEFAULT_STATE",
+        destruction_state=args.destruction_state,
         create_diagnostics=True,
     )
 
@@ -1257,6 +1580,7 @@ def main():
             _progress("INDEX"),
         )
         print("RESOLVE placement graph", flush=True)
+        is_pc = repository.kind in PC_SOURCE_KINDS
         level_scene = LevelResolver(
             repository,
             level_name,
@@ -1287,7 +1611,13 @@ def main():
     bpy.ops.wm.open_mainfile(filepath=str(output), load_ui=False)
     saved = (
         _validate_saved_scene(root_name, summary)
-        if level_name == "MP_001"
+        if level_name == "MP_001" and args.destruction_state == "INTACT"
+        else _validate_pc_saved_scene(
+            root_name,
+            summary,
+            expect_source_materials=not args.no_materials,
+        )
+        if is_pc
         else _validate_bf1943_saved_scene(
             root_name,
             summary,

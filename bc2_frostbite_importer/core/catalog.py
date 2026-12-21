@@ -137,6 +137,11 @@ def _asset_filter(
     return " AND ".join(where), parameters
 
 
+def _is_patch_archive(path) -> bool:
+    """Whether an archive is a patch over the base archives it follows."""
+    return str(path).casefold().startswith("package/")
+
+
 class AssetCatalog:
     def __init__(self, database_path: str | Path):
         self.path = Path(database_path)
@@ -545,6 +550,7 @@ class AssetCatalog:
                     str(row["archive_path"]).casefold(),
                     len(preferred),
                 ),
+                not _is_patch_archive(row["archive_path"]),
                 str(row["archive_path"]).casefold(),
                 int(row["id"]),
             ),
@@ -586,6 +592,7 @@ class AssetCatalog:
                     str(row["archive_path"]).casefold(),
                     len(preferred),
                 ),
+                not _is_patch_archive(row["archive_path"]),
                 str(row["path"]).casefold(),
                 int(row["id"]),
             ),
@@ -611,8 +618,15 @@ class AssetCatalog:
         if collapse_virtual_paths:
             return self.connection.execute(
                 f"""
-                WITH matching_assets AS (
-                    SELECT MIN(assets.id) AS id
+                WITH patch_archives AS (
+                    SELECT id FROM archives WHERE path LIKE 'Package/%'
+                ),
+                matching_assets AS (
+                    SELECT COALESCE(
+                        MIN(CASE WHEN assets.archive_id IN patch_archives
+                            THEN assets.id END),
+                        MIN(assets.id)
+                    ) AS id
                     FROM assets
                     WHERE {asset_filter}
                     GROUP BY assets.path COLLATE NOCASE

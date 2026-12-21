@@ -226,7 +226,8 @@ def _assert_zero_import(objects, root):
         raise AssertionError(
             "Zero Fighter imported topology does not match retail LOD0"
         )
-    if int(root.get("bc2_diagnostic_count", 0)) != 0:
+    # The blurred rotor's opacity comes from no texture, so it is reported.
+    if int(root.get("bc2_diagnostic_count", 0)) != 1:
         raise AssertionError(
             "Zero Fighter import produced material diagnostics"
         )

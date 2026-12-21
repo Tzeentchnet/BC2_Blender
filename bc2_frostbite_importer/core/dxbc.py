@@ -10,7 +10,11 @@ from .errors import CorruptDataError
 
 
 _OPCODE_ADD = 0
+_OPCODE_DISCARD = 13
 _OPCODE_DIV = 14
+_OPCODE_DP2 = 15
+_OPCODE_DP3 = 16
+_OPCODE_DP4 = 17
 _OPCODE_EXP = 25
 _OPCODE_FRC = 26
 _OPCODE_FTOI = 27
@@ -47,6 +51,19 @@ _OPERAND_IMMEDIATE32 = 4
 _OPERAND_RESOURCE = 7
 
 _COMPONENTS = (0, 1, 2, 3)
+_SAMPLE_OPCODES = frozenset(
+    {
+        _OPCODE_SAMPLE,
+        _OPCODE_SAMPLE_C,
+        _OPCODE_SAMPLE_C_LZ,
+        _OPCODE_SAMPLE_L,
+        _OPCODE_SAMPLE_D,
+        _OPCODE_SAMPLE_B,
+    }
+)
+_DOT_WIDTHS = {_OPCODE_DP2: 2, _OPCODE_DP3: 3, _OPCODE_DP4: 4}
+# Resource, sampler, input, output, and other dcl_* opcodes.
+_DECLARATION_OPCODES = range(88, 107)
 
 
 @dataclass(frozen=True)
@@ -262,7 +279,7 @@ def _parse_operand(
             raise CorruptDataError("DXBC extended operand is truncated")
         extended_token = tokens[position]
         position += 1
-        if (extended_token & 0x3F) == 0:
+        if (extended_token & 0x3F) == 1:
             modifier = (extended_token >> 6) & 0xFF
         else:
             modifier = None
@@ -355,7 +372,12 @@ _OPERAND_COUNTS = {
 }
 
 
-def _instructions(data: bytes) -> tuple[_Instruction, ...]:
+def _instructions(
+    data: bytes,
+    *,
+    all_operands: bool = False,
+) -> tuple[_Instruction, ...]:
+    """Decode the program; ``all_operands`` also covers unlisted opcodes."""
     chunks = _chunks(data)
     chunk = chunks.get(b"SHEX") or chunks.get(b"SHDR")
     if chunk is None:
@@ -380,6 +402,13 @@ def _instructions(data: bytes) -> tuple[_Instruction, ...]:
         if length <= 0 or position + length > declared_length:
             raise CorruptDataError("DXBC instruction length is invalid")
         operand_count = _OPERAND_COUNTS.get(opcode)
+        if (
+            all_operands
+            and opcode != _OPCODE_CUSTOM_DATA
+            and opcode not in _DECLARATION_OPCODES
+        ):
+            # Every operand fills at least one token, so the length bounds it.
+            operand_count = length - 1
         if operand_count is not None:
             operand_position = position + 1
             extended = bool(token & 0x80000000)
@@ -392,6 +421,8 @@ def _instructions(data: bytes) -> tuple[_Instruction, ...]:
             operands = []
             try:
                 for _ in range(operand_count):
+                    if all_operands and operand_position == position + length:
+                        break
                     operand, operand_position = _parse_operand(
                         tokens,
                         operand_position,
@@ -601,7 +632,7 @@ def _merge_states(
     return merged
 
 
-def _execute(
+def execute_shader(
     data: bytes,
 ) -> tuple[
     dict[tuple[int, int, int], _Expression],
@@ -736,6 +767,85 @@ def _execute(
     return state, tuple(samples)
 
 
+def alpha_sources(
+    pixel_shader: bytes,
+) -> tuple[tuple[int, int], ...]:
+    """Texture channels that decide a pixel shader's coverage.
+
+    Returns sorted ``(texture register, component)`` pairs. They come from the
+    ``discard`` conditions, or from the first output's alpha when the program
+    never discards. Texture coordinates do not count as sources. Values
+    assigned inside branches add to earlier ones, so the result can include
+    extra channels but does not lose one.
+    """
+    state: dict[tuple[int, int, int], frozenset[tuple[int, int]]] = {}
+    discarded: frozenset[tuple[int, int]] = frozenset()
+    has_discard = False
+    depth = 0
+
+    def read(operand: _Operand, component: int) -> frozenset[tuple[int, int]]:
+        if operand.register is None:
+            return frozenset()
+        return state.get(
+            (
+                operand.operand_type,
+                operand.register,
+                operand.component(component),
+            ),
+            frozenset(),
+        )
+
+    for instruction in _instructions(pixel_shader, all_operands=True):
+        opcode, operands = instruction.opcode, instruction.operands
+        if opcode == _OPCODE_IF:
+            depth += 1
+        elif opcode == _OPCODE_ENDIF:
+            depth -= 1
+        elif opcode == _OPCODE_DISCARD and operands:
+            has_discard = True
+            discarded |= read(operands[0], 0)
+        if len(operands) < 2:
+            continue
+        destination = operands[0]
+        if (
+            destination.operand_type not in {_OPERAND_TEMP, _OPERAND_OUTPUT}
+            or destination.register is None
+        ):
+            continue
+        written = {}
+        for component in _destination_components(destination):
+            if opcode in _SAMPLE_OPCODES:
+                resource = operands[2]
+                sources = (
+                    frozenset({(resource.register, resource.component(component))})
+                    if resource.register is not None
+                    else frozenset()
+                )
+            else:
+                components = (
+                    range(_DOT_WIDTHS[opcode])
+                    if opcode in _DOT_WIDTHS
+                    else (component,)
+                )
+                sources = frozenset().union(
+                    *(
+                        read(operand, source_component)
+                        for operand in operands[1:]
+                        for source_component in components
+                    )
+                )
+            written[
+                (destination.operand_type, destination.register, component)
+            ] = sources
+        for key, sources in written.items():
+            state[key] = (
+                sources | state.get(key, frozenset()) if depth else sources
+            )
+    if not has_discard:
+        discarded = state.get((_OPERAND_OUTPUT, 0, 3), frozenset())
+    return tuple(sorted(discarded))
+
+
 def _compose(
     pixel: _Expression,
     vertex: _Expression,
@@ -761,14 +871,18 @@ def texture_coordinate_routes(
     vertex_shader: bytes,
     pixel_shader: bytes,
     input_uv_offset: Callable[[int, int], int | None],
+    execute: Callable[[bytes], tuple] | None = None,
 ) -> tuple[DxbcCoordinateRoute, ...]:
+    """Trace texture coordinates; pass a cached ``execute_shader`` to reuse
+    programs that several variants share."""
+    execute = execute or execute_shader
     vertex_inputs = {
         parameter.register: parameter
         for parameter in _signature(vertex_shader, b"ISGN")
         if parameter.semantic.casefold() == "texcoord"
     }
-    vertex_state, _ = _execute(vertex_shader)
-    _, samples = _execute(pixel_shader)
+    vertex_state, _ = execute(vertex_shader)
+    _, samples = execute(pixel_shader)
     routes = []
     seen = set()
     for texture_index, pixel_x, pixel_y in samples:

@@ -24,6 +24,7 @@ uses Blender RNA bulk access:
 - `polygons.foreach_set("loop_total", ...)`
 - `MeshUVLoopLayer.uv.foreach_set("vector", ...)`
 - `polygons.foreach_set("use_smooth", ...)`
+- `normals_split_custom_set_from_vertices(...)` for stored PC normals
 
 Axis conversion and unit scaling are vectorized before coordinates are sent to
 Blender. Terrain uses the same topology helper. Bone assignments are grouped by
@@ -145,6 +146,11 @@ path and shader key respectively. Whole-map progress covers archive indexing,
 direct-reference resolution, compact groups, mesh/material construction,
 placement creation, terrain, and water.
 
+PC level databases reuse a few terrain programs under many keys. The shader
+parser decodes each distinct program once per file. For `MP_001` this cut the
+parse from 8.3 s to 3.2 s with identical output, on one test machine. Assigning
+terrain layers takes about 3 s there, mostly spent creating shader nodes.
+
 ## Selective shader-database discovery
 
 **Implemented:** direct full-material imports persist the complete material-key
@@ -193,6 +199,10 @@ Repeated Windows runs used Blender 5.2.2 LTS and bundled NumPy 2.3.4.
 | 1024 x 1024 Xbox L8 untile | 41x to 69x faster |
 | Initial native 1024 x 1024 L8 DDS load | 45 to 55 ms, file-backed |
 | Reuse of the same native DDS image | 16 to 22 microseconds |
+
+Stored normals added about 5% to a full `MP_001` import, save, and reopen (25.6
+seconds against 24.4, one run each, side by side) and 2.6% to the saved file
+size.
 
 These are directional microbenchmarks, not performance guarantees. Hardware,
 Blender builds, mesh layout, cache state, and asset size affect timings.

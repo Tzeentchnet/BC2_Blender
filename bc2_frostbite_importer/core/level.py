@@ -7,9 +7,12 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Callable, Iterable
 
-from .dbx import DbxDocument, DbxElement, parse_dbx
+from .dbx import DbxDocument, DbxElement, float32_from_text, parse_dbx
 from .errors import CorruptDataError, ExtractionError
+from .installed import BASE_PREFIX, PACKAGE_PREFIX
 from .repository import AssetRepository
+from .source import PC_SOURCE_KINDS
+from .weather import WEATHER_ENTITY_TYPE, LevelWeather, read_weather
 
 
 GROUP_TYPES = {
@@ -27,7 +30,7 @@ TERRAIN_DECAL_TYPES = (
 
 PC_CHARACTER_SHADER_ARCHIVE = "Dist/win32/levels/mp_001/level-00.fbrb"
 PC_CHARACTER_SHADER_PATH = "Levels/mp_001/shaders/Dx11_Single.res"
-SUPPORTED_MAP_SOURCE_KINDS = frozenset({"PC_ISO", "XBOX360_STFS"})
+SUPPORTED_MAP_SOURCE_KINDS = PC_SOURCE_KINDS | {"XBOX360_STFS"}
 
 
 def _unique_virtual_paths(paths: Iterable[str]) -> tuple[str, ...]:
@@ -45,6 +48,13 @@ def _discover_levels(
     level_files: dict[str, tuple[str, set[str]]] = {}
     for archive_path in archive_paths:
         parts = archive_path.replace("\\", "/").split("/")
+        if (
+            platform_directory == "win32"
+            and len(parts) == 4
+            and parts[0].casefold() == "package"
+        ):
+            # Patch and add-on archives of an installed PC game.
+            parts[:1] = ["dist", platform_directory]
         if (
             len(parts) != 5
             or [part.casefold() for part in parts[:3]]
@@ -132,7 +142,7 @@ def level_archive_paths(
     *,
     include_terrain: bool = True,
 ) -> tuple[str, ...]:
-    if source_kind == "PC_ISO":
+    if source_kind in PC_SOURCE_KINDS:
         return pc_level_archive_paths(
             level_name,
             include_terrain=include_terrain,
@@ -145,6 +155,44 @@ def level_archive_paths(
     raise ExtractionError(
         f"Whole-map import is not supported for source kind {source_kind}"
     )
+
+
+def repository_level_archive_paths(
+    repository: AssetRepository,
+    level_name: str,
+    *,
+    include_terrain: bool = True,
+) -> tuple[str, ...]:
+    """Archives a level needs, highest priority first.
+
+    An installed game can hold patched archives in ``Package``. Each base
+    archive is replaced by the list its bundle manifest gives, or by its
+    ``Package`` twin and itself when the manifest does not name it. A base
+    path with no file at all is kept so that indexing reports it as missing.
+    """
+    base_paths = level_archive_paths(
+        repository.kind,
+        level_name,
+        include_terrain=include_terrain,
+    )
+    if repository.kind != "PC_FOLDER":
+        return base_paths
+
+    def existing(paths: Iterable[str]) -> list[str]:
+        rows = (repository.catalog.archive_by_path(path) for path in paths)
+        return [str(row["path"]) for row in rows if row is not None]
+
+    own_folder = f"/levels/{level_name.casefold()}/"
+    own: list[str] = []
+    shared: list[str] = []
+    for base_path in base_paths:
+        bundle = base_path[len(BASE_PREFIX):]
+        targets = existing(repository.source.bundle_targets(bundle)) or existing(
+            (PACKAGE_PREFIX + bundle, base_path)
+        )
+        for path in targets or (base_path,):
+            (own if own_folder in path.casefold() else shared).append(path)
+    return _unique_virtual_paths((*own, *shared))
 
 
 @dataclass(frozen=True)
@@ -213,6 +261,18 @@ class SurfaceShader:
     shader_partition: str = ""
 
 
+# Per component, mesh part names from the highest to the lowest health state.
+PartStates = tuple[tuple[str, ...], ...]
+_PART_STATES_KEY = "|states:"
+DESTRUCTION_STATES = ("INTACT", "DAMAGED", "DESTROYED")
+
+
+@dataclass(frozen=True)
+class PartSelection:
+    hidden: tuple[str, ...]
+    unmatched: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class MeshDefinition:
     key: str
@@ -221,7 +281,12 @@ class MeshDefinition:
     mesh_data_path: str
     shader_set_reference: str | None
     surfaces: tuple[SurfaceShader, ...]
-    destroyed_parts: tuple[str, ...] = ()
+    part_states: PartStates = ()
+
+    @property
+    def source_key(self) -> str:
+        """The key without part states: the mesh and its shader set."""
+        return self.key.partition(_PART_STATES_KEY)[0]
 
 
 @dataclass(frozen=True)
@@ -254,6 +319,8 @@ class LevelScene:
     water_mesh_path: str | None
     shader_database_path: str | None
     issues: tuple[LevelIssue, ...]
+    visual_terrain_path: str | None = None
+    weather: LevelWeather | None = None
 
 
 @dataclass(frozen=True)
@@ -263,7 +330,7 @@ class _Blueprint:
     entity_type: str
     mesh_reference: str | None
     shader_set_reference: str | None
-    destroyed_parts: tuple[str, ...] = ()
+    part_states: PartStates = ()
 
 
 def _matrix_multiply(left, right):
@@ -320,12 +387,16 @@ def _array_references(element: DbxElement | None, name: str) -> tuple[str, ...]:
     )
 
 
-def _number_array(element: DbxElement | None, name: str) -> tuple[float, ...]:
+def _number_array(
+    element: DbxElement | None,
+    name: str,
+    convert=float,
+) -> tuple[float, ...]:
     array = _array(element, name)
     if array is None or array.value is None or not array.value:
         return ()
     try:
-        return tuple(float(value) for value in array.value.split("/"))
+        return tuple(convert(value) for value in array.value.split("/"))
     except ValueError as exc:
         raise CorruptDataError(f"Invalid DBX numeric array {name}") from exc
 
@@ -336,24 +407,25 @@ def _transform(element: DbxElement | None) -> FrostbiteTransform | None:
         return None
     try:
         return FrostbiteTransform(
-            tuple(float(component) for component in value.value.split("/"))
+            tuple(
+                float32_from_text(component)
+                for component in value.value.split("/")
+            )
         )
     except ValueError as exc:
         raise CorruptDataError("Invalid DBX Transform values") from exc
 
 
-def _destroyed_part_names(
+def _part_health_states(
     document: DbxDocument,
     entity: DbxElement,
-) -> tuple[str, ...]:
-    """Mesh parts an entity only shows below its highest health state.
+) -> PartStates:
+    """Mesh part names of each component, from highest to lowest health.
 
-    Each component's highest-health state is its intact appearance. A name
-    that is intact for any component is never reported, and a component with
-    a single state counts as intact.
+    An empty name is a state without a mesh. Components without health states
+    or without any named mesh are left out, and repeated ones are merged.
     """
-    intact = set()
-    lower = set()
+    components = set()
     visited = set()
     pending = list(_array_references(entity, "Components"))
     while pending:
@@ -377,13 +449,86 @@ def _destroyed_part_names(
             states.append(
                 (threshold, (_field_value(state, "MeshName") or "").casefold())
             )
-        if not states:
+        states.sort(key=lambda item: -item[0])
+        names = tuple(name for _, name in states)
+        if any(names):
+            components.add(names)
+    return tuple(sorted(components))
+
+
+def mesh_part_states(
+    document: DbxDocument,
+    owns_mesh: Callable[[DbxElement, str], bool],
+) -> PartStates:
+    """Part states of the only entity in a blueprint that uses a mesh.
+
+    `owns_mesh` receives each entity and its `Mesh` reference. No match, or
+    more than one, gives no states: the owner is never guessed.
+    """
+    entities = [
+        instance
+        for instance in document.root.children_named("instance")
+        if (reference := _field_reference(instance, "Mesh")) is not None
+        and owns_mesh(instance, reference)
+    ]
+    if len(entities) != 1:
+        return ()
+    return _part_health_states(document, entities[0])
+
+
+def grouped_blueprint_path(mesh_partition: str) -> str | None:
+    """The sibling blueprint `<Object>.dbx` of an `<Object>_Mesh` partition."""
+    if not mesh_partition.casefold().endswith("_mesh"):
+        return None
+    return mesh_partition[: -len("_mesh")] + ".dbx"
+
+
+def select_destruction_parts(
+    part_states: PartStates,
+    destruction_state: str,
+    part_names: Iterable[str],
+) -> PartSelection:
+    """Choose the mesh parts to hide for one destruction state.
+
+    Each component shows one of its states: the highest for `INTACT`, the
+    lowest that still has a mesh for `DAMAGED`, and the lowest for
+    `DESTROYED`. If the mesh has no part with the chosen name, the nearest
+    healthier state that does match is shown instead. A part that any
+    component shows stays visible.
+    """
+    if destruction_state not in DESTRUCTION_STATES:
+        raise ValueError(f"Unknown destruction state: {destruction_state}")
+    available = {name.casefold() for name in part_names}
+    named = {name for states in part_states for name in states if name}
+    shown = set()
+    unmatched = set()
+    for states in part_states:
+        if destruction_state == "INTACT":
+            if states[0]:
+                shown.add(states[0])
             continue
-        highest = max(threshold for threshold, _ in states)
-        for threshold, mesh_name in states:
-            if mesh_name:
-                (intact if threshold == highest else lower).add(mesh_name)
-    return tuple(sorted(lower - intact))
+        chosen = len(states) - 1
+        if destruction_state == "DAMAGED":
+            while chosen and not states[chosen]:
+                chosen -= 1
+        if not states[chosen]:
+            unmatched.update(
+                name for name in states if name and name not in available
+            )
+            continue
+        for name in reversed(states[: chosen + 1]):
+            if name in available:
+                shown.add(name)
+                break
+            if name:
+                unmatched.add(name)
+    hidden = named - shown
+    if destruction_state == "INTACT":
+        unmatched = hidden - available
+    return PartSelection(
+        hidden=tuple(sorted(hidden & available)),
+        unmatched=tuple(sorted(unmatched)),
+    )
 
 
 def split_reference(reference: str) -> tuple[str, str]:
@@ -402,10 +547,10 @@ def index_level_archives(
 ) -> tuple[str, ...]:
     if repository.kind not in SUPPORTED_MAP_SOURCE_KINDS:
         raise ExtractionError(
-            "Whole-map import currently supports PC retail ISOs and "
-            "Battlefield 1943 Xbox LIVE packages"
+            "Whole-map import currently supports PC retail ISOs, installed "
+            "PC games, and Battlefield 1943 Xbox LIVE packages"
         )
-    archive_paths = level_archive_paths(repository.kind, level_name)
+    archive_paths = repository_level_archive_paths(repository, level_name)
     for index, path in enumerate(archive_paths, 1):
         archive = repository.catalog.archive_by_path(path)
         if archive is None:
@@ -425,17 +570,18 @@ def index_pc_level_archives(
     level_name: str,
     progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[str, ...]:
-    if repository.kind != "PC_ISO":
-        raise ExtractionError("Expected a PC retail ISO")
+    if repository.kind not in PC_SOURCE_KINDS:
+        raise ExtractionError("Expected a PC retail ISO or installed game")
     return index_level_archives(repository, level_name, progress)
 
 
 def index_pc_character_shader_archive(
     repository: AssetRepository,
 ) -> str:
-    if repository.kind != "PC_ISO":
+    if repository.kind not in PC_SOURCE_KINDS:
         raise ExtractionError(
-            "Character shader materials currently require a PC retail ISO"
+            "Character shader materials currently require a PC retail ISO "
+            "or installed game"
         )
     repository.index_archive_path(PC_CHARACTER_SHADER_ARCHIVE)
     repository.materialize_archive_payload(PC_CHARACTER_SHADER_ARCHIVE)
@@ -456,7 +602,7 @@ class LevelResolver:
         self._blueprints: dict[str, _Blueprint] = {}
         self._meshes: dict[str, MeshDefinition] = {}
         self._issues: list[LevelIssue] = []
-        self._grouped_destroyed_parts: dict[str, tuple[str, ...]] = {}
+        self._grouped_part_states: dict[str, PartStates] = {}
 
     def _document(self, path: str) -> DbxDocument:
         key = path.casefold()
@@ -506,7 +652,7 @@ class LevelResolver:
             entity_type=entity.attribute("type") or "<unknown>",
             mesh_reference=_field_reference(entity, "Mesh"),
             shader_set_reference=_field_reference(entity, "MeshShaderSet"),
-            destroyed_parts=_destroyed_part_names(document, entity),
+            part_states=_part_health_states(document, entity),
         )
         self._blueprints[key] = blueprint
         return blueprint
@@ -538,16 +684,18 @@ class LevelResolver:
         self,
         mesh_reference: str,
         shader_set_override: str | None,
-        destroyed_parts: tuple[str, ...] = (),
+        part_states: PartStates = (),
     ) -> MeshDefinition:
         key = (
             mesh_reference.casefold()
             + "|"
             + (shader_set_override or "").casefold()
         )
-        if destroyed_parts:
+        if any(len(states) > 1 for states in part_states):
             # Blueprints can share a mesh but define different damage states.
-            key += "|destroyed:" + ",".join(destroyed_parts)
+            key += _PART_STATES_KEY + ";".join(
+                ",".join(states) for states in part_states
+            )
         cached = self._meshes.get(key)
         if cached is not None:
             return cached
@@ -613,7 +761,7 @@ class LevelResolver:
             mesh_data_path=str(mesh_row["path"]),
             shader_set_reference=shader_set_reference,
             surfaces=surfaces,
-            destroyed_parts=destroyed_parts,
+            part_states=part_states,
         )
         if not surfaces:
             self._issues.append(
@@ -696,7 +844,7 @@ class LevelResolver:
             mesh = self._mesh(
                 blueprint.mesh_reference,
                 shader_override,
-                blueprint.destroyed_parts,
+                blueprint.part_states,
             )
             enumeration_text = _field_value(instance, "Enumeration")
             placements.append(
@@ -717,37 +865,27 @@ class LevelResolver:
             )
         return placements
 
-    def _grouped_mesh_destroyed_parts(
-        self,
-        mesh_reference: str,
-    ) -> tuple[str, ...]:
+    def _grouped_mesh_part_states(self, mesh_reference: str) -> PartStates:
         """Find damage states for a grouped mesh, whose member has none.
 
         `<Object>_Mesh` belongs to the sibling blueprint `<Object>.dbx`. It is
         used only when exactly one of its entities references this mesh.
         """
         key = mesh_reference.casefold()
-        cached = self._grouped_destroyed_parts.get(key)
+        cached = self._grouped_part_states.get(key)
         if cached is not None:
             return cached
         result = ()
-        partition, _ = split_reference(mesh_reference)
-        if partition.casefold().endswith("_mesh"):
-            path = partition[: -len("_mesh")] + ".dbx"
-            if self.repository.catalog.find_asset(
-                path,
-                self.preferred_archives,
-            ):
-                document = self._document(path)
-                entities = [
-                    instance
-                    for instance in document.root.children_named("instance")
-                    if (_field_reference(instance, "Mesh") or "").casefold()
-                    == key
-                ]
-                if len(entities) == 1:
-                    result = _destroyed_part_names(document, entities[0])
-        self._grouped_destroyed_parts[key] = result
+        path = grouped_blueprint_path(split_reference(mesh_reference)[0])
+        if path is not None and self.repository.catalog.find_asset(
+            path,
+            self.preferred_archives,
+        ):
+            result = mesh_part_states(
+                self._document(path),
+                lambda _, reference: reference.casefold() == key,
+            )
+        self._grouped_part_states[key] = result
         return result
 
     def _group_havok_document(
@@ -775,7 +913,9 @@ class LevelResolver:
         havok = havok_document.primary_instance
         if havok is None:
             raise CorruptDataError("Grouped Havok DBX has no primary instance")
-        transform_values = _number_array(havok, "Transforms")
+        transform_values = _number_array(
+            havok, "Transforms", float32_from_text
+        )
         if len(transform_values) % 16:
             raise CorruptDataError(
                 "Grouped Havok transform array is not 16-float aligned"
@@ -808,8 +948,8 @@ class LevelResolver:
                     f"Grouped member has no visual mesh: {member_guid}"
                 )
             member_shader_set = _field_reference(mesh_entity, "MeshShaderSet")
-            destroyed_parts = (
-                self._grouped_mesh_destroyed_parts(mesh_reference)
+            part_states = (
+                self._grouped_mesh_part_states(mesh_reference)
                 if mesh_entity.attribute("type")
                 == "WorldRender.CompositeMeshEntityData"
                 else ()
@@ -846,7 +986,7 @@ class LevelResolver:
                 mesh = self._mesh(
                     mesh_reference,
                     shader_override,
-                    destroyed_parts,
+                    part_states,
                 )
                 placements.append(
                     LevelPlacement(
@@ -882,6 +1022,7 @@ class LevelResolver:
         tuple[str, ...],
         str | None,
         str | None,
+        str | None,
     ]:
         level_data = level_document.primary_instance
         terrain_entity = next(
@@ -903,7 +1044,7 @@ class LevelResolver:
                     message="Level has no TerrainEntityData",
                 )
             )
-            return None, (), None, None
+            return None, (), None, None, None
         terrain_reference = _field_reference(terrain_entity, "TerrainAsset")
         if terrain_reference is None:
             raise CorruptDataError("TerrainEntityData has no TerrainAsset reference")
@@ -924,7 +1065,19 @@ class LevelResolver:
             )
             for decal_type in TERRAIN_DECAL_TYPES
         )
-        if any(count for _, count in decal_counts):
+        visual_terrain = self.repository.catalog.find_asset(
+            terrain_partition + ".Visual.res",
+            self.preferred_archives,
+        )
+        if (
+            visual_terrain is not None
+            and visual_terrain["platform"] != "pc"
+        ):
+            # Only the PC record layout is known.
+            visual_terrain = None
+        if visual_terrain is None and any(
+            count for _, count in decal_counts
+        ):
             summary = ", ".join(
                 f"{decal_type.rsplit('.', 1)[-1]}={count}"
                 for decal_type, count in decal_counts
@@ -985,7 +1138,54 @@ class LevelResolver:
             heightfields,
             str(material_map["path"]) if material_map is not None else None,
             str(water["path"]) if water is not None else None,
+            str(visual_terrain["path"])
+            if visual_terrain is not None
+            else None,
         )
+
+    def _weather_part(self, reference: str | None) -> DbxElement | None:
+        # Some setups name static parts that no retail archive contains.
+        if not reference:
+            return None
+        try:
+            return self._external_instance(reference)[1]
+        except ExtractionError:
+            return None
+
+    def _weather(self, level_document: DbxDocument) -> LevelWeather | None:
+        # The entity is placed directly, or behind a blueprint reference.
+        entity = next(
+            (
+                instance
+                for instance in level_document.instances
+                if instance.attribute("type") == WEATHER_ENTITY_TYPE
+            ),
+            None,
+        )
+        if entity is None:
+            for blueprint in self._blueprints.values():
+                if blueprint.entity_type == WEATHER_ENTITY_TYPE:
+                    document, target = self._external_instance(
+                        blueprint.reference
+                    )
+                    entity = (
+                        document.instance(_field_reference(target, "Object"))
+                        or target
+                    )
+                    break
+        if entity is None:
+            return None
+        try:
+            return read_weather(level_document, entity, self._weather_part)
+        except CorruptDataError as exc:
+            self._issues.append(
+                LevelIssue(
+                    code="weather_unsupported",
+                    message=str(exc),
+                    reference=_field_reference(entity, "WeatherSystem"),
+                )
+            )
+            return None
 
     def resolve(
         self,
@@ -1022,10 +1222,13 @@ class LevelResolver:
             heightfields,
             terrain_material_map,
             water,
+            visual_terrain,
         ) = self._terrain(level_document)
         source_kind = getattr(self.repository, "kind", "PC_ISO")
         shader = None
-        if source_kind == "PC_ISO":
+        weather = None
+        if source_kind in PC_SOURCE_KINDS:
+            weather = self._weather(level_document)
             shader_path = (
                 f"Levels/{self.level_name}/shaders/Dx11_Single.res"
             )
@@ -1080,5 +1283,7 @@ class LevelResolver:
             shader_database_path=(
                 str(shader["path"]) if shader is not None else None
             ),
+            visual_terrain_path=visual_terrain,
+            weather=weather,
             issues=tuple(self._issues),
         )

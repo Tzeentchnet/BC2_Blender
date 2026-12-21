@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import BinaryIO, Callable, Iterator
 
 from .errors import ExtractionError, PlatformRequirementError, UnsupportedSourceError
+from .installed import (
+    MANIFEST_PATH,
+    find_installed_root,
+    installed_files,
+    parse_bundle_manifest,
+)
 from .io import RangeReader, safe_cache_name
 from .iso9660 import Iso9660Image
 from .msi import read_installer_files
@@ -19,6 +25,9 @@ from .records import ArchiveDescriptor
 from .stfs import StfsPackage
 from .xdvdfs import XdvdfsImage
 from .zip_source import materialize_zip_source
+
+
+PC_SOURCE_KINDS = frozenset({"PC_ISO", "PC_FOLDER"})
 
 
 class DiscSource:
@@ -37,6 +46,10 @@ class DiscSource:
     @contextmanager
     def open_archive(self, locator: dict) -> Iterator[BinaryIO]:
         raise NotImplementedError
+
+    def bundle_targets(self, bundle: str) -> tuple[str, ...]:
+        """Archives the source's own manifest loads for a game bundle."""
+        return ()
 
 
 class Xbox360Source(DiscSource):
@@ -238,6 +251,67 @@ class PcIsoSource(DiscSource):
             yield stream
 
 
+class PcFolderSource(DiscSource):
+    """An installed PC game. Files in the game folder are only ever read."""
+
+    kind = "PC_FOLDER"
+    platform = "pc"
+
+    def __init__(self, image_path: str, cache_directory: str | os.PathLike[str]):
+        self.root = find_installed_root(image_path)
+        super().__init__(str(self.root), cache_directory)
+        self._manifest: dict[str, tuple[str, ...]] | None = None
+
+    def list_archives(self) -> list[ArchiveDescriptor]:
+        return [
+            ArchiveDescriptor(
+                path=item.virtual_path,
+                size=item.size,
+                platform=self.platform,
+                locator={
+                    "file": item.path.relative_to(self.root).as_posix(),
+                    "size": item.size,
+                    "mtime_ns": item.mtime_ns,
+                },
+            )
+            for item in installed_files(self.root)
+            if item.virtual_path.casefold().endswith(".fbrb")
+        ]
+
+    @contextmanager
+    def open_archive(self, locator: dict) -> Iterator[BinaryIO]:
+        path = self.root / str(locator["file"])
+        with open(path, "rb") as stream:
+            stat = os.fstat(stream.fileno())
+            if (stat.st_size, stat.st_mtime_ns) != (
+                int(locator["size"]),
+                int(locator["mtime_ns"]),
+            ):
+                raise ExtractionError(
+                    f"The archive changed since the folder was scanned: {path}"
+                )
+            yield stream
+
+    def bundle_targets(self, bundle: str) -> tuple[str, ...]:
+        if self._manifest is None:
+            manifest = next(
+                (
+                    item.path
+                    for item in installed_files(self.root)
+                    if item.virtual_path.casefold() == MANIFEST_PATH.casefold()
+                ),
+                None,
+            )
+            self._manifest = (
+                parse_bundle_manifest(
+                    manifest.read_text(encoding="utf-8", errors="replace")
+                )
+                if manifest is not None
+                else {}
+            )
+        return self._manifest.get(bundle.casefold(), ())
+
+
 def _detect_source_file(
     path: Path, cache_directory: str | os.PathLike[str]
 ) -> DiscSource:
@@ -270,6 +344,8 @@ def detect_source(
     cancelled: Callable[[], bool] | None = None,
 ) -> DiscSource:
     path = Path(image_path)
+    if path.is_dir():
+        return PcFolderSource(str(path), cache_directory)
     if not path.is_file():
         raise UnsupportedSourceError(f"Source file does not exist: {path}")
     if zipfile.is_zipfile(path):

@@ -206,7 +206,8 @@ def main():
             raise AssertionError(
                 "MI28 imported topology does not match retail LOD0"
             )
-        if imported.root_collection["bc2_diagnostic_count"] != 0:
+        # The light decal's opacity comes from no texture, so it is reported.
+        if imported.root_collection["bc2_diagnostic_count"] != 1:
             raise AssertionError("MI28 import produced material diagnostics")
 
         windshield = next(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import json
+import math
 import os
 import queue
 import tempfile
@@ -27,7 +28,7 @@ from bpy.types import (
     UIList,
 )
 from bpy_extras.io_utils import ImportHelper
-from mathutils import Matrix, Quaternion
+from mathutils import Matrix, Quaternion, Vector
 
 from .core.assembly import (
     AssemblyComponent,
@@ -43,7 +44,7 @@ from .core.assembly import (
     vehicle_part_state,
 )
 from .core.dbx import dbx_to_xml, parse_dbx
-from .core.errors import BC2Error
+from .core.errors import BC2Error, CorruptDataError
 from .core.granny import (
     GrannyAnimation,
     GrannyBone,
@@ -59,7 +60,10 @@ from .core.level import (
     SurfaceShader,
     discover_levels,
     index_level_archives,
-    level_archive_paths,
+    repository_level_archive_paths,
+    grouped_blueprint_path,
+    mesh_part_states,
+    select_destruction_parts,
     split_reference,
 )
 from .core.mesh import (
@@ -73,9 +77,18 @@ from .core.mesh import (
     split_mesh_subset_by_parts,
 )
 from .core.repository import AssetRepository
+from .core.source import PC_SOURCE_KINDS
 from .core.shaderdb import (
     ShaderDatabase,
     ShaderTextureBinding,
+)
+from .core.shadergraph import (
+    SKY_PANORAMA,
+    SKY_PANORAMA_ALPHA,
+    decal_surface,
+    is_lit_program,
+    sky_surface,
+    terrain_surface,
 )
 from .core.terrain import (
     TerrainMaterialMap,
@@ -83,7 +96,17 @@ from .core.terrain import (
     parse_heightfield,
     parse_material_map,
 )
-from .core.texture import convert_texture, create_luminance_dds
+from .core.texture import (
+    convert_texture,
+    create_luminance_dds,
+    create_rgba_dds,
+)
+from .core.visualterrain import (
+    build_layer_masks,
+    combination_indices,
+    parse_visual_terrain,
+)
+from .expression_nodes import ExpressionNodes
 
 try:
     import numpy as _np
@@ -260,6 +283,25 @@ COMPOSITE_VISIBILITY_MODES = (
     ),
 )
 
+DESTRUCTION_STATE_ITEMS = (
+    (
+        "INTACT",
+        "Intact",
+        "Show every object undamaged",
+    ),
+    (
+        "DAMAGED",
+        "Damaged",
+        "Show each part in its most damaged state that still has a mesh",
+    ),
+    (
+        "DESTROYED",
+        "Destroyed",
+        "Show each part in its lowest health state and leave out parts that "
+        "are gone",
+    ),
+)
+
 def _default_cache_directory() -> str:
     root = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()))
     return str(root / "BC2Blender" / "Cache")
@@ -288,10 +330,11 @@ class BC2AddonPreferences(AddonPreferences):
     bl_idname = ADDON_ID
 
     source_path: StringProperty(
-        name="Last source file",
+        name="Last source",
         description=(
-            "Battlefield: Bad Company 2 PC/Xbox 360 ISO or "
-            "Battlefield 1943 Xbox LIVE package, directly or in a ZIP"
+            "Battlefield: Bad Company 2 PC/Xbox 360 ISO, installed PC game "
+            "folder, or Battlefield 1943 Xbox LIVE package. Files can also "
+            "be in a ZIP"
         ),
         subtype="FILE_PATH",
         update=_repository_preference_updated,
@@ -346,6 +389,23 @@ class BC2AddonPreferences(AddonPreferences):
         items=COMPOSITE_VISIBILITY_MODES,
         default="DEFAULT_STATE",
     )
+    default_destruction_state: EnumProperty(
+        name="Destruction state",
+        description=(
+            "State of destructible objects in maps and of single building "
+            "and prop meshes. Vehicles are not affected"
+        ),
+        items=DESTRUCTION_STATE_ITEMS,
+        default="INTACT",
+    )
+    default_import_lighting: BoolProperty(
+        name="Import sun and sky",
+        description=(
+            "Add the sun of a PC map and replace the scene's World with the "
+            "map's sky and ambient light"
+        ),
+        default=True,
+    )
     default_import_vehicle_assemblies: BoolProperty(
         name="Import linked vehicle assemblies",
         description=(
@@ -397,6 +457,8 @@ class BC2AddonPreferences(AddonPreferences):
         defaults.prop(self, "default_terrain_resolution")
         defaults.prop(self, "default_material_mode")
         defaults.prop(self, "default_composite_visibility")
+        defaults.prop(self, "default_destruction_state")
+        defaults.prop(self, "default_import_lighting")
         defaults.prop(self, "default_import_vehicle_assemblies")
         defaults.prop(self, "default_import_related_animations")
         gameplay = defaults.row()
@@ -431,7 +493,7 @@ class BC2MapListItem(PropertyGroup):
 
 class BC2Settings(PropertyGroup):
     source_kind: StringProperty(name="Detected source")
-    status: StringProperty(name="Status", default="Select a source file, then scan")
+    status: StringProperty(name="Status", default="Select a source, then scan")
     defaults_initialized: BoolProperty(default=False, options={"HIDDEN"})
     diagnostic_count: IntProperty(default=0, min=0, options={"HIDDEN"})
     scan_in_progress: BoolProperty(default=False, options={"HIDDEN"})
@@ -513,6 +575,23 @@ class BC2Settings(PropertyGroup):
         items=COMPOSITE_VISIBILITY_MODES,
         default="DEFAULT_STATE",
     )
+    destruction_state: EnumProperty(
+        name="Destruction state",
+        description=(
+            "State of destructible objects in maps and of single building "
+            "and prop meshes. Vehicles are not affected"
+        ),
+        items=DESTRUCTION_STATE_ITEMS,
+        default="INTACT",
+    )
+    import_lighting: BoolProperty(
+        name="Import sun and sky",
+        description=(
+            "Add the sun of a PC map and replace the scene's World with the "
+            "map's sky and ambient light"
+        ),
+        default=True,
+    )
     import_vehicle_assemblies: BoolProperty(
         name="Import linked vehicle assembly",
         description=(
@@ -572,6 +651,8 @@ def _apply_preference_defaults(
     settings.terrain_resolution = preferences.default_terrain_resolution
     settings.material_mode = preferences.default_material_mode
     settings.composite_visibility = preferences.default_composite_visibility
+    settings.destruction_state = preferences.default_destruction_state
+    settings.import_lighting = preferences.default_import_lighting
     settings.import_vehicle_assemblies = (
         preferences.default_import_vehicle_assemblies
     )
@@ -613,6 +694,10 @@ def _shows_all_composite_parts(settings) -> bool:
     return getattr(settings, "composite_visibility", "DEFAULT_STATE") == "SHOW_ALL"
 
 
+def _destruction_state(settings) -> str:
+    return getattr(settings, "destruction_state", "INTACT")
+
+
 def _detailed_diagnostics_enabled(context, settings=None) -> bool:
     explicit = getattr(settings, "create_diagnostics", None)
     if explicit is not None:
@@ -635,7 +720,7 @@ def _get_repository(context, require_scan: bool = True) -> AssetRepository:
     preferences = _preferences(context)
     source_path = bpy.path.abspath(preferences.source_path)
     if not source_path:
-        raise BC2Error("Select a supported PC or Xbox 360 source file first")
+        raise BC2Error("Select a supported PC or Xbox 360 source first")
     cache_path = bpy.path.abspath(preferences.cache_directory)
     key = (str(Path(source_path).resolve()), str(Path(cache_path).resolve()))
     if _repository is None or _repository_key != key:
@@ -781,7 +866,7 @@ def _scan_source_worker(
         failures = list(failures)
 
         should_index_pending = not target_archives and (
-            (repository.kind == "PC_ISO" and index_all_pc)
+            (repository.kind in PC_SOURCE_KINDS and index_all_pc)
             or (repository.indexes_archives_during_scan and not scanned)
         )
         processed_archives = 0
@@ -791,8 +876,8 @@ def _scan_source_worker(
             and repository.kind not in SUPPORTED_MAP_SOURCE_KINDS
         ):
             raise BC2Error(
-                "Map object indexing requires a PC retail ISO or "
-                "Battlefield 1943 Xbox LIVE package"
+                "Map object indexing requires a PC retail ISO, installed PC "
+                "game, or Battlefield 1943 Xbox LIVE package"
             )
         if not cancel_event.is_set() and (target_archives or should_index_pending):
             def index_progress(current, total, label):
@@ -895,13 +980,13 @@ def _apply_scan_result(context, operator, result, *, cancelled: bool):
         operator.report({"WARNING"}, settings.status)
     else:
         if (
-            result["kind"] == "PC_ISO"
+            result["kind"] in PC_SOURCE_KINDS
             and result["index_all_pc"]
             and not result["target_archives"]
         ):
             summary += "; all archives indexed"
         elif (
-            result["kind"] == "PC_ISO"
+            result["kind"] in PC_SOURCE_KINDS
             and not settings.indexed_asset_count
         ):
             summary += (
@@ -1119,6 +1204,26 @@ def _add_uv_layer(
     return uv_layer
 
 
+def _apply_stored_normals(mesh, normals, settings: BC2Settings) -> bool:
+    """Set source vertex normals; zero vectors keep Blender's own normal."""
+    if not len(normals) or len(normals) != len(mesh.vertices):
+        return False
+    if _np is None:
+        converted = [
+            (x, -z, y) if settings.axis_conversion else (x, y, z)
+            for x, y, z in normals
+        ]
+    else:
+        source = _np.asarray(normals, dtype=_np.float32).reshape(-1, 3)
+        converted = (
+            _np.stack((source[:, 0], -source[:, 2], source[:, 1]), axis=1)
+            if settings.axis_conversion
+            else source
+        )
+    mesh.normals_split_custom_set_from_vertices(converted)
+    return True
+
+
 def _create_vertex_groups(obj, influences, bone_names=None):
     groups = {}
     for vertex_index, vertex_influences in enumerate(influences):
@@ -1149,6 +1254,7 @@ def _create_mesh_objects(
     part_names: tuple[str, ...] = (),
     composite_parts: tuple[CompositePart, ...] = (),
     part_states: tuple[AssemblyPart, ...] = (),
+    hidden_parts: frozenset[str] | None = None,
 ):
     if (
         subset_materials is not None
@@ -1174,6 +1280,12 @@ def _create_mesh_objects(
     }
     show_all_parts = _shows_all_composite_parts(settings)
     unresolved_part_subsets = 0
+
+    def explicitly_visible(part_name: str):
+        """Whether the chosen destruction state shows a part it names."""
+        if hidden_parts is None or part_name.casefold() not in states_by_name:
+            return None
+        return part_name.casefold() not in hidden_parts
 
     def target_collection(part_index: int):
         target = part_collections.get(part_index)
@@ -1202,14 +1314,17 @@ def _create_mesh_objects(
         target["bc2_part_index"] = part_index
         target["bc2_part_name"] = part_name
         target["bc2_part_state"] = state
-        target["bc2_part_default_visible"] = state == "DEFAULT"
+        visible = explicitly_visible(part_name)
+        if visible is None:
+            visible = state == "DEFAULT"
+        target["bc2_part_default_visible"] = visible
         target["bc2_part_state_source"] = (
             part_state.source
             if part_state is not None
             else "part_name"
         )
-        target.hide_viewport = state != "DEFAULT" and not show_all_parts
-        target.hide_render = state != "DEFAULT" and not show_all_parts
+        target.hide_viewport = not visible and not show_all_parts
+        target.hide_render = not visible and not show_all_parts
         if record is not None:
             if record.bounds is not None:
                 target["bc2_part_bounds"] = json.dumps(
@@ -1271,6 +1386,8 @@ def _create_mesh_objects(
             separators=(",", ":"),
         )
         mesh["bc2_uv_source"] = subset.uv_source
+        if _apply_stored_normals(mesh, subset.normals, settings):
+            mesh["bc2_normal_offset"] = subset.normal_offset
         mesh["bc2_palette"] = json.dumps(
             subset.palette,
             separators=(",", ":"),
@@ -1317,7 +1434,10 @@ def _create_mesh_objects(
             obj.name.casefold().count("wreck"),
             mesh.name.casefold().count("wreck"),
         )
-        wreck_named = wreck_name_count >= 2
+        wreck_named = (
+            wreck_name_count >= 2
+            and explicitly_visible(obj.get("bc2_part_name", "")) is None
+        )
         part_default_visible = obj.get(
             "bc2_part_default_visible",
             True,
@@ -1902,6 +2022,71 @@ def _vehicle_assembly_for_mesh_resource(repository, mesh_set_asset):
     return entity_asset, assembly
 
 
+def _blueprint_part_visibility(
+    repository,
+    mesh_set_asset,
+    composite_parts,
+    settings,
+    diagnostics,
+):
+    """Health-state parts of a building or prop, and those to hide.
+
+    They come from the sibling blueprint. Vehicles keep their own rules, and
+    a mesh without one clear owner falls back to its part names.
+    """
+    partition = str(PurePosixPath(str(mesh_set_asset["path"])).with_suffix(""))
+    path = grouped_blueprint_path(partition)
+    asset = (
+        repository.catalog.find_asset(
+            path,
+            (str(mesh_set_asset["archive_path"]),),
+        )
+        if path is not None
+        else None
+    )
+    if asset is None or str(asset["asset_type"]) != "<non-resource>":
+        return (), None
+    _, raw = repository.read_asset(int(asset["id"]), max_size=256 << 20)
+
+    def owns_mesh(entity, reference):
+        return (
+            not (entity.attribute("type") or "").endswith("VehicleEntityData")
+            and split_reference(reference)[0].casefold()
+            == partition.casefold()
+        )
+
+    states = mesh_part_states(parse_dbx(raw), owns_mesh)
+    if not states:
+        return (), None
+    state = _destruction_state(settings)
+    selection = select_destruction_parts(
+        states,
+        state,
+        (part.name for part in composite_parts),
+    )
+    _report_unmatched_parts(
+        diagnostics,
+        str(mesh_set_asset["path"]),
+        selection.unmatched,
+        state,
+    )
+    intact = {names[0] for names in states}
+    return (
+        tuple(
+            AssemblyPart(
+                name=name,
+                state="DEFAULT" if name in intact else "DAMAGED",
+                source="health_state",
+                component_type="GameSharedResources.PartComponentData",
+                component_name=None,
+            )
+            for name in sorted({name for names in states for name in names})
+            if name
+        ),
+        frozenset(selection.hidden),
+    )
+
+
 def _create_mesh_set_import(
     context,
     repository,
@@ -1973,6 +2158,23 @@ def _create_mesh_set_import(
                     ),
                 }
             )
+    part_states, hidden_parts = (
+        _blueprint_part_visibility(
+            repository,
+            mesh_set_asset,
+            composite_parts,
+            settings,
+            material_context.diagnostics,
+        )
+        if composite_parts
+        else ((), None)
+    )
+    if hidden_parts is not None:
+        root_collection["bc2_destruction_state"] = (
+            "ALL_PARTS"
+            if _shows_all_composite_parts(settings)
+            else _destruction_state(settings)
+        )
     objects = _create_mesh_objects(
         context,
         parsed,
@@ -1982,6 +2184,8 @@ def _create_mesh_set_import(
         subset_materials=subset_materials,
         split_parts=split_parts,
         composite_parts=composite_parts,
+        part_states=part_states,
+        hidden_parts=hidden_parts,
     )
     diagnostic_count = len(material_context.diagnostics)
     diagnostics_text = _create_diagnostics_text(
@@ -3327,7 +3531,13 @@ def _load_texture_image(
     raw: bytes,
     *,
     non_color: bool = False,
+    source_values: bool = False,
 ):
+    """Load a source texture as an image.
+
+    ``source_values`` gives the exact samples a shader reads: the header's own
+    color space, and alpha that does not affect the color channels.
+    """
     converted = convert_texture(raw, asset["platform"])
     texture_directory = repository.source_cache / "textures"
     texture_directory.mkdir(parents=True, exist_ok=True)
@@ -3339,14 +3549,35 @@ def _load_texture_image(
         temporary = image_path.with_name(image_path.name + ".partial")
         temporary.write_bytes(converted.image_data)
         os.replace(temporary, image_path)
-    image = bpy.data.images.load(str(image_path), check_existing=True)
+    image = bpy.data.images.load(
+        str(image_path), check_existing=not source_values
+    )
     image.name = Path(asset["path"]).stem
     image["bc2_asset_path"] = asset["path"]
     image["bc2_archive_path"] = asset["archive_path"]
     image["bc2_texture_format"] = converted.format_name
+    if source_values:
+        image.alpha_mode = "CHANNEL_PACKED"
+        non_color = converted.srgb is False
     if non_color:
         image.colorspace_settings.name = "Non-Color"
     return image, converted
+
+
+def _load_generated_image(repository, key: str, dds: bytes, name: str):
+    """Load data the importer built itself as a non-color image."""
+    texture_directory = repository.source_cache / "textures"
+    texture_directory.mkdir(parents=True, exist_ok=True)
+    dds_path = texture_directory / safe_cache_name(key, ".dds")
+    if not dds_path.exists() or dds_path.read_bytes() != dds:
+        temporary = dds_path.with_name(dds_path.name + ".partial")
+        temporary.write_bytes(dds)
+        os.replace(temporary, dds_path)
+    image = bpy.data.images.load(str(dds_path), check_existing=True)
+    image.name = name
+    image.alpha_mode = "CHANNEL_PACKED"
+    image.colorspace_settings.name = "Non-Color"
+    return image
 
 
 def _load_terrain_material_map_image(
@@ -3430,8 +3661,12 @@ def _combined_level_mesh(
     ]
     has_additional_uvs = [False] * len(additional_uvs)
     material_indices = []
+    normals = []
     for subset_index, subset in enumerate(parsed.subsets):
         vertex_offset = len(positions)
+        normals.extend(
+            subset.normals or ((0.0, 0.0, 0.0),) * len(subset.positions)
+        )
         converted_positions = _mesh_positions(subset.positions, settings)
         positions.extend(converted_positions)
         uvs.extend(subset.uvs)
@@ -3493,54 +3728,95 @@ def _combined_level_mesh(
         [subset.uv_source for subset in parsed.subsets],
         separators=(",", ":"),
     )
+    if any(subset.normals for subset in parsed.subsets):
+        _apply_stored_normals(mesh, normals, settings)
+        mesh["bc2_normal_offsets"] = json.dumps(
+            [subset.normal_offset for subset in parsed.subsets],
+            separators=(",", ":"),
+        )
     return mesh
 
 
-def _without_destroyed_parts(
-    repository,
-    parsed: MeshAsset,
-    definition: MeshDefinition,
-    preferred_archives,
-    diagnostics,
-) -> tuple[MeshAsset, tuple[str, ...]]:
-    """Remove the parts a map object only shows once it is damaged."""
-    if parsed.mesh_type != 2:
-        return parsed, ()
-    mesh_set_path = split_reference(definition.reference)[0] + ".res"
-    asset = repository.catalog.find_asset(mesh_set_path, preferred_archives)
-    names = ()
-    if asset is not None:
-        _, raw = repository.read_asset(int(asset["id"]), max_size=256 << 20)
-        names = tuple(
-            part.name.casefold()
-            for part in parse_composite_lod_parts(
-                raw,
-                platform=str(asset["platform"]),
-            )
+def _mesh_set_part_names(repository, mesh_reference: str, preferred_archives):
+    path = split_reference(mesh_reference)[0] + ".res"
+    asset = repository.catalog.find_asset(path, preferred_archives)
+    if asset is None:
+        return ()
+    _, raw = repository.read_asset(int(asset["id"]), max_size=256 << 20)
+    return tuple(
+        part.name.casefold()
+        for part in parse_composite_lod_parts(
+            raw,
+            platform=str(asset["platform"]),
         )
-    destroyed = frozenset(definition.destroyed_parts)
-    missing = sorted(destroyed.difference(names))
-    if missing:
+    )
+
+
+def _report_unmatched_parts(diagnostics, reference, unmatched, state):
+    if unmatched:
         diagnostics.append(
             {
                 "code": "destroyed_part_names_unmatched",
-                "reference": definition.reference,
+                "reference": reference,
                 "message": (
-                    "Damaged-state parts were not found in the composite "
-                    "mesh set and could not be hidden: " + ", ".join(missing)
+                    "Health-state parts were not found in the composite mesh "
+                    f"set, so the {state.casefold()} state is incomplete: "
+                    + ", ".join(unmatched)
                 ),
             }
         )
+
+
+def _with_destruction_state(
+    repository,
+    parsed: MeshAsset,
+    definition: MeshDefinition,
+    state: str,
+    preferred_archives,
+    diagnostics,
+) -> tuple[MeshAsset, tuple[str, ...]]:
+    """Keep the parts a map object shows in one destruction state."""
+    if parsed.mesh_type != 2:
+        names = {name for part in definition.part_states for name in part}
+        if state != "INTACT" and (
+            select_destruction_parts(definition.part_states, state, names)
+            != select_destruction_parts(
+                definition.part_states, "INTACT", names
+            )
+        ):
+            diagnostics.append(
+                {
+                    "code": "destruction_state_unsupported",
+                    "reference": definition.reference,
+                    "message": (
+                        "This mesh has health states but no separate parts, "
+                        "so it is shown intact"
+                    ),
+                }
+            )
+        return parsed, ()
+    names = _mesh_set_part_names(
+        repository,
+        definition.reference,
+        preferred_archives,
+    )
+    selection = select_destruction_parts(definition.part_states, state, names)
+    _report_unmatched_parts(
+        diagnostics,
+        definition.reference,
+        selection.unmatched,
+        state,
+    )
     return (
         remove_mesh_parts(
             parsed,
             (
                 index
                 for index, name in enumerate(names)
-                if name in destroyed
+                if name in selection.hidden
             ),
         ),
-        tuple(sorted(destroyed.intersection(names))),
+        selection.hidden,
     )
 
 
@@ -3681,6 +3957,7 @@ def _texture_role(
             "_ao_",
             "_oc_",
             "_ocrgb",
+            "_occ_rgb",
             "_oc_rbg",
             "skyoc",
         )
@@ -4008,6 +4285,9 @@ def _shader_variant_for_subset(
                 )
             ),
             len(variant.texture_routes),
+            # Instanced twins route textures the same way; stay with the
+            # plain layout when nothing else separates them.
+            variant.layout is not None and variant.layout.stream_count == 1,
         ),
     )
 
@@ -4406,7 +4686,10 @@ def _layered_color_output(
                     separate.inputs["Color"],
                 )
                 occlusion_output = separate.outputs[carrier_channel]
-        elif "ocrgb" in stem or "oc_rgb" in stem or "_oc_" in stem:
+        elif any(
+            marker in stem
+            for marker in ("ocrgb", "oc_rgb", "occ_rgb", "_oc_")
+        ):
             occlusion_output = occlusion_node.outputs["Alpha"]
         else:
             separate = nodes.new("ShaderNodeSeparateColor")
@@ -5341,6 +5624,113 @@ def _surface_uses_alpha(surface: SurfaceShader) -> bool:
     )
 
 
+def _coverage_channels(shader_material, roles):
+    """Traced coverage channels, without noise that only fades by distance."""
+    noise = {
+        binding.path.casefold()
+        for binding, role in zip(shader_material.textures, roles)
+        if role == "NOISE"
+    }
+    return tuple(
+        (path.casefold(), component)
+        for path, component in shader_material.alpha_sources
+        if path.casefold() not in noise
+    )
+
+
+def _apply_render_state(
+    material,
+    surface: SurfaceShader,
+    shader_material,
+    roles,
+    render_state,
+    nodes,
+    links,
+    shader,
+    texture_nodes,
+    diagnostics,
+    color_node=None,
+):
+    """Connect coverage from the source render state.
+
+    Names are used only when the source gives no usable state.
+    """
+    alpha = shader.inputs["Alpha"]
+    if alpha.is_linked:
+        return
+    if render_state is None:
+        if color_node is not None and _surface_uses_alpha(surface):
+            links.new(color_node.outputs["Alpha"], alpha)
+            material.surface_render_method = "DITHERED"
+            material["bc2_alpha_mode"] = (
+                "heuristic: source color alpha for a cutout-like name"
+            )
+        return
+    if not (
+        render_state.alpha_test
+        or render_state.transparent
+        or render_state.decal
+    ):
+        return
+
+    nodes_by_path = {}
+    for binding, _, node in texture_nodes:
+        nodes_by_path.setdefault(binding.path.casefold(), node)
+    traced = _coverage_channels(shader_material, roles)
+    sources = [
+        (nodes_by_path[path], component)
+        for path, component in traced
+        if path in nodes_by_path
+    ]
+    if len(sources) > 1:
+        sources = [source for source in sources if source[1] == 3]
+    if len(sources) != 1:
+        # An alpha test without a texture channel only fades with distance.
+        unresolved = bool(traced) or not render_state.alpha_test
+        material["bc2_alpha_mode"] = (
+            "unresolved source coverage; kept opaque"
+            if unresolved
+            else "source alpha test without a texture channel; kept opaque"
+        )
+        if unresolved:
+            diagnostics.append(
+                {
+                    "code": "shader_alpha_unresolved",
+                    "reference": surface.database_key,
+                    "message": (
+                        "Source coverage does not come from one texture "
+                        "channel; the material was kept opaque"
+                    ),
+                }
+            )
+        return
+
+    node, component = sources[0]
+    if component == 3:
+        output = node.outputs["Alpha"]
+    else:
+        separate = nodes.new("ShaderNodeSeparateColor")
+        separate.name = "BC2 source coverage channel"
+        separate.location = (300, -420)
+        links.new(node.outputs["Color"], separate.inputs[0])
+        output = separate.outputs[component]
+    channel = "RGBA"[component]
+    if render_state.alpha_test:
+        cutoff = nodes.new("ShaderNodeMath")
+        cutoff.name = "BC2 source alpha cutoff"
+        cutoff.operation = "GREATER_THAN"
+        cutoff.location = (460, -420)
+        cutoff.inputs[1].default_value = render_state.alpha_cutoff
+        links.new(output, cutoff.inputs[0])
+        output = cutoff.outputs[0]
+        mode = f"source alpha test on {channel}"
+    else:
+        mode = f"source blend on {channel}"
+    links.new(output, alpha)
+    material.surface_render_method = "DITHERED"
+    material["bc2_alpha_mode"] = mode
+
+
 def _find_shader_material(
     shader_database: ShaderDatabase,
     key: str,
@@ -5497,6 +5887,21 @@ def _surface_material(
         )
         for binding in shader_material.textures
     )
+    render_state = shader_material.render_state(shader_variant)
+    if render_state is not None:
+        material.use_backface_culling = not render_state.two_sided
+        material["bc2_render_state"] = json.dumps(
+            {
+                "flags": render_state.flags,
+                "alpha_reference": render_state.alpha_reference,
+                "transparent": render_state.transparent,
+                "decal": render_state.decal,
+                "alpha_test": render_state.alpha_test,
+                "two_sided": render_state.two_sided,
+                "blend_mode": render_state.blend_mode,
+            },
+            separators=(",", ":"),
+        )
     if shader_variant is not None:
         material["bc2_shader_variant"] = json.dumps(
             {
@@ -5529,7 +5934,7 @@ def _surface_material(
         role == "OCCLUSION"
         and any(
             marker in PurePosixPath(binding.path).name.casefold()
-            for marker in ("ocrgb", "oc_rgb", "oc-rgb")
+            for marker in ("ocrgb", "oc_rgb", "oc-rgb", "occ_rgb")
         )
         for binding, role in zip(shader_material.textures, roles)
     )
@@ -5795,6 +6200,18 @@ def _surface_material(
             if color_output is not None
             else "resolved character bindings without base color"
         )
+        _apply_render_state(
+            material,
+            surface,
+            shader_material,
+            roles,
+            render_state,
+            nodes,
+            links,
+            shader,
+            texture_nodes,
+            diagnostics,
+        )
         return material
 
     if _configure_verified_surface_material(
@@ -5816,12 +6233,19 @@ def _surface_material(
     material["bc2_color_model"] = color_model
     if color_output is not None:
         links.new(color_output, shader.inputs["Base Color"])
-        if _surface_uses_alpha(surface):
-            links.new(color_node.outputs["Alpha"], shader.inputs["Alpha"])
-            material.surface_render_method = "DITHERED"
-            material["bc2_alpha_mode"] = (
-                "source color alpha for reflected cutout/transparent family"
-            )
+    _apply_render_state(
+        material,
+        surface,
+        shader_material,
+        roles,
+        render_state,
+        nodes,
+        links,
+        shader,
+        texture_nodes,
+        diagnostics,
+        color_node if color_output is not None else None,
+    )
 
     if normal_node is not None:
         normalized_path = normal_path.casefold().removesuffix(".res")
@@ -6066,7 +6490,7 @@ def _ensure_source_shader_materials(
     shader_keys = tuple(dict.fromkeys(shader_keys))
     shader_partitions = tuple(dict.fromkeys(shader_partitions))
     if (
-        repository.kind not in {"PC_ISO", "XBOX360_STFS"}
+        repository.kind not in SUPPORTED_MAP_SOURCE_KINDS
         or not material_context.import_textures
         or not shader_keys
     ):
@@ -6348,6 +6772,13 @@ _TERRAIN_LAYER_PATTERNS = {
     "jungle": ("jungleground", "jungle", "forest", "grass"),
     "field": ("field", "grass", "jungleground", "burnedground"),
 }
+
+_DECAL_VERTEX_ATTRIBUTE = "BC2 Decal Vertex"
+# Meters above the ground, so that decals and their overlaps do not flicker.
+_DECAL_LIFT = 0.03
+_DECAL_ORDER_LIFT = 0.01
+_BLEND_MULTIPLY = 4
+_SKY_SHADER_KEY = "systems/weather/shaders/surface/environmentmain"
 
 _TERRAIN_LAYER_COLORS = {
     "defaultmaterial": (0.18, 0.28, 0.12, 1.0),
@@ -6643,6 +7074,654 @@ def _terrain_material(
     return material, material_map
 
 
+def _source_value_image(
+    repository, path, preferred_archives, image_cache, report, use: str
+):
+    """Load a texture the way its shader reads it, or report why not."""
+    asset = _texture_asset(repository, path, preferred_archives)
+    if asset is None:
+        report(
+            f"missing_{use}_texture",
+            path,
+            f"{use.capitalize()} shader texture was not found",
+        )
+        return None
+    # Kept apart from object materials, which guess color spaces by role.
+    cache_key = "source values|" + str(asset["path"]).casefold()
+    loaded = image_cache.get(cache_key)
+    if loaded is None:
+        try:
+            texture_asset, raw = repository.read_asset(
+                int(asset["id"]), max_size=1 << 30
+            )
+            loaded = _load_texture_image(
+                repository, texture_asset, raw, source_values=True
+            )
+        except (BC2Error, OSError, RuntimeError, ValueError) as exc:
+            loaded = (None, None)
+            report(f"{use}_texture_import_failed", path, str(exc))
+        image_cache[cache_key] = loaded
+    return loaded[0]
+
+
+def _create_sun(weather, name: str, settings):
+    """Create the key light; its strength is the game's diffuse light."""
+    x, y, z = weather.sun_direction
+    direction = Vector((x, -z, y) if settings.axis_conversion else (x, y, z))
+    peak = max(weather.key_color)
+    light = bpy.data.lights.new(name, "SUN")
+    # Shaders multiply albedo by the key color. Blender divides by pi.
+    light.energy = math.pi * peak
+    if peak > 0.0:
+        light.color = [value / peak for value in weather.key_color]
+    obj = bpy.data.objects.new(name, light)
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    return obj
+
+
+def _sky_nodes(
+    tree, weather, repository, shader_database, preferred_archives,
+    image_cache, report, settings,
+):
+    """Build the visible sky; returns its color, or None when undecodable."""
+    material = (
+        shader_database.material(_SKY_SHADER_KEY)
+        if shader_database is not None
+        else None
+    )
+    if material is None:
+        report(
+            "missing_shader_key",
+            _SKY_SHADER_KEY,
+            "Shader database has no sky shader",
+        )
+        return None
+    images = {}
+    for register, path in (
+        (SKY_PANORAMA, weather.panorama_path),
+        (SKY_PANORAMA_ALPHA, weather.panorama_alpha_path),
+    ):
+        if path is None or register and SKY_PANORAMA not in images:
+            continue
+        image = _source_value_image(
+            repository, path, preferred_archives, image_cache, report, "sky"
+        )
+        if image is not None:
+            images[register] = image
+    try:
+        surface = sky_surface(
+            dict.fromkeys(program.pixel for program in material.programs),
+            weather.sky_constants,
+            set(images),
+        )
+    except CorruptDataError as exc:
+        report("sky_shader_unsupported", _SKY_SHADER_KEY, str(exc))
+        return None
+    builder = ExpressionNodes(
+        tree,
+        surface,
+        images=images,
+        axis_conversion=settings.axis_conversion,
+        unit_scale=1.0,
+    )
+    return builder.color_socket()
+
+
+def _create_weather(
+    context,
+    repository,
+    level_scene,
+    shader_database,
+    preferred_archives,
+    settings,
+    diagnostics,
+    image_cache,
+    collection,
+    *,
+    import_textures: bool,
+):
+    """Create the sun and World of a level and return both."""
+
+    def report(code: str, reference: str, message: str):
+        diagnostics.append(
+            {"code": code, "reference": reference, "message": message}
+        )
+
+    weather = level_scene.weather
+    if len(weather.spawn_states) > 1:
+        report(
+            "weather_state_ambiguous",
+            weather.state,
+            "Several weather states start on spawn: "
+            + ", ".join(weather.spawn_states),
+        )
+    sun = None
+    if weather.sun_direction is not None:
+        sun = _create_sun(weather, f"{level_scene.name}_Sun", settings)
+        collection.objects.link(sun)
+
+    world = bpy.data.worlds.new(f"BC2_{level_scene.name}_Sky")
+    world.use_nodes = True
+    tree = world.node_tree
+    nodes, links = tree.nodes, tree.links
+    nodes.clear()
+
+    def node(kind: str, x: float, y: float):
+        item = nodes.new(kind)
+        item.location = (x, y)
+        return item
+
+    output = node("ShaderNodeOutputWorld", 600, 0)
+    # Half a sphere of each color lights a surface by exactly the game's
+    # lerp(bottom, top, 0.5 + 0.5 * normal.up).
+    ambient = node("ShaderNodeBackground", 200, -150)
+    ambient.label = "Ambient light"
+    coordinates = node("ShaderNodeTexCoord", -600, -150)
+    axes = node("ShaderNodeSeparateXYZ", -400, -150)
+    above = node("ShaderNodeMath", -200, -150)
+    above.operation = "GREATER_THAN"
+    above.inputs[1].default_value = 0.0
+    hemisphere = node("ShaderNodeMix", 0, -150)
+    hemisphere.data_type = "VECTOR"
+    hemisphere.inputs[4].default_value = weather.bottom_color
+    hemisphere.inputs[5].default_value = weather.top_color
+    links.new(coordinates.outputs["Generated"], axes.inputs[0])
+    links.new(
+        axes.outputs[2 if settings.axis_conversion else 1], above.inputs[0]
+    )
+    links.new(above.outputs[0], hemisphere.inputs[0])
+    links.new(hemisphere.outputs[1], ambient.inputs["Color"])
+    links.new(ambient.outputs[0], output.inputs["Surface"])
+
+    sky = None
+    if import_textures and weather.sky_constants is not None:
+        sky = _sky_nodes(
+            tree,
+            weather,
+            repository,
+            shader_database,
+            preferred_archives,
+            image_cache,
+            report,
+            settings,
+        )
+    if sky is not None:
+        # Only the camera sees the sky. Lighting stays the game's own.
+        visible = node("ShaderNodeBackground", 200, 50)
+        visible.label = "Visible sky"
+        links.new(sky, visible.inputs["Color"])
+        ray = node("ShaderNodeLightPath", 200, 400)
+        mix = node("ShaderNodeMixShader", 400, 0)
+        links.new(ray.outputs["Is Camera Ray"], mix.inputs[0])
+        links.new(ambient.outputs[0], mix.inputs[1])
+        links.new(visible.outputs[0], mix.inputs[2])
+        links.new(mix.outputs[0], output.inputs["Surface"])
+    world["bc2_level"] = level_scene.name
+    world["bc2_weather_state"] = weather.state
+    world["bc2_weather_state_choice"] = weather.choice
+    world["bc2_sky_status"] = (
+        "resolved sky shader" if sky is not None else "ambient light only"
+    )
+    if weather.fog_points:
+        # Kept for reference: distance as a share of the view distance, and
+        # the fog amount there.
+        world["bc2_fog_points"] = json.dumps(
+            weather.fog_points, separators=(",", ":")
+        )
+        world["bc2_view_distance"] = weather.view_distance
+        near, far = weather.fog_points[0], weather.fog_points[-1]
+        slope = (far[1] - near[1]) / max(far[0] - near[0], 1e-6)
+        if slope > 0.0:
+            distance = weather.view_distance * settings.unit_scale
+            start = max(0.0, near[0] - near[1] / slope)
+            world.mist_settings.falloff = "LINEAR"
+            world.mist_settings.start = start * distance
+            world.mist_settings.depth = (
+                far[0] + (1.0 - far[1]) / slope - start
+            ) * distance
+    context.scene.world = world
+    return sun, world
+
+
+class _VisualTerrainBuilder:
+    """Creates terrain layer materials and terrain decals from PC shaders."""
+
+    def __init__(
+        self,
+        repository,
+        level_scene,
+        shader_database: ShaderDatabase | None,
+        preferred_archives,
+        settings: BC2Settings,
+        diagnostics: list[dict[str, str]],
+        image_cache: dict[str, tuple[object, object]],
+        *,
+        use_source_materials: bool,
+        import_textures: bool,
+    ):
+        self.repository = repository
+        self.level_name = level_scene.name
+        self.shader_database = shader_database
+        self.preferred_archives = preferred_archives
+        self.settings = settings
+        self.diagnostics = diagnostics
+        self.image_cache = image_cache
+        self.use_source_materials = use_source_materials
+        self.import_textures = import_textures
+        self.materials: dict[object, object] = {}
+        self._masks = None
+        _, raw = repository.read_asset_path(
+            level_scene.visual_terrain_path,
+            max_size=1 << 30,
+            preferred_archives=preferred_archives,
+        )
+        self.terrain = parse_visual_terrain(raw)
+        self.tiles = {
+            self._heightfield_key(tile.heightfield): index
+            for index, tile in enumerate(self.terrain.tiles)
+        }
+
+    @staticmethod
+    def _heightfield_key(path: str) -> str:
+        return path.replace("\\", "/").casefold().removesuffix(".res")
+
+    def _report(self, code: str, reference: str, message: str):
+        self.diagnostics.append(
+            {"code": code, "reference": reference, "message": message}
+        )
+
+    def _surface(self, key: str, decode):
+        """Decode the color pass of a shader, or explain why there is none."""
+        shader_material = self.shader_database.material(key)
+        if shader_material is None:
+            self._report(
+                "missing_shader_key",
+                key,
+                "Shader database has no matching terrain material key",
+            )
+            return None, None
+        try:
+            # All passes share one key. The main pass is the one that is lit.
+            programs = sorted(
+                shader_material.programs,
+                key=lambda program: (
+                    not is_lit_program(program.pixel),
+                    -len(program.textures),
+                ),
+            )
+            if not programs:
+                raise CorruptDataError("Shader key has no pixel programs")
+            return programs[0], decode(programs[0])
+        except CorruptDataError as exc:
+            self._report("terrain_shader_unsupported", key, str(exc))
+            return None, None
+
+    def _image(self, path: str):
+        return _source_value_image(
+            self.repository,
+            path,
+            self.preferred_archives,
+            self.image_cache,
+            self._report,
+            "terrain",
+        )
+
+    def _layer_masks(self):
+        if self._masks is not None:
+            return self._masks
+        self._masks = {}
+        atlas_names = {
+            tile.mask_atlas.casefold(): tile.mask_atlas
+            for tile in self.terrain.tiles
+        }
+        if len(atlas_names) != 1:
+            raise CorruptDataError("Terrain tiles use several mask atlases")
+        path = next(iter(atlas_names.values()))
+        asset = _texture_asset(
+            self.repository, path, self.preferred_archives
+        )
+        if asset is None:
+            raise CorruptDataError(f"Terrain mask atlas was not found: {path}")
+        asset, raw = self.repository.read_asset(
+            int(asset["id"]), max_size=1 << 30
+        )
+        atlas = convert_texture(raw, asset["platform"])
+        if atlas.format_name != "L8":
+            raise CorruptDataError("Terrain mask atlas is not an L8 texture")
+        masks_by_size = build_layer_masks(
+            self.terrain, atlas.dds[128:], atlas.width, atlas.height
+        )
+        for cell_size, masks in masks_by_size.items():
+            image = _load_generated_image(
+                self.repository,
+                f"{path}|layer-masks-{cell_size:g}",
+                create_rgba_dds(masks.width, masks.height, masks.pixels),
+                f"{self.level_name} Layer Masks {cell_size:g}m",
+            )
+            image["bc2_asset_path"] = path
+            image["bc2_texture_format"] = "Terrain layer masks"
+            self.image_cache[f"layer masks|{path}|{cell_size:g}"] = (
+                image,
+                None,
+            )
+            self._masks[cell_size] = (image, masks)
+        return self._masks
+
+    def _new_material(self, key: str, status: str):
+        material = bpy.data.materials.new(f"BC2 {PurePosixPath(key).name}")
+        material.diffuse_color = (0.22, 0.32, 0.16, 1.0)
+        nodes, links, shader = _material_nodes(material)
+        shader.inputs["Roughness"].default_value = 0.9
+        shader.inputs["Base Color"].default_value = material.diffuse_color
+        material["bc2_shader_key"] = key
+        material["bc2_material_status"] = status
+        return material, nodes, links, shader
+
+    def _expression_nodes(
+        self, material, program, surface, mask_image=None
+    ) -> ExpressionNodes:
+        used = {
+            expression.args[0]
+            for expression in surface.expressions()
+            if expression.op == "texture"
+        }
+        images = {}
+        bindings = []
+        for texture in program.textures:
+            if texture.slot not in used:
+                continue
+            image = self._image(texture.path)
+            if image is not None:
+                images[texture.slot] = image
+            bindings.append({"index": texture.slot, "path": texture.path})
+        unbound = used - {binding["index"] for binding in bindings}
+        if unbound:
+            self._report(
+                "terrain_texture_unbound",
+                material["bc2_shader_key"],
+                "Shader reads registers without a bound texture: "
+                + ", ".join(f"t{slot}" for slot in sorted(unbound)),
+            )
+        material["bc2_texture_bindings"] = json.dumps(
+            bindings, separators=(",", ":")
+        )
+        return ExpressionNodes(
+            material.node_tree,
+            surface,
+            images=images,
+            mask_image=mask_image,
+            axis_conversion=self.settings.axis_conversion,
+            unit_scale=self.settings.unit_scale,
+            uv_flipped=self.settings.flip_v,
+            vertex_attribute=_DECAL_VERTEX_ATTRIBUTE,
+        )
+
+    def _layer_material(self, combination, cell_size: float):
+        """Material of one layer combination, or None when undecodable."""
+        masked = combination.masked_layer_count > 0
+        cache_key = (
+            combination.shader.casefold(),
+            cell_size if masked else None,
+        )
+        if cache_key in self.materials:
+            return self.materials[cache_key]
+        program, surface = self._surface(
+            combination.shader,
+            lambda item: terrain_surface(item.vertex, item.pixel),
+        )
+        material = None
+        if surface is not None:
+            material, _, _, shader = self._new_material(
+                combination.shader, "resolved terrain layer shader"
+            )
+            builder = self._expression_nodes(
+                material,
+                program,
+                surface,
+                self._layer_masks().get(cell_size) if masked else None,
+            )
+            builder.connect(
+                builder.color_socket(), shader.inputs["Base Color"]
+            )
+            material["bc2_terrain_layer_count"] = combination.layer_count
+            material["bc2_terrain_masked_layer_count"] = (
+                combination.masked_layer_count
+            )
+        self.materials[cache_key] = material
+        return material
+
+    def assign_layers(self, obj, parsed: TerrainMesh, fallback) -> int:
+        """Give each terrain face the material of its layer combination.
+
+        Returns the number of combinations that kept the fallback material.
+        """
+        index = self.tiles.get(self._heightfield_key(obj["bc2_asset_path"]))
+        if (
+            index is None
+            or _np is None
+            or self.shader_database is None
+            or not self.import_textures
+        ):
+            obj.data.materials.append(fallback())
+            return 0
+        tile = self.terrain.tiles[index]
+        cell_size = (tile.bounds[3] - tile.bounds[0]) / tile.grid
+        # Each grid square is two triangles, and the first one starts and ends
+        # on opposite corners.
+        positions = _np.asarray(parsed.positions, dtype=_np.float32)
+        squares = _np.asarray(parsed.faces, dtype=_np.intp)[::2]
+        center = (
+            positions[squares[:, 0], :2] + positions[squares[:, 2], :2]
+        ) / 2.0
+        combinations = _np.repeat(
+            combination_indices(tile, center[:, 0], center[:, 1]), 2
+        )
+        used = _np.unique(combinations)
+        slots = _np.zeros(int(used.max()) + 1, dtype=_np.int32)
+        missing = 0
+        names = []
+        for slot, combination_index in enumerate(used):
+            combination = self.terrain.combinations[int(combination_index)]
+            material = self._layer_material(combination, cell_size)
+            if material is None:
+                missing += 1
+                material = fallback()
+            obj.data.materials.append(material)
+            slots[combination_index] = slot
+            names.append(combination.shader)
+        obj.data.polygons.foreach_set(
+            "material_index", _np.ascontiguousarray(slots[combinations])
+        )
+        obj.data.update()
+        obj["bc2_terrain_combinations"] = json.dumps(
+            names, separators=(",", ":")
+        )
+        return missing
+
+    def _decal_material(self, key: str):
+        """Return (material, drawn); undrawn decals write no color."""
+        cache_key = ("decal", key.casefold())
+        if cache_key in self.materials:
+            return self.materials[cache_key]
+        material, drawn = None, True
+        if self.shader_database is not None and self.import_textures:
+            program, surface = self._surface(
+                key,
+                lambda item: decal_surface(
+                    item.vertex,
+                    item.pixel,
+                    {
+                        field.semantic_index: field.offset
+                        for field in item.layout.fields
+                    }
+                    if item.layout is not None
+                    else {},
+                ),
+            )
+            if surface is not None:
+                shader_material = self.shader_database.material(key)
+                state = shader_material.render_state()
+                transparent = state is None or state.transparent
+                drawn = surface.alpha.value != 0.0 and (
+                    transparent or is_lit_program(program.pixel)
+                )
+                if drawn:
+                    material = self._decal_nodes(
+                        key, program, surface, state
+                    )
+        if material is None and drawn:
+            material, _, _, shader = self._new_material(
+                key,
+                "terrain decal shader unavailable"
+                if self.import_textures
+                else "resolved terrain decal shader without textures",
+            )
+            shader.inputs["Base Color"].default_value = (0.1, 0.1, 0.1, 1.0)
+            material.diffuse_color = (0.1, 0.1, 0.1, 1.0)
+        self.materials[cache_key] = (material, drawn)
+        return self.materials[cache_key]
+
+    def _decal_nodes(self, key: str, program, surface, state):
+        material, nodes, links, shader = self._new_material(
+            key, "resolved terrain decal shader"
+        )
+        builder = self._expression_nodes(material, program, surface)
+        color = builder.color_socket()
+        blend_mode = state.blend_mode if state is not None else 1
+        if blend_mode == _BLEND_MULTIPLY:
+            # The ground is multiplied by the color, so tint what is behind.
+            tint = nodes.new("ShaderNodeBsdfTransparent")
+            tint.location = (600, -300)
+            builder.connect(color, tint.inputs["Color"])
+            output = next(
+                node for node in nodes if node.type == "OUTPUT_MATERIAL"
+            )
+            links.new(tint.outputs["BSDF"], output.inputs["Surface"])
+        else:
+            builder.connect(color, shader.inputs["Base Color"])
+            alpha = builder.alpha_socket()
+            if alpha != 1.0:
+                builder.connect(alpha, shader.inputs["Alpha"])
+        material.surface_render_method = "DITHERED"
+        material["bc2_blend_mode"] = blend_mode
+        return material
+
+    def create_decals(self, collection) -> tuple:
+        """Create one object for each tile that has decal geometry."""
+        objects = []
+        for index, decals in enumerate(self.terrain.decal_meshes):
+            if decals is None:
+                continue
+            tile = self.terrain.tiles[index]
+            obj = self._decal_object(decals, tile)
+            if obj is None:
+                continue
+            collection.objects.link(obj)
+            objects.append(obj)
+        return tuple(objects)
+
+    def _decal_object(self, decals, tile):
+        faces = []
+        material_indices = []
+        materials = []
+        slots = {}
+        skipped = []
+        records = []
+        lifts = [0.0] * len(decals.positions)
+        for section in decals.sections:
+            if self.use_source_materials:
+                material, drawn = self._decal_material(section.shader)
+            else:
+                material, drawn = self._placeholder(), True
+            if not drawn:
+                skipped.append(section.shader)
+                continue
+            if material.name not in slots:
+                slots[material.name] = len(materials)
+                materials.append(material)
+            start = section.first_index
+            end = start + section.triangle_count * 3
+            indices = decals.indices[start:end]
+            faces.extend(zip(indices[::3], indices[1::3], indices[2::3]))
+            material_indices.extend(
+                [slots[material.name]] * section.triangle_count
+            )
+            lift = _DECAL_LIFT + _DECAL_ORDER_LIFT * min(section.flag, 16)
+            for vertex in indices:
+                lifts[vertex] = max(lifts[vertex], lift)
+            records.append(
+                {
+                    "shader": section.shader,
+                    "order": section.flag,
+                    "triangles": section.triangle_count,
+                }
+            )
+        if not faces:
+            return None
+        # Drop the vertices of sections that draw nothing.
+        remap = {
+            vertex: position
+            for position, vertex in enumerate(
+                sorted({vertex for face in faces for vertex in face})
+            )
+        }
+        faces = [tuple(remap[vertex] for vertex in face) for face in faces]
+        name = PurePosixPath(tile.heightfield).name + "_Decals"
+        mesh = bpy.data.meshes.new(f"{name}_Mesh")
+        _populate_triangle_mesh(
+            mesh,
+            _mesh_positions(
+                [
+                    (
+                        decals.positions[vertex][0],
+                        decals.positions[vertex][1] + lifts[vertex],
+                        decals.positions[vertex][2],
+                    )
+                    for vertex in remap
+                ],
+                self.settings,
+            ),
+            faces,
+            uvs=[decals.uvs[vertex] for vertex in remap],
+            material_indices=material_indices,
+            flip_v=self.settings.flip_v,
+            smooth=True,
+        )
+        attribute = mesh.attributes.new(
+            _DECAL_VERTEX_ATTRIBUTE, "FLOAT_COLOR", "POINT"
+        )
+        attribute.data.foreach_set(
+            "color",
+            [value for vertex in remap for value in decals.colors[vertex]],
+        )
+        for material in materials:
+            mesh.materials.append(material)
+        obj = bpy.data.objects.new(name, mesh)
+        # The decals hover just above the ground and must not shade it.
+        obj.visible_shadow = False
+        obj["bc2_heightfield"] = tile.heightfield
+        obj["bc2_decal_sections"] = json.dumps(
+            records, separators=(",", ":")
+        )
+        if skipped:
+            obj["bc2_decal_sections_not_drawn"] = json.dumps(
+                skipped, separators=(",", ":")
+            )
+        return obj
+
+    def _placeholder(self):
+        material = self.materials.get("placeholder")
+        if material is None:
+            material = _simple_material(
+                "BC2 Placeholder Terrain Decals",
+                (0.4, 0.4, 0.4, 1.0),
+                roughness=0.9,
+            )
+            material["bc2_material_status"] = "placeholder material"
+            self.materials["placeholder"] = material
+        return material
+
+
 def _child_collection(parent, name: str):
     collection = bpy.data.collections.new(name)
     parent.children.link(collection)
@@ -6750,6 +7829,7 @@ def _create_level_scene(
             root, "Static Group"
         ),
         "terrain": _child_collection(root, "Terrain"),
+        "decals": _child_collection(root, "Terrain Decals"),
         "water": _child_collection(root, "Water"),
     }
     if _detailed_diagnostics_enabled(context, settings):
@@ -6798,6 +7878,7 @@ def _create_level_scene(
     image_cache = {}
     geometry_cache = {}
     mesh_by_key = {}
+    mesh_by_variant = {}
     shader_uv_offsets = _shader_uv_offsets_by_mesh(
         level_scene.meshes,
         shader_database,
@@ -6810,12 +7891,12 @@ def _create_level_scene(
                 f"Creating mesh {index + 1:,}/{len(level_scene.meshes):,}",
             )
         mesh_data_key = definition.mesh_data_path.casefold()
-        destroyed_parts = (
+        part_states = (
             ()
             if _shows_all_composite_parts(settings)
-            else definition.destroyed_parts
+            else definition.part_states
         )
-        geometry_key = (mesh_data_key, destroyed_parts)
+        geometry_key = (mesh_data_key, part_states)
         cached_geometry = geometry_cache.get(geometry_key)
         if cached_geometry is None:
             asset, raw = repository.read_asset_path(
@@ -6837,27 +7918,39 @@ def _create_level_scene(
                 ),
             )
             hidden_parts = ()
-            if destroyed_parts:
-                parsed, hidden_parts = _without_destroyed_parts(
+            if any(len(states) > 1 for states in part_states):
+                parsed, hidden_parts = _with_destruction_state(
                     repository,
                     parsed,
                     definition,
+                    _destruction_state(settings),
                     preferred_archives,
                     diagnostics,
                 )
+            variant = (definition.source_key, hidden_parts)
+            if variant in mesh_by_variant:
+                # Other health states, but the same look in this one.
+                mesh = mesh_by_variant[variant]
+                geometry_cache[geometry_key] = (parsed, mesh, hidden_parts)
+                mesh_by_key[definition.key] = mesh
+                continue
             mesh = _combined_level_mesh(
                 parsed,
                 f"BC2_{index:03d}_{PurePosixPath(definition.name).name}",
                 settings,
             )
             if hidden_parts:
-                mesh["bc2_hidden_destroyed_parts"] = json.dumps(
+                mesh["bc2_hidden_parts"] = json.dumps(
                     hidden_parts,
                     separators=(",", ":"),
                 )
-            geometry_cache[geometry_key] = (parsed, mesh)
+            geometry_cache[geometry_key] = (parsed, mesh, hidden_parts)
         else:
-            parsed, source_mesh = cached_geometry
+            parsed, source_mesh, hidden_parts = cached_geometry
+            variant = (definition.source_key, hidden_parts)
+            if variant in mesh_by_variant:
+                mesh_by_key[definition.key] = mesh_by_variant[variant]
+                continue
             mesh = source_mesh.copy()
             mesh.name = (
                 f"BC2_{index:03d}_{PurePosixPath(definition.name).name}"
@@ -6941,6 +8034,7 @@ def _create_level_scene(
                 definition.shader_set_reference
             )
         mesh_by_key[definition.key] = mesh
+        mesh_by_variant[variant] = mesh
 
     source_collections = {
         "reference": collections["reference"],
@@ -7011,8 +8105,34 @@ def _create_level_scene(
         else (-1.0, -1.0, 1.0, 1.0)
     )
 
+    visual_terrain = None
+    if level_scene.visual_terrain_path:
+        try:
+            visual_terrain = _VisualTerrainBuilder(
+                repository,
+                level_scene,
+                shader_database,
+                preferred_archives,
+                settings,
+                diagnostics,
+                image_cache,
+                use_source_materials=use_source_materials,
+                import_textures=load_source_textures,
+            )
+        except CorruptDataError as exc:
+            diagnostics.append(
+                {
+                    "code": "visual_terrain_unsupported",
+                    "reference": level_scene.visual_terrain_path,
+                    "message": str(exc),
+                }
+            )
+
+    # The material map names one layer per texel. It is the only source of
+    # terrain color on consoles, and the fallback for undecoded PC shaders.
     terrain_material = None
     terrain_material_map = None
+    material_map_asset = material_map_raw = None
     if (
         use_source_materials
         and level_scene.terrain_material_map_path
@@ -7022,17 +8142,9 @@ def _create_level_scene(
             max_size=1 << 30,
             preferred_archives=preferred_archives,
         )
-        terrain_material, terrain_material_map = _terrain_material(
-            repository,
-            level_scene,
-            material_map_asset,
+        terrain_material_map = parse_material_map(
             material_map_raw,
-            shader_database,
-            preferred_archives,
-            image_cache,
-            diagnostics,
-            terrain_bounds,
-            import_textures=load_source_textures,
+            platform=material_map_asset["platform"],
         )
         root["bc2_terrain_material_map_path"] = (
             level_scene.terrain_material_map_path
@@ -7042,7 +8154,25 @@ def _create_level_scene(
             terrain_material_map.names,
             separators=(",", ":"),
         )
-    if terrain_material is None:
+
+    def fallback_terrain_material():
+        nonlocal terrain_material
+        if terrain_material is not None:
+            return terrain_material
+        if material_map_asset is not None:
+            terrain_material, _ = _terrain_material(
+                repository,
+                level_scene,
+                material_map_asset,
+                material_map_raw,
+                shader_database,
+                preferred_archives,
+                image_cache,
+                diagnostics,
+                terrain_bounds,
+                import_textures=load_source_textures,
+            )
+            return terrain_material
         terrain_material = _simple_material(
             "BC2 Terrain Material Unavailable",
             (0.22, 0.32, 0.16, 1.0),
@@ -7053,6 +8183,8 @@ def _create_level_scene(
             if not use_source_materials
             else "terrain material map unavailable"
         )
+        return terrain_material
+
     terrain_objects = []
     terrain_count = max(1, len(level_scene.heightfield_paths))
     for index, path in enumerate(level_scene.heightfield_paths):
@@ -7083,7 +8215,12 @@ def _create_level_scene(
             activate=False,
             terrain_bounds=terrain_bounds,
         )
-        obj.data.materials.append(terrain_material)
+        if visual_terrain is None:
+            obj.data.materials.append(fallback_terrain_material())
+        else:
+            visual_terrain.assign_layers(
+                obj, parsed, fallback_terrain_material
+            )
         if terrain_material_map is not None:
             obj["bc2_terrain_material_map_path"] = (
                 level_scene.terrain_material_map_path
@@ -7100,6 +8237,12 @@ def _create_level_scene(
             )
             obj["bc2_source_terrain_transform_applied"] = False
         terrain_objects.append(obj)
+
+    decal_objects = ()
+    if visual_terrain is not None:
+        if progress:
+            progress(0.92, "Creating terrain roads and decals")
+        decal_objects = visual_terrain.create_decals(collections["decals"])
 
     water_object = None
     if level_scene.water_mesh_path:
@@ -7142,14 +8285,40 @@ def _create_level_scene(
             )
             water_object["bc2_source_terrain_transform_applied"] = False
 
+    sun = world = None
+    if level_scene.weather is not None and getattr(
+        settings, "import_lighting", True
+    ):
+        if progress:
+            progress(0.96, "Creating sun and sky")
+        collections["lighting"] = _child_collection(root, "Lighting")
+        sun, world = _create_weather(
+            context,
+            repository,
+            level_scene,
+            shader_database,
+            preferred_archives,
+            settings,
+            diagnostics,
+            image_cache,
+            collections["lighting"],
+            import_textures=load_source_textures,
+        )
+
     diagnostics = _deduplicate_diagnostics(diagnostics)
     summary = {
         "level": level_scene.name,
         "placements": len(created_objects),
-        "mesh_variants": len(mesh_by_key),
-        "unique_mesh_resources": len(geometry_cache),
+        "mesh_variants": len(mesh_by_variant),
+        "unique_mesh_resources": len(
+            {
+                (geometry_key[0], hidden)
+                for geometry_key, (_, _, hidden) in geometry_cache.items()
+            }
+        ),
         "heightfields": len(terrain_objects),
         "terrain_material_maps": int(terrain_material_map is not None),
+        "terrain_decals": len(decal_objects),
         "water_meshes": int(water_object is not None),
         "materials": len(material_cache),
         "images": sum(
@@ -7177,9 +8346,14 @@ def _create_level_scene(
             diagnostic_object[f"bc2_{key}"] = value
 
     root["bc2_level"] = level_scene.name
+    root["bc2_destruction_state"] = (
+        "ALL_PARTS"
+        if _shows_all_composite_parts(settings)
+        else _destruction_state(settings)
+    )
     root["bc2_placement_count"] = len(created_objects)
-    root["bc2_mesh_variant_count"] = len(mesh_by_key)
-    root["bc2_unique_mesh_count"] = len(geometry_cache)
+    root["bc2_mesh_variant_count"] = summary["mesh_variants"]
+    root["bc2_unique_mesh_count"] = summary["unique_mesh_resources"]
     root["bc2_heightfield_count"] = len(terrain_objects)
     root["bc2_diagnostic_count"] = len(diagnostics)
     if text is not None:
@@ -7199,7 +8373,10 @@ def _create_level_scene(
         "objects": tuple(created_objects),
         "meshes": mesh_by_key,
         "terrain": tuple(terrain_objects),
+        "terrain_decals": decal_objects,
         "water": water_object,
+        "sun": sun,
+        "world": world,
         "diagnostics": tuple(diagnostics),
         "summary": summary,
     }
@@ -7327,6 +8504,22 @@ class BC2_UL_archives(UIList):
             row.label(text="", icon="ERROR")
 
 
+def _select_source(context, path: str):
+    settings = _settings(context)
+    _preferences(context).source_path = path
+    settings.source_kind = ""
+    settings.archives.clear()
+    settings.assets.clear()
+    settings.total_results = 0
+    settings.indexed_asset_count = 0
+    settings.status = "Source selected; scanning"
+    _close_repository()
+    result = bpy.ops.bc2.scan_source("EXEC_DEFAULT")
+    if "RUNNING_MODAL" in result:
+        return {"FINISHED"}
+    return {"CANCELLED"}
+
+
 class BC2_OT_choose_source(Operator, ImportHelper):
     bl_idname = "bc2.choose_source"
     bl_label = "Choose Frostbite Source"
@@ -7339,19 +8532,26 @@ class BC2_OT_choose_source(Operator, ImportHelper):
     filter_glob: StringProperty(default="*", options={"HIDDEN"})
 
     def execute(self, context):
-        settings = _settings(context)
-        _preferences(context).source_path = self.filepath
-        settings.source_kind = ""
-        settings.archives.clear()
-        settings.assets.clear()
-        settings.total_results = 0
-        settings.indexed_asset_count = 0
-        settings.status = "Source selected; scanning"
-        _close_repository()
-        result = bpy.ops.bc2.scan_source("EXEC_DEFAULT")
-        if "RUNNING_MODAL" in result:
-            return {"FINISHED"}
-        return {"CANCELLED"}
+        return _select_source(context, self.filepath)
+
+
+class BC2_OT_choose_folder(Operator):
+    bl_idname = "bc2.choose_folder"
+    bl_label = "Choose Installed Game Folder"
+    bl_description = (
+        "Select and automatically scan an installed Bad Company 2 PC game. "
+        "The game folder is only read"
+    )
+
+    directory: StringProperty(subtype="DIR_PATH")
+    filter_folder: BoolProperty(default=True, options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        return _select_source(context, self.directory)
 
 
 class BC2_OT_open_cache_directory(Operator):
@@ -7420,7 +8620,7 @@ class BC2_OT_scan_source(Operator):
         if not source_path:
             self.report(
                 {"ERROR"},
-                "Select a supported PC or Xbox 360 source file first",
+                "Select a supported PC or Xbox 360 source first",
             )
             return {"CANCELLED"}
         if not cache_path:
@@ -7437,11 +8637,15 @@ class BC2_OT_scan_source(Operator):
             except BC2Error as exc:
                 self.report({"ERROR"}, str(exc))
                 return {"CANCELLED"}
-            target_archives = level_archive_paths(
-                settings.source_kind or "PC_ISO",
-                level_name,
-                include_terrain=False,
-            )
+            try:
+                target_archives = repository_level_archive_paths(
+                    _get_repository(context, require_scan=False),
+                    level_name,
+                    include_terrain=False,
+                )
+            except (BC2Error, OSError) as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
             settings.map_name = level_name
         elif self.target_archive:
             target_archives = (self.target_archive,)
@@ -7626,8 +8830,9 @@ class BC2_OT_import_map(Operator):
             repository = _get_repository(context)
             if repository.kind not in SUPPORTED_MAP_SOURCE_KINDS:
                 raise BC2Error(
-                    "Complete-map import currently supports PC retail ISOs "
-                    "and Battlefield 1943 Xbox LIVE packages"
+                    "Complete-map import currently supports PC retail ISOs, "
+                    "installed PC games, and Battlefield 1943 Xbox LIVE "
+                    "packages"
                 )
             settings.map_name = level_name
             settings.status = f"Indexing archives required by {level_name}"
@@ -7776,6 +8981,10 @@ def _draw_asset_browser(layout, settings: BC2Settings, *, rows: int, list_id: st
 def _draw_import_settings(layout, settings: BC2Settings):
     layout.prop(settings, "material_mode")
     layout.prop(settings, "composite_visibility")
+    destruction = layout.row()
+    destruction.active = not _shows_all_composite_parts(settings)
+    destruction.prop(settings, "destruction_state")
+    layout.prop(settings, "import_lighting")
     layout.prop(settings, "import_vehicle_assemblies")
     layout.prop(settings, "import_related_animations")
     gameplay = layout.row()
@@ -8167,7 +9376,7 @@ class BC2_PT_tools(Panel):
                 icon="ASSET_MANAGER",
             )
         else:
-            layout.label(text="Select and scan a source file", icon="INFO")
+            layout.label(text="Select and scan a source", icon="INFO")
         if settings.diagnostic_count:
             layout.label(
                 text=f"Last import: {settings.diagnostic_count:,} diagnostic(s)",
@@ -8191,7 +9400,12 @@ class BC2_PT_source(Panel):
         row.enabled = not settings.scan_in_progress
         row.operator(
             BC2_OT_choose_source.bl_idname,
-            text="Choose",
+            text="File",
+            icon="FILE",
+        )
+        row.operator(
+            BC2_OT_choose_folder.bl_idname,
+            text="Folder",
             icon="FILE_FOLDER",
         )
         row.operator(
@@ -8219,7 +9433,7 @@ class BC2_PT_map(Panel):
 
     @classmethod
     def poll(cls, context):
-        return _settings(context).source_kind == "PC_ISO"
+        return _settings(context).source_kind in PC_SOURCE_KINDS
 
     def draw(self, context):
         layout = self.layout
@@ -8266,7 +9480,7 @@ class BC2_PT_archives(Panel):
 
     @classmethod
     def poll(cls, context):
-        return _settings(context).source_kind == "PC_ISO"
+        return _settings(context).source_kind in PC_SOURCE_KINDS
 
     def draw(self, context):
         layout = self.layout
@@ -8313,7 +9527,7 @@ class BC2_PT_assets(Panel):
         layout = self.layout
         settings = _settings(context)
         if (
-            settings.source_kind == "PC_ISO"
+            settings.source_kind in PC_SOURCE_KINDS
             and not settings.indexed_asset_count
         ):
             info = layout.box()
@@ -8367,6 +9581,7 @@ CLASSES = (
     BC2_UL_assets,
     BC2_UL_archives,
     BC2_OT_choose_source,
+    BC2_OT_choose_folder,
     BC2_OT_open_cache_directory,
     BC2_OT_reset_import_options,
     BC2_OT_scan_source,

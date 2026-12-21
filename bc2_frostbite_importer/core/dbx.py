@@ -120,6 +120,24 @@ def _number32(raw: bytes, field_name: str) -> str:
     return repr(value)
 
 
+def float32_from_text(text: str) -> float:
+    """Read one rendered DBX 32-bit number from a field known to hold floats.
+
+    ``_number32`` cannot see the field type, so it renders a word whose top
+    byte is zero as an integer. In a float field that word is a value below
+    about 2.4e-38, not a large whole number.
+    """
+    try:
+        integer = int(text)
+    except ValueError:
+        return float(text)
+    try:
+        raw = struct.pack(">i", integer)
+    except struct.error as exc:
+        raise ValueError(f"DBX float word is out of range: {text}") from exc
+    return struct.unpack(">f", raw)[0]
+
+
 def _freeze(element: _MutableElement) -> DbxElement:
     return DbxElement(
         tag=element.tag,

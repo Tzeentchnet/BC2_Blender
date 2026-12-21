@@ -296,12 +296,11 @@ such as
 `texture_Texture`, `texture_RepeatingNormalMap`,
 `texture_Layer1_Detail2`, and `texture_OcclusionTexture`.
 
-Standard block-5 layouts retain their reference, declared stride, ordered
-field codes, physical byte offsets, and packed input components. The reader
-implements the field widths observed in the indexed retail databases and
-fails explicitly on an unknown standard-layout field code rather than
-silently shifting every later field. Nonstandard layout types remain opaque.
-Material variants retain their block-table index, vertex shader, pixel shader,
+Block-5 layouts retain their reference, strides, field codes, physical byte
+offsets, streams, and packed input components; see
+[PC vertex-layout records](#pc-vertex-layout-records). An unknown field format,
+an undeclared stream, or a field beyond its stride fails explicitly. Material
+variants retain their block-table index, vertex shader, pixel shader,
 parameter group, and linked layout.
 
 The bounded pure-Python DXBC analyzer is **implemented**, but it is not a
@@ -317,6 +316,142 @@ unsupported provenance follow the same conservative rule where possible; they
 are never presented as exact affine transforms. An unimplemented instruction
 invalidates live temporary-register provenance, preventing a later sample from
 being assigned a stale physical source.
+
+Negate and absolute-value modifiers live in an extended operand token of type
+`1`. Versions before December 2026 looked for type `0` and ignored every
+modifier. The fix did not change any recorded map count.
+
+### PC vertex-layout records
+
+Each block-5 group-2 record is 89 bytes. Offsets are relative to the record:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| `0x00` | 16 bytes | reference |
+| `0x10` | 16 x 4 bytes | elements: format, usage, byte offset, stream |
+| `0x50` | `uint8` | element count |
+| `0x51` | 4 x `uint8` | stream ids; `0xFF` is unused |
+| `0x55` | 4 x `uint8` | stream strides |
+
+| Format | Type | | Format | Type |
+|---:|---|---|---:|---|
+| 1 to 4 | `float32` x 1 to 4 | | 15 | `int16` x 2 |
+| 5 to 8 | `float16` x 1 to 4 | | 19 | normalized `int16` x 2 |
+| 12 | `uint8` x 4 | | 21 | normalized `int16` x 4 |
+
+| Usage | Meaning |
+|---:|---|
+| 0 | generic, including UVs |
+| 1 | position |
+| 2, 3 | bone indices, bone weights |
+| 4, 5, 6, 7 | normal, tangent, binormal, binormal sign |
+| 8, 9, 10 | rows of a per-instance transform |
+
+The record layout and names come from
+[openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter).
+
+**Verified (PC retail):** checked on the DX11 databases of all 33 levels.
+
+- All 3,693 records use known formats and declared streams. Every element
+  starts where the previous one in its stream ends, and none exceeds its
+  stride.
+- 1,886 records have one stream. In 1,708 others, stream 1 holds only the
+  three rows of an instance transform, 24 or 48 bytes. The mesh's own fields
+  stay in stream 0. The other 99 are three-stream layouts: 33 for terrain
+  patches and 66 with eight half4 fields, whose purpose is **unknown**.
+- For all 47,123 pairs of vertex shader and layout, every `TEXCOORD` input of
+  the compiled shader exists in the decoded layout.
+
+**Implemented:** all streams are decoded, but only `half2` fields in stream 0
+count as mesh UVs. Where plain and instanced variants could be compared (same
+material, stride, pixel shader, and texture slot), all 120,281 routes agree.
+Instanced variants are therefore traced only when the material has no plain
+variant with that stride.
+
+In `MP_001`, 59 of 1,702 textured materials have multi-stream layouts only.
+Five undergrowth materials now get source UV routes. The other 54 are terrain
+patch shaders. Their streams hold a grid coordinate and heights, so they have
+**no stored UV to route**. No mesh placed by the importer uses them.
+
+### PC render state and coverage
+
+Each 48-byte PC block-4 record holds a render-state word and an alpha
+reference. Offsets are relative to the record, and both values are
+little-endian:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| `0x00` | 16 bytes | reference |
+| `0x10` | `uint32` | render-state flags |
+| `0x14` | `uint32` | alpha reference, 0 to 255 |
+| `0x20`, `0x24` | `int32` | vertex and pixel shader index |
+| `0x2C` | `int32` | parameter-group index |
+
+| Flag | Meaning | Used by the importer |
+|---:|---|---|
+| `0x1` | transparent pass | yes |
+| `0x2` | decal | yes |
+| `0x10` | alpha test at `reference / 255` | yes |
+| `0x40` | no culling (two-sided) | yes |
+| `0x4`, `0x80`, `0x100` | depth behavior | no |
+| `0x400` to `0x10000` | color blend mode 1 to 7 | recorded only |
+| `0x20000` to `0x800000` | alpha-channel blend mode 1 to 7 | no |
+
+The bit meanings come from
+[openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter), which read
+them from the retail client. **Verified here:** no other bit occurs in the
+406,117 records of the 33 PC level databases. The cutoffs also match values
+recovered separately from shader code: 127 (0.5) for background trees and 51
+(0.2) for jungle foliage. Transparency, decal, alpha test, cutoff, and
+two-sidedness agree across every variant of a material, except for 25 surface
+references whose variants disagree on transparency. There the variant chosen
+for the mesh decides.
+
+**Implemented:** the flags say that coverage matters, but not where it comes
+from. The importer follows texture channels through the pixel shader to its
+`discard` tests, or to the output alpha when there is no `discard`. Results are
+stored as texture paths, because one material's variants bind the same texture
+to different registers. The importer then:
+
+- connects the channel when exactly one remains, or when exactly one of them
+  is an alpha channel. It adds the source cutoff for alpha-tested surfaces;
+- ignores noise textures, which only fade detail levels by distance. Bark is
+  the usual case, and it stays opaque;
+- enables backface culling unless the source is two-sided;
+- keeps the material opaque and reports `shader_alpha_unresolved` when several
+  channels are combined, as in most window glass, or when a blended surface
+  takes its opacity from no texture.
+
+`bc2_render_state` and `bc2_alpha_mode` record the result on each material.
+Verified vehicle glass and wake graphs keep their own alpha.
+
+**Heuristic:** names such as "leaf" or "barbwire" select color alpha only when
+there is no usable state. That is always the case for Xbox databases, whose
+flags are not decoded. Blender's dithered method also approximates additive
+and other blend modes as ordinary transparency.
+
+An earlier 33-map audit compared the source with the older name rule for all
+14,374 subsets assigned at the time:
+
+| Source state | Subsets | Name rule |
+|---|---:|---|
+| Opaque | 12,452 | wrongly cut 109 |
+| Alpha test on a texture channel | 1,034 | missed 558 |
+| Blended or decal | 535 | missed 532 |
+| Alpha test for distance fade only | 353 | wrongly cut 6 |
+
+Every disagreement falls into one of these groups:
+
+- **Missed cutouts:** grilles, nets, wire, razor wire, reeds, flags, and
+  background trees, whose names contain none of the keywords.
+- **Missed blending:** glass, smoke, waterfalls, light cones, ground decals,
+  and skyline images.
+- **Wrongly cut:** solid parts whose path contains a keyword. These are fence
+  posts under "barbwire", the `BarbWire1` shader, tarpaulins, a sign, boulder
+  and trench grass ground shaders, and one bark.
+
+All 1,034 alpha-tested subsets resolve to one channel. Of the 535 blended
+subsets, 107 do and 428 stay opaque with a diagnostic.
 
 ### Material-database provenance and cache
 
@@ -569,7 +704,7 @@ even when their meaning remains unclassified.
 Role resolution combines two independent evidence sources:
 
 - source texture families such as `Nm_`, prefix/suffix `Dt`, `Msk_`,
-  suffix `Oc`, `OcRGB`, `Occlusion`, `RGB_`, `_CM`, roughness, specular,
+  suffix `Oc`, `OcRGB`, `Occ_RGB`, `Occlusion`, `RGB_`, `_CM`, roughness, specular,
   symbol/decal, environment-map, and other common color suffixes;
 - reflected pixel-shader parameter names from the exact material
   permutations.
@@ -963,8 +1098,8 @@ use byte-24 `UV3`. Some detail bindings multiply `UV1` by two in the retail
 shader; those per-permutation constants are not all reproduced yet. Exact
 hard-coded tints, channel packing, world-space mask coordinates, lighting, and
 every permutation remain approximations. Identified foliage/cutout families
-use source color alpha with Blender's dithered surface mode; this does not
-claim exact parity with each DXBC threshold.
+use the traced coverage channel and source cutoff with Blender's dithered
+surface mode; see [PC render state and coverage](#pc-render-state-and-coverage).
 
 The wire-fence and razor-wire rules are exact immediate constants recovered
 from every retail `MP_001` lighting and alpha-only permutation inspected.
@@ -1008,8 +1143,8 @@ subset/surface matches are written to the map Diagnostics text.
 **Verified sample scope:** one PC retail disc, all 33 folders containing both
 `level-00.fbrb` and `terrain-00.fbrb`, plus the applicable `sp_common` and
 `mp_common` archives. This is a parser/material-resolution audit, not 33 saved
-and visually compared Blender scenes. The strict save/reopen integration
-remains `MP_001`.
+and visually compared Blender scenes. Save/reopen integration covers
+`MP_001`, `MP_005`, `MP_007`, and `SP_04`.
 
 The audit resolves every level graph, parses each unique mesh/material
 variant, selects the level-local DX11 database, checks subset/surface identity,
@@ -1020,16 +1155,16 @@ and parses the terrain material map:
 |---|---:|
 | Maps completed | 33 of 33 |
 | Serialized placements | 192,022 |
-| Mesh/material variants | 6,425 |
+| Mesh/material variants | 6,508 |
 | Unique MeshData paths | 1,194 |
-| Assigned visible subsets | 14,367 |
-| Descriptor surfaces inspected | 19,308 |
-| Texture bindings | 60,664 |
+| Assigned visible subsets | 14,553 |
+| Descriptor surfaces inspected | 19,494 |
+| Texture bindings | 61,352 |
 | Missing indexed textures | 0 |
 | Terrain heightfields | 321 |
 | Water meshes | 33 |
 
-All 14,367 assigned subsets matched a descriptor surface by longest suffix and
+All 14,553 assigned subsets matched a descriptor surface by longest suffix and
 resolved an **exact** material key. No `cheap_` alias or complete-partition
 fallback was required. Two unused `ness` surfaces in the shared MP_005
 industry-skyline descriptor have no shader reference and are reported for both
@@ -1039,16 +1174,16 @@ Binding roles across the sample are:
 
 | Role | Bindings |
 |---|---:|
-| `COLOR` | 4,947 |
-| `DECAL` | 2,933 |
-| `DETAIL` | 20,681 |
-| `ENVIRONMENT` | 323 |
-| `MASK` | 5,458 |
+| `COLOR` | 4,805 |
+| `DECAL` | 2,949 |
+| `DETAIL` | 20,950 |
+| `ENVIRONMENT` | 325 |
+| `MASK` | 5,537 |
 | `NOISE` | 1,346 |
-| `NORMAL` | 12,341 |
-| `OCCLUSION` | 11,842 |
+| `NORMAL` | 12,482 |
+| `OCCLUSION` | 12,215 |
 | `SPECULAR` | 6 |
-| `UNKNOWN` | 787 |
+| `UNKNOWN` | 737 |
 
 For complete maps, standard block-5 layouts now contribute additional
 stride-keyed physical UV candidates before material construction. Existing
@@ -1062,13 +1197,13 @@ Every binding received one explicit route status:
 
 | Route status | Bindings | Meaning |
 |---|---:|---|
-| `physical` | 27,717 | A traced physical coordinate is decoded and its affine transform is known. |
-| `dynamic_transform` | 25,597 | The physical coordinate is decoded, but runtime/non-affine transform terms prevent an exact Blender transform. |
-| `semantic_fallback` | 7,005 | No unique traced route is available; the graph uses the documented semantic fallback. |
+| `physical` | 28,360 | A traced physical coordinate is decoded and its affine transform is known. |
+| `dynamic_transform` | 25,618 | The physical coordinate is decoded, but runtime/non-affine transform terms prevent an exact Blender transform. |
+| `semantic_fallback` | 7,029 | No unique traced route is available; the graph uses the documented semantic fallback. |
 | `unavailable_offset` | 345 | The shader route names a physical byte offset that the mesh decoder does not expose. |
 
 There were no shader-route analyzer errors. These counts measure evidence and
-known limitations; they do not mean all 60,664 bindings reproduce arbitrary
+known limitations; they do not mean all 61,352 bindings reproduce arbitrary
 DXBC arithmetic. In particular, `semantic_fallback` and
 `unavailable_offset` remain preview-import boundaries and are not safe vertex
 declaration evidence for an exporter.
@@ -1089,7 +1224,61 @@ eleven visible SmallFactory LOD0 subsets. It also eliminates the magenta
 diagnostic materials previously created for the omitted Glass, Template, Wall,
 Wood, Concrete, Ground, grate, diamond plate, and corrugated-metal surfaces.
 
-## Terrain material approximation
+## PC terrain layer and decal shaders
+
+**Implemented for PC.** Each terrain cell names a shader for its combination of
+layers, and each decal section names its own. The parser is
+[`shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py); node creation
+is in [`expression_nodes.py`](../bc2_frostbite_importer/expression_nodes.py).
+The file layout is in
+[PC VisualTerrain](formats/terrain-and-dbx.md#pc-visualterrain).
+
+The blend rules exist only in DXBC, so the importer runs the vertex and pixel
+programs symbolically. Light colors become white or black, shadows become fully
+lit, and what remains is the unlit color and opacity as exact arithmetic on
+textures, masks, and positions. That arithmetic is rebuilt as Blender nodes.
+An instruction, constant, or input outside the known set fails explicitly, and
+the terrain keeps its material-map color.
+
+Facts read from the programs, **verified** on PC retail:
+
+- Terrain vertex input 0 is an `int16[2]` grid coordinate. Inputs 1 and 2 hold
+  four mask UV pairs. The slot is `(semantic - 1) * 2 + component // 2`, and the
+  pixel shader reads only slots below the masked layer count.
+- Vertex `constants[0]` and `constants[1]` hold world scale and offset;
+  `constants[2]` maps world to heightfield coordinates. Pixel `constants[0]`
+  repeats that mapping.
+- Decal pixel output is multiplied by its opacity, which is divided out again.
+
+What differs from the game:
+
+| Term | Blender result |
+|---|---|
+| Crater and track masks filled at run time | none |
+| Terrain normal maps | not used; only the unlit color is recovered |
+| Distance fades | distance to the Blender camera |
+| Blend mode 2, additive decals | drawn as alpha blending |
+| Blend mode 4 | multiplies the ground color; **heuristic**, inferred from `Oil_puddle` |
+| Decals that write depth only or have zero opacity | not created |
+| A texture register with no bound texture | 0.5 |
+
+Of 1,104 combinations in the 21 distinct terrain files with a level database,
+all but one decode: `SP_01` `Grass_Default_Cliffs_area` reads an unknown
+constant and uses the fallback. Two `MP_004` combinations read the unbound
+`texture_ColorDetail2`. Every decal shader decodes. Shader variants of one key
+almost always agree on the color; the importer uses the lit one.
+
+This evidence covers PC only. It is a preview of unlit color, **not** an
+exporter-safe terrain material. The compiled arithmetic is simplified on
+import and cannot be turned back into the original shader.
+
+The same method rebuilds the PC sky from its own shader; see
+[Weather, sun, and sky](formats/weather.md#sky).
+
+## Material-map terrain fallback
+
+BF1943 terrain, and PC terrain without a readable `VisualTerrain` or shader,
+use the older approximation described here.
 
 The decoded 4096 x 4096 `MP_001` physical-material index map names
 `defaultmaterial`, Grass, Dirt, Tarmac, Gravel, Stone, and SeaBed. Blender
@@ -1121,8 +1310,7 @@ reproduction. Class-to-texture matching and the 16 m detail repeat are
 decals with material references, tiled source mask bounds, pixels-per-meter
 values, and Road spline links. Runtime `VisualTerrain` records and a
 2048 x 1024 format-code-3 `MaskTileAtlas` compile those authoring records, but
-their tile mapping, hard-coded constants, and Frostbite blend arithmetic
-remain unresolved. These terrain decals are also separate from the
+which this fallback does not use. These terrain decals are also separate from the
 mesh-material `Decal_Atlas_001` binding discussed above. None of this preview
 selection is an exporter-safe terrain-material specification.
 
@@ -1152,7 +1340,7 @@ resolver needs to:
 - decode nonstandard block-5 layouts and dynamic/non-affine coordinate
   transforms instead of retaining semantic fallbacks;
 - distinguish every color, masks, specular, terrain, and normal role;
-- reproduce alpha-test thresholds and two-sided behavior from shader evidence;
+- reproduce coverage that combines several texture channels, such as glass;
 - reconstruct cube/environment sampling instead of preserving it as metadata
   beside a Blender-native approximation;
 - extend the verified BF1943 standalone material lookup to separately

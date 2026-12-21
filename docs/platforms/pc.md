@@ -73,7 +73,7 @@ The current extraction path:
 
 Consequences:
 
-- PC retail extraction currently requires Windows.
+- Extraction from the PC retail ISO currently requires Windows.
 - The default background scan only builds the archive list. The add-on derives
   its editable map picker from folders containing both `level-00.fbrb` and
   `terrain-00.fbrb`; no bundled retail asset manifest is required.
@@ -86,6 +86,61 @@ Consequences:
 - Cache files are derivatives and can be regenerated from the ISO.
 
 See [`source.py`](../../bc2_frostbite_importer/core/source.py).
+
+## Installed game folder
+
+**Implemented:** the importer also accepts an installed PC game. Choose the
+game folder, its `Dist` folder, or `Dist/win32`. The archives are read in
+place, so this path needs neither Windows Installer nor `expand.exe` and is not
+limited to Windows.
+
+- `*.fbrb` files below `Dist/win32` and `Package` are listed with paths
+  relative to the game folder. Directory names match in any letter case. Two
+  files whose paths differ only in case are rejected.
+- The source fingerprint covers the path, size, and modification time of every
+  archive and of `package.mft`, so a patched game gets a new catalog.
+- An archive that changed after the scan is rejected until the next scan.
+- Files are opened for reading only. A cache directory inside the game folder
+  is refused.
+
+### Bundle manifest and patched archives
+
+`Dist/win32/package.mft` is a text file. A `BundleSource` line names a bundle,
+and the `BundleTarget` lines after it list the archives to load:
+
+```text
+BundleSource game:levels/mp_006sdm/level-00.fbrb
+BundleTarget game:levels/mp_006sdm/level-00.fbrb
+BundleTarget game:levels/mp_common/level-00.fbrb
+```
+
+`game:` means `Dist/win32/`. **Verified (PC retail disc):** the manifest has 330
+sources and 429 targets. All 33 levels list their own archive and then
+`mp_common` or `sp_common`, and every listed archive exists. No level's terrain
+archive is listed.
+
+`package:` means `Package/`, which holds patched and add-on archives. This
+comes from [openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter); the
+disc manifest has no such line, so it is **not verified here**.
+
+For a map, archives are searched in this order; the first one that holds an
+asset wins:
+
+1. The level's own archives, then its terrain archives.
+2. The shared archives.
+
+Within each step, the manifest's order is used. If the manifest does not name a
+bundle, its `Package` copy is searched before its `Dist/win32` copy. Outside
+map import, a `Package` copy of an asset is preferred once its archive is
+indexed.
+
+**Validation scope:** no installed or patched copy was available. A folder was
+built from the disc's own archives for `MP_007` and `SP_04`. Its asset lists,
+level graphs, and all placed MeshData bytes equal the ISO's. Both maps pass
+Blender import, save, and reopen with the same recorded counts, and the folder
+was unchanged afterwards. Patch priority is covered by synthetic tests only.
+
+See [`installed.py`](../../bc2_frostbite_importer/core/installed.py).
 
 ## Complete multiplayer maps
 
@@ -117,6 +172,8 @@ Observed conventions, not universal guarantees:
 - MeshData fields and geometry are little-endian.
 - TerrainHeightfield bounds and resolution are little-endian. Height-sample
   byte order remains independently detected.
+- `VisualTerrain` is little-endian and unaligned. See
+  [PC VisualTerrain](../formats/terrain-and-dbx.md#pc-visualterrain).
 - Bare `ITexture` headers are commonly 92 bytes and little-endian.
 - DirectX UV orientation can require a V flip when creating Blender UVs.
 - PC and Xbox versions of the tested MedKit geometry matched after byte-order

@@ -27,6 +27,10 @@ class MeshSubset:
     part_indices: tuple[int, ...] = ()
     part_index_offset: int | None = None
     uv_source: str = "unknown"
+    # Empty when the layout has no recognized normal. A zero vector marks a
+    # single vertex whose stored normal is unusable.
+    normals: tuple[tuple[float, float, float], ...] = ()
+    normal_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -310,6 +314,114 @@ def _is_unit_half_vector(
         )
         unit += abs(math.hypot(*vector) - 1.0) < 0.03
     return unit >= 0.9 * len(samples)
+
+
+def _tangent_frame_offset(
+    data: bytes,
+    start: int,
+    count: int,
+    stride: int,
+    first_offset: int,
+    endian: str,
+    *,
+    detached_tangent: bool = False,
+) -> int | None:
+    """Offset of the half4 normal that begins a normal/tangent pair.
+
+    Fields sit in 8-byte steps after the position and skin bytes, and the
+    tangent follows the normal directly. Layouts with two skin blocks move it
+    to a later step, which ``detached_tangent`` allows.
+    """
+    units = [
+        offset
+        for offset in range(first_offset, stride - 5, 8)
+        if _is_unit_half_vector(data, start, count, stride, offset, endian)
+    ]
+    samples = range(0, count, max(1, count // 256))
+    for normal in units:
+        for tangent in units:
+            if tangent <= normal or (
+                tangent != normal + 8 and not detached_tangent
+            ):
+                continue
+            orthogonal = 0
+            for vertex in samples:
+                base = start + vertex * stride
+                left = struct.unpack_from(endian + "3e", data, base + normal)
+                right = struct.unpack_from(endian + "3e", data, base + tangent)
+                orthogonal += (
+                    abs(sum(a * b for a, b in zip(left, right))) < 0.1
+                )
+            if orthogonal * 2 > len(samples):
+                return normal
+    return None
+
+
+def _first_frame_offset(
+    header: _SubsetHeader,
+    mesh_type: int,
+    encoding: str,
+) -> int:
+    offset = 12 if encoding == "FLOAT" else 8
+    if mesh_type == 1 and header.palette and header.bones_per_vertex > 0:
+        offset += 2 * _influence_field_width(
+            mesh_type, header.bones_per_vertex
+        )
+    return offset
+
+
+def _position_format_from_frames(
+    data: bytes,
+    regions: list[tuple[int, _SubsetHeader]],
+    mesh_type: int,
+    endian: str,
+) -> str | None:
+    """Position encoding implied by where the tangent frames start.
+
+    Half positions put the frame at a multiple of 8 and float positions 4
+    bytes off it, so subsets that fit only one encoding settle the question.
+    """
+    votes = set()
+    for start, header in regions:
+        matches = [
+            encoding
+            for encoding in ("HALF", "FLOAT")
+            if _tangent_frame_offset(
+                data,
+                start,
+                header.vertex_count,
+                header.stride,
+                _first_frame_offset(header, mesh_type, encoding),
+                endian,
+                detached_tangent=header.bones_per_vertex > 4,
+            )
+            is not None
+        ]
+        if len(matches) == 1:
+            votes.add(matches[0])
+    return votes.pop() if len(votes) == 1 else None
+
+
+def _decode_normals(
+    data: bytes,
+    start: int,
+    count: int,
+    stride: int,
+    offset: int,
+    endian: str,
+) -> tuple[tuple[float, float, float], ...]:
+    normals = []
+    for vertex in range(count):
+        x, y, z = struct.unpack_from(
+            endian + "3e", data, start + vertex * stride + offset
+        )
+        length = math.hypot(x, y, z)
+        normals.append(
+            (x / length, y / length, z / length)
+            if math.isfinite(length) and length > 0.5
+            else (0.0, 0.0, 0.0)
+        )
+    return tuple(normals)
 
 
 def _detect_uv_offset(
@@ -903,7 +1015,30 @@ def parse_meshdata(
         )
     position_formats = {}
     for stride in {header.stride for header in active_headers}:
-        position_formats[stride] = _position_format(
+        # Only PC tangent frames are verified; see docs/formats/meshes.md.
+        frame_format = (
+            _position_format_from_frames(
+                data,
+                [
+                    (
+                        vertex_start
+                        + header.vertex_offset
+                        + layouts[header] * header.stride,
+                        header,
+                    )
+                    for header in active_headers
+                    if header.stride == stride
+                    and header.vertex_offset
+                    + (layouts[header] + header.vertex_count) * stride
+                    <= vertex_size
+                ],
+                mesh_type,
+                endian,
+            )
+            if endian == "<" and position_format == "AUTO"
+            else None
+        )
+        position_formats[stride] = frame_format or _position_format(
             data,
             [
                 (
@@ -1179,6 +1314,19 @@ def parse_meshdata(
                 if uv_source == "none"
                 else uv_source + "+shader_layout_candidates"
             )
+        normal_offset = (
+            _tangent_frame_offset(
+                data,
+                subset_vertex_start,
+                header.vertex_count,
+                header.stride,
+                _first_frame_offset(header, mesh_type, encoding),
+                endian,
+                detached_tangent=extended_skin,
+            )
+            if endian == "<"
+            else None
+        )
         influences = _read_influences(
             data,
             subset_vertex_start,
@@ -1204,6 +1352,19 @@ def parse_meshdata(
                 part_indices=part_indices,
                 part_index_offset=part_index_offset,
                 uv_source=uv_source,
+                normals=(
+                    _decode_normals(
+                        data,
+                        subset_vertex_start,
+                        header.vertex_count,
+                        header.stride,
+                        normal_offset,
+                        endian,
+                    )
+                    if normal_offset is not None
+                    else ()
+                ),
+                normal_offset=normal_offset,
             )
         )
     if not subsets:
@@ -1248,6 +1409,7 @@ def _subset_with_faces(
             project(channel) for channel in subset.additional_uvs
         ),
         part_indices=project(subset.part_indices),
+        normals=project(subset.normals),
     )
 
 
@@ -1332,11 +1494,52 @@ def _composite_part_payload(
     return bounds, transform
 
 
+def _first_composite_part_list(data: bytes) -> tuple[CompositePart, ...]:
+    """Read the first PC part list by its layout, whatever its name prefixes.
+
+    A list is a `uint32` count, then per part a `uint32`, a NUL-terminated
+    name, and the 18-float payload. A match needs every counted record.
+    """
+    for start in range(0, len(data) - 3):
+        count = struct.unpack_from("<I", data, start)[0]
+        if not 1 <= count <= 1024:
+            continue
+        parts = []
+        position = start + 4
+        while len(parts) < count:
+            name_start = position + 4
+            name_end = data.find(b"\0", name_start, name_start + 256)
+            if name_end <= name_start:
+                break
+            raw = data[name_start:name_end]
+            if not all(32 <= value < 127 for value in raw):
+                break
+            payload = _composite_part_payload(data, name_end + 1, "<")
+            if payload is None:
+                break
+            parts.append(
+                CompositePart(
+                    name=raw.decode("ascii").rsplit("|", 1)[-1],
+                    bounds=payload[0],
+                    transform=payload[1],
+                    source_offset=name_start,
+                )
+            )
+            position = name_end + 1 + 72
+        if len(parts) == count:
+            return tuple(parts)
+    return ()
+
+
 def parse_composite_lod_parts(
     data: bytes,
     lod_index: int = 0,
     platform: str | None = None,
 ) -> tuple[CompositePart, ...]:
+    if platform == "pc" and lod_index == 0:
+        listed = _first_composite_part_list(data)
+        if listed:
+            return listed
     marker = f"lod{lod_index}|".encode("ascii")
     lower = data.lower()
     parts = []

@@ -29,15 +29,16 @@ The documents use these terms deliberately:
 
 | Topic | Document |
 |---|---|
-| PC ISO, Windows Installer, and cabinets | [PC platform](platforms/pc.md) |
+| PC ISO, Windows Installer, cabinets, and installed game folders | [PC platform](platforms/pc.md) |
 | Xbox 360 XGD2/XDVDFS layout | [Xbox 360 platform](platforms/xbox-360.md) |
 | Cross-platform Frostbite archives | [FbRB archives](formats/fbrb.md) |
 | Resource type names and current support | [Resource type catalog](formats/resource-types.md) |
 | MeshData, mesh sets, and WaterMesh | [Meshes](formats/meshes.md) |
 | Granny skeletons, skinning, and transform animation | [Granny characters and animation](formats/granny-animation.md) |
 | ITexture, XenonTexture, tiling, and DDS | [Textures](formats/textures.md) |
-| TerrainHeightfield, TerrainMaterialMap, binary DBX grammar, and semantic support boundaries | [Terrain and DBX](formats/terrain-and-dbx.md) |
+| TerrainHeightfield, TerrainMaterialMap, PC VisualTerrain, binary DBX grammar, and semantic support boundaries | [Terrain and DBX](formats/terrain-and-dbx.md) |
 | Level graphs, transforms, instancing, and building destruction research | [Levels and complete maps](formats/levels-and-maps.md) |
+| PC weather states, sun direction, light, sky, and fog | [Weather, sun, and sky](formats/weather.md) |
 | Shader database findings and normal decoding | [Shaders and materials](shaders-and-materials.md) |
 | NumPy acceleration and native Blender image loading | [Import performance](import-performance.md) |
 | Import/export architecture, external writer evidence, and round-trip constraints | [Import and export design](import-export-design.md) |
@@ -51,6 +52,7 @@ The supported read paths are:
 ```text
 ZIP -> cached source member -> one of the paths below
 PC ISO9660 -> AUTORUN.DAT (MSI) -> CAB -> FbRB -> resource
+PC game folder --------------------------> FbRB -> resource
 Xbox XGD2 -> XDVDFS ---------------------> FbRB -> resource
 Xbox LIVE -> STFS -----------------------> FbRB -> resource
 ```
@@ -92,12 +94,16 @@ derivatives.
 | Granny skeleton and animation | [`core/granny.py`](../bc2_frostbite_importer/core/granny.py) |
 | Texture conversion | [`core/texture.py`](../bc2_frostbite_importer/core/texture.py) |
 | Terrain | [`core/terrain.py`](../bc2_frostbite_importer/core/terrain.py) |
+| PC terrain layers and decals | [`core/visualterrain.py`](../bc2_frostbite_importer/core/visualterrain.py) |
+| PC weather states | [`core/weather.py`](../bc2_frostbite_importer/core/weather.py) |
+| PC terrain and sky shader decoding | [`core/shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py) |
+| Shader nodes from decoded shaders | [`expression_nodes.py`](../bc2_frostbite_importer/expression_nodes.py) |
 | DBX | [`core/dbx.py`](../bc2_frostbite_importer/core/dbx.py) |
 | Character/vehicle assembly links | [`core/assembly.py`](../bc2_frostbite_importer/core/assembly.py) |
 | Level resolution | [`core/level.py`](../bc2_frostbite_importer/core/level.py) |
 | PC DX11 and BF1943 Xbox shader databases | [`core/shaderdb.py`](../bc2_frostbite_importer/core/shaderdb.py) |
 | Blender conversion | [`blender_addon.py`](../bc2_frostbite_importer/blender_addon.py) |
-| Regression fixtures | [`tests/test_core.py`](../tests/test_core.py) |
+| Regression fixtures | [`tests/test_core.py`](../tests/test_core.py), [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), [`tests/test_weather.py`](../tests/test_weather.py) |
 
 ## General rules for format work
 

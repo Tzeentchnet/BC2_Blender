@@ -16,6 +16,7 @@ Two layouts are implemented.
 |---:|---|---|
 | `0x04` | `uint32` | `1` for a cube map, otherwise `0` (PC) |
 | `0x08` | `uint32` | format code |
+| `0x0C` | `uint32` | bit 0 is set for sRGB color (PC) |
 | `0x10` | `uint32` | width |
 | `0x14` | `uint32` | height |
 | `0x1C` | `uint32` | mip count |
@@ -29,6 +30,7 @@ The wrapped form begins with `RES`.
 | Offset | Type | Meaning |
 |---:|---|---|
 | `0x48` | `uint32` | format code |
+| `0x4C` | `uint32` | bit 0 is set for sRGB color (PC) |
 | `0x50` | `uint32` | width |
 | `0x54` | `uint32` | height |
 | `0x5C` | `uint32` | mip count |
@@ -38,6 +40,11 @@ The wrapped form begins with `RES`.
 PC data normally prefers little-endian fields. Xbox 360 and PS3 conventions
 prefer big-endian fields. Header detection validates format, dimensions, and
 mip count, but a known platform should always be supplied.
+
+The sRGB bit is **verified** on about 480 PC textures: color textures set it,
+while masks, normal maps, and `OcRGB` textures do not. Other bits are
+**unknown**, and the field is not read on consoles. Only PC terrain materials
+use the bit so far. Object materials still choose a color space by texture role.
 
 ## Implemented format codes
 
@@ -75,7 +82,8 @@ Format code `3` is an **implemented BC1 storage alias**. In the verified
 BF1943 package, all 160 code-3 resources have the same logical block size,
 Xbox allocation padding, and mip geometry as code `0`; this includes the
 2048 x 1024 terrain mask atlases. Decoding the BC1 blocks does not establish
-the atlas's terrain-layer semantics.
+the atlas's terrain-layer semantics. PC atlases are L8 and are decoded; see
+[Mask atlas](terrain-and-dbx.md#mask-atlas).
 
 Format code `5` remains **unknown**. Five BF1943 resources use 512 x 512,
 ten-mip allocations consistent with two bytes per pixel, but the channel
@@ -148,7 +156,7 @@ stride-48 declaration instead of the high-range byte-36 repeating coordinate.
 
 Do not infer any of the following from `DXT5` alone:
 
-- sRGB versus non-color data;
+- sRGB versus non-color data (on PC, use the header bit above);
 - alpha transparency;
 - normal-map channels;
 - channel packing;

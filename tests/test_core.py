@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import struct
 import tempfile
@@ -25,7 +26,9 @@ from bc2_frostbite_importer.core.catalog import AssetCatalog
 from bc2_frostbite_importer.core.dbx import (
     DbxDocument,
     DbxElement,
+    _number32,
     dbx_to_xml,
+    float32_from_text,
     parse_dbx,
 )
 from bc2_frostbite_importer.core.errors import (
@@ -39,6 +42,10 @@ from bc2_frostbite_importer.core.granny import (
     parse_granny_animation,
     parse_granny_model,
 )
+from bc2_frostbite_importer.core.installed import (
+    folder_fingerprint,
+    parse_bundle_manifest,
+)
 from bc2_frostbite_importer.core.level import (
     FrostbiteTransform,
     LevelResolver,
@@ -48,6 +55,8 @@ from bc2_frostbite_importer.core.level import (
     index_level_archives,
     level_archive_paths,
     pc_level_archive_paths,
+    repository_level_archive_paths,
+    select_destruction_parts,
     xbox360_level_archive_paths,
 )
 from bc2_frostbite_importer.core.mesh import (
@@ -65,6 +74,7 @@ from bc2_frostbite_importer.core.records import ArchiveDescriptor
 from bc2_frostbite_importer.core.repository import AssetRepository
 from bc2_frostbite_importer.core.dxbc import (
     DxbcCoordinateRoute,
+    alpha_sources,
     rdef_texture_bindings,
     texture_coordinate_routes,
 )
@@ -830,7 +840,10 @@ def make_terrain_material_map(endian: str) -> bytes:
     return bytes(data)
 
 
-def make_shader_database() -> bytes:
+def make_shader_database(
+    render_flags: int = 0,
+    alpha_reference: int = 0,
+) -> bytes:
     parameter_reference = b"P" * 16
     material_reference = b"M" * 16
     layout_reference = b"L" * 16
@@ -850,7 +863,9 @@ def make_shader_database() -> bytes:
     data.extend(b"\0" * 12)
     data.extend(struct.pack("<i", 1))
     data.extend(parameter_reference)
-    data.extend(struct.pack("<8i", 0, 0, 0, 0, 0, 0, 0, 0))
+    data.extend(
+        struct.pack("<2I6i", render_flags, alpha_reference, 0, 0, 0, 0, 0, 0)
+    )
     data.extend(struct.pack("<i", 1))
     data.extend(parameter_reference * 2 + layout_reference)
     data.extend(b"\0" * 10)
@@ -873,6 +888,28 @@ def make_shader_database() -> bytes:
     data.extend(struct.pack("<i", 1))
     data.extend(struct.pack("<h", 0))
     return bytes(data)
+
+
+def make_vertex_layout(stride: int, codes, *extra_streams):
+    """Decode a PC geometry record built from field codes per stream.
+
+    Each extra stream is ``(stride, codes)``.
+    """
+    sizes = {1: 4, 2: 8, 3: 12, 4: 16, 5: 2, 6: 4, 7: 6, 8: 8, 12: 4, 15: 4}
+    raw = bytearray(b"L" * 16 + bytes(73))
+    raw[81:85] = b"\xff" * 4
+    count = 0
+    for stream, (width, fields) in enumerate(((stride, codes), *extra_streams)):
+        raw[81 + stream] = stream
+        raw[85 + stream] = width
+        offset = 0
+        for code in fields:
+            element = (code & 0xFF, code >> 8, offset, stream)
+            raw[16 + count * 4 : 20 + count * 4] = bytes(element)
+            offset += sizes.get(code & 0xFF, 4)
+            count += 1
+    raw[80] = count
+    return _vertex_layout(bytes(raw))
 
 
 def make_xbox_shader_database(
@@ -983,7 +1020,7 @@ def _dxbc_operand(
         for component, source in enumerate(swizzle or (0, 1, 2, 3)):
             token |= source << (4 + component * 2)
     if modifier:
-        return token | 0x80000000, modifier << 6, register
+        return token | 0x80000000, modifier << 6 | 1, register
     return token, register
 
 
@@ -1081,6 +1118,114 @@ class MeshTests(unittest.TestCase):
                 self.assertEqual(len(subset.positions), 3)
                 self.assertEqual(subset.faces, ((0, 1, 2),))
                 self.assertEqual(subset.positions[1], (1.0, 0.0, 0.0))
+
+    @staticmethod
+    def _framed_mesh(
+        endian,
+        *,
+        mesh_type=0,
+        encoding="e",
+        skin=b"",
+        padding=0,
+        tangent=True,
+        scale=1.0,
+        palette=(),
+        bones=0,
+    ):
+        """One quad facing +Y with a half4 normal and tangent."""
+        width = 8 if encoding == "e" else 12
+        stride = width + len(skin) + padding + 24
+        raw = bytearray(struct.pack(endian + "IHB", mesh_type, 0, 1))
+        raw.extend(b"quad\0")
+        raw.extend(
+            struct.pack(
+                endian + "IIIIBBBBH",
+                2, 4, 0, 0, stride, 3, bones, len(palette), len(palette),
+            )
+        )
+        raw.extend(struct.pack(endian + f"{len(palette)}H", *palette))
+        vertices = bytearray()
+        for x, z in ((0, 0), (0, 1), (1, 1), (1, 0)):
+            position = struct.pack(
+                endian + "3" + encoding, x * scale, 0.0, z * scale
+            )
+            vertices.extend(position.ljust(width, b"\0"))
+            vertices.extend(skin + b"\0" * padding)
+            vertices.extend(struct.pack(endian + "4e", 0.0, 1.0, 0.0, 1.0))
+            vertices.extend(
+                struct.pack(endian + "4e", 1.0 if tangent else 3.0, 0, 0, 1)
+            )
+            vertices.extend(struct.pack(endian + "4e", x, z, x, z))
+        raw.extend(struct.pack(endian + "III", len(vertices), 12, 0))
+        raw.extend(vertices)
+        raw.extend(struct.pack(endian + "6H", 0, 1, 2, 0, 2, 3))
+        return bytes(raw)
+
+    def test_decodes_pc_normals_after_position_and_skin(self):
+        skin = bytes((0, 0, 0, 0, 255, 0, 0, 0))
+        cases = (
+            ({}, 8),
+            ({"padding": 8}, 16),
+            ({"encoding": "f"}, 12),
+            (
+                {
+                    "mesh_type": 1,
+                    "skin": skin,
+                    "palette": (0,),
+                    "bones": 1,
+                    "padding": 8,
+                },
+                24,
+            ),
+        )
+        for options, offset in cases:
+            with self.subTest(options=options):
+                subset = parse_meshdata(
+                    self._framed_mesh("<", **options), "pc"
+                ).subsets[0]
+                self.assertEqual(subset.normal_offset, offset)
+                self.assertEqual(subset.normals, ((0.0, 1.0, 0.0),) * 4)
+                a, b, c = (subset.positions[i] for i in subset.faces[0])
+                facing = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (
+                    c[2] - a[2]
+                )
+                self.assertGreater(facing, 0.0)
+
+    def test_normals_need_a_verified_tangent_frame(self):
+        no_tangent = parse_meshdata(
+            self._framed_mesh("<", tangent=False), "pc"
+        ).subsets[0]
+        self.assertEqual((no_tangent.normals, no_tangent.normal_offset), ((), None))
+        xbox = parse_meshdata(self._framed_mesh(">"), "xbox360").subsets[0]
+        self.assertEqual((xbox.normals, xbox.normal_offset), ((), None))
+
+    def test_tangent_frame_settles_position_encoding(self):
+        # Large half positions score worse than their float32 misreading.
+        raw = self._framed_mesh("<", scale=8000.0)
+        subset = parse_meshdata(raw, "pc").subsets[0]
+        self.assertEqual(subset.positions[2], (8000.0, 0.0, 8000.0))
+        self.assertEqual(subset.normal_offset, 8)
+        self.assertNotEqual(
+            parse_meshdata(raw, "pc", position_format="FLOAT")
+            .subsets[0]
+            .positions,
+            subset.positions,
+        )
+
+    def test_splitting_keeps_normals_with_their_vertices(self):
+        subset = parse_meshdata(self._framed_mesh("<"), "pc").subsets[0]
+        normals = tuple((float(i), 0.0, 0.0) for i in range(4))
+        split = dict(
+            split_mesh_subset_by_parts(
+                dataclasses.replace(
+                    subset,
+                    faces=((0, 2, 3),),
+                    normals=normals,
+                    part_indices=(5, 5, 5, 5),
+                )
+            )
+        )[5]
+        self.assertEqual(split.normals, (normals[0], normals[2], normals[3]))
 
     def test_parses_uint32_index_buffer(self):
         metadata = bytearray(struct.pack(">IHB", 0, 0, 1))
@@ -1290,6 +1435,50 @@ class MeshTests(unittest.TestCase):
         self.assertEqual(parts[0].name, "DoorLeft")
         self.assertEqual(parts[0].bounds, payload[:6])
         self.assertEqual(parts[0].transform, payload[6:])
+
+    def test_pc_composite_part_list_is_read_without_name_prefixes(self):
+        identity = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+        def part(name, size, matrix=identity):
+            return (
+                struct.pack("<I", 0x1234ABCD)
+                + name
+                + b"\0"
+                + struct.pack("<18f", 0.0, 0.0, 0.0, size, size, size, *matrix)
+            )
+
+        first = (
+            part(b"export|Dam", 1.0)
+            + part(b"DamDestroyed", 2.0)
+            + part(b"x|lod1|ruin", 3.0)
+        )
+        second = part(b"lod0|Other", 4.0)
+        data = (
+            b"Objects/Shaders/Base\0"
+            + struct.pack("<I", 3)
+            + first
+            + b"\xff" * 24
+            + struct.pack("<I", 1)
+            + second
+        )
+        parts = parse_composite_lod_parts(data, platform="pc")
+        self.assertEqual(
+            [(item.name, item.bounds[3]) for item in parts],
+            [("Dam", 1.0), ("DamDestroyed", 2.0), ("ruin", 3.0)],
+        )
+        # The layout is known on PC only.
+        self.assertEqual(
+            [
+                item.name
+                for item in parse_composite_lod_parts(data, platform="xbox360")
+            ],
+            ["Other"],
+        )
+        # A list with a broken record is not accepted in part.
+        broken = struct.pack("<I", 2) + part(b"A", 1.0) + part(
+            b"B", 1.0, (0.0,) * 12
+        )
+        self.assertEqual(parse_composite_lod_parts(broken, platform="pc"), ())
 
     def test_composite_lod_part_payload_is_big_endian(self):
         payload = (
@@ -3196,6 +3385,106 @@ class ShaderDatabaseTests(unittest.TestCase):
             ),
         )
 
+    def test_reads_pc_render_state(self):
+        cases = (
+            # flags, reference, transparent, decal, cutoff, two-sided, blend
+            (0x180, 127, False, False, None, False, 0),
+            (0x1D0, 51, False, False, 0.2, True, 0),
+            (0x581, 0, True, False, None, False, 1),
+            (0x981, 0, True, False, None, False, 2),
+            (0x583, 0, True, True, None, False, 1),
+        )
+        for flags, reference, *expected in cases:
+            with self.subTest(flags=hex(flags)):
+                material = parse_shader_database(
+                    make_shader_database(flags, reference)
+                ).materials[0]
+                state = material.render_state()
+                self.assertEqual(
+                    [
+                        state.transparent,
+                        state.decal,
+                        state.alpha_cutoff,
+                        state.two_sided,
+                        state.blend_mode,
+                    ],
+                    expected,
+                )
+
+    def test_unknown_or_disputed_render_state_is_not_used(self):
+        material = parse_shader_database(
+            make_shader_database(0x180 | 0x200)
+        ).materials[0]
+        self.assertEqual(material.variants[0].render_state.unknown_bits, 0x200)
+        self.assertIsNone(material.render_state())
+
+        variant = parse_shader_database(
+            make_shader_database(0x180)
+        ).materials[0].variants[0]
+        cutout = dataclasses.replace(
+            variant,
+            render_state=dataclasses.replace(
+                variant.render_state, flags=0x190
+            ),
+        )
+        disputed = dataclasses.replace(material, variants=(variant, cutout))
+        self.assertIsNone(disputed.render_state())
+        self.assertIs(disputed.render_state(cutout), cutout.render_state)
+        xbox = parse_shader_database(
+            make_xbox_shader_database(),
+            platform="xbox360",
+            asset_type="Dx9ShaderDatabase",
+        )
+        self.assertIsNone(xbox.materials[0].render_state())
+
+    def test_traces_coverage_to_texture_channels(self):
+        temp, output, resource, sampler = 0, 2, 7, 6
+
+        def mask(kind, register, bits):
+            return (0x00100002 | (bits << 4) | (kind << 12), register)
+
+        def swizzle(kind, register, order=(0, 1, 2, 3)):
+            packed = sum(value << (4 + i * 2) for i, value in enumerate(order))
+            return (0x00100006 | packed | (kind << 12), register)
+
+        def one(kind, register, component):
+            return (0x0010000A | (component << 4) | (kind << 12), register)
+
+        def sample(target, texture):
+            return _dxbc_instruction(
+                69,
+                mask(temp, target, 0xF),
+                swizzle(1, 0),
+                swizzle(resource, texture),
+                (0x00106000, 0),
+            )
+
+        half = (0x00004001, struct.unpack("<I", struct.pack("<f", -0.5))[0])
+        color_alpha = (
+            sample(0, 3)
+            + _dxbc_instruction(
+                0, mask(temp, 1, 0x1), one(temp, 0, 3), half
+            )
+            + _dxbc_instruction(
+                49, mask(temp, 1, 0x1), one(temp, 1, 0), half
+            )
+            + _dxbc_instruction(13, one(temp, 1, 0))
+            + sample(2, 5)
+            + _dxbc_instruction(54, mask(output, 0, 0xF), swizzle(temp, 2))
+        )
+        # A discard decides coverage even though alpha reads another texture.
+        self.assertEqual(alpha_sources(_dxbc_program(color_alpha)), ((3, 3),))
+        blended = (
+            sample(0, 4)
+            + sample(1, 6)
+            + _dxbc_instruction(
+                56, mask(output, 0, 0x8), one(temp, 0, 1), one(temp, 1, 0)
+            )
+        )
+        self.assertEqual(
+            alpha_sources(_dxbc_program(blended)), ((4, 1), (6, 0))
+        )
+
     def test_parses_material_texture_bindings(self):
         database = parse_shader_database(make_shader_database())
         self.assertEqual(database.trailing_bytes, 0)
@@ -3357,12 +3646,7 @@ class ShaderDatabaseTests(unittest.TestCase):
                 ),
             )
         )
-        layout = _vertex_layout(
-            b"L" * 16,
-            48,
-            0xFFFFFF00,
-            (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6),
-        )
+        layout = make_vertex_layout(48, (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6))
         self.assertEqual(
             texture_coordinate_routes(
                 vertex_shader,
@@ -3380,6 +3664,44 @@ class ShaderDatabaseTests(unittest.TestCase):
                 ),
             ),
         )
+
+    def test_instanced_layout_keeps_mesh_uvs_in_first_stream(self):
+        codes = (263, 1797, 1032, 1288, 6, 6)
+        plain = make_vertex_layout(32, codes)
+        instanced = make_vertex_layout(32, codes, (48, (2052, 2308, 2564)))
+        self.assertEqual((plain.stream_count, instanced.stream_count), (1, 2))
+        self.assertEqual(instanced.stride, 32)
+        self.assertEqual(instanced.uv_offsets, (24, 28))
+        self.assertEqual(instanced.fields[: len(plain.fields)], plain.fields)
+        # The instance rows are later shader inputs and never mesh UVs.
+        self.assertEqual(
+            [
+                (field.semantic_index, field.offset, field.stream)
+                for field in instanced.fields[-3:]
+            ],
+            [(4, 0, 1), (5, 16, 1), (6, 32, 1)],
+        )
+        self.assertIsNone(instanced.uv_offset(4, 0))
+        second_stream_uv = make_vertex_layout(8, (264,), (4, (6,)))
+        self.assertEqual(second_stream_uv.uv_offsets, ())
+        self.assertIsNone(second_stream_uv.uv_offset(1, 0))
+
+    def test_rejects_invalid_vertex_layout_records(self):
+        for stride, codes, message in (
+            (32, (99,), "Unsupported shader vertex field"),
+            (4, (263, 1797), "exceeding the declared stride"),
+            (32, (), "invalid field count"),
+        ):
+            with self.subTest(codes=codes):
+                with self.assertRaisesRegex(CorruptDataError, message):
+                    make_vertex_layout(stride, codes)
+        raw = bytearray(89)
+        raw[16:20] = bytes((3, 1, 0, 1))
+        raw[80] = 1
+        raw[81:85] = b"\0\xff\xff\xff"
+        raw[85] = 12
+        with self.assertRaisesRegex(CorruptDataError, "undeclared stream"):
+            _vertex_layout(bytes(raw))
 
     def test_preserves_uv_source_across_zeroed_shader_branch(self):
         vertex_shader = _dxbc_program(
@@ -3412,12 +3734,7 @@ class ShaderDatabaseTests(unittest.TestCase):
                 _dxbc_operand(6, 0, mask=0),
             )
         )
-        layout = _vertex_layout(
-            b"layout-reference",
-            52,
-            0xFFFFFF00,
-            (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6),
-        )
+        layout = make_vertex_layout(52, (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6))
 
         routes = texture_coordinate_routes(
             vertex_shader,
@@ -3454,12 +3771,7 @@ class ShaderDatabaseTests(unittest.TestCase):
                 _dxbc_operand(6, 0, mask=0),
             )
         )
-        layout = _vertex_layout(
-            b"layout-reference",
-            52,
-            0xFFFFFF00,
-            (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6),
-        )
+        layout = make_vertex_layout(52, (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6))
 
         routes = texture_coordinate_routes(
             vertex_shader,
@@ -3496,12 +3808,7 @@ class ShaderDatabaseTests(unittest.TestCase):
                 ),
             )
         )
-        layout = _vertex_layout(
-            b"layout-reference",
-            52,
-            0xFFFFFF00,
-            (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6),
-        )
+        layout = make_vertex_layout(52, (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6))
 
         routes = texture_coordinate_routes(
             vertex_shader,
@@ -3545,12 +3852,7 @@ class ShaderDatabaseTests(unittest.TestCase):
                 ),
             )
         )
-        layout = _vertex_layout(
-            b"layout-reference",
-            52,
-            0xFFFFFF00,
-            (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6),
-        )
+        layout = make_vertex_layout(52, (263, 1797, 1032, 1288, 6, 6, 6, 524, 6, 6))
 
         self.assertEqual(
             texture_coordinate_routes(
@@ -3735,9 +4037,62 @@ class LevelTests(unittest.TestCase):
             resolver, "_document", return_value=document
         ):
             blueprint = resolver._blueprint("Objects/T/T/BLUEPRINT")
+        self.assertEqual(
+            blueprint.part_states,
+            (
+                ("", "beam_dest"),
+                ("pillar", "roof"),
+                ("roof", "roof_dest"),
+                ("ruin",),
+            ),
+        )
         # "Roof" is intact elsewhere and "ruin" has no other state.
         self.assertEqual(
-            blueprint.destroyed_parts, ("beam_dest", "roof_dest")
+            select_destruction_parts(
+                blueprint.part_states,
+                "INTACT",
+                ("Roof", "Roof_dest", "Pillar", "Beam_dest", "ruin"),
+            ).hidden,
+            ("beam_dest", "roof_dest"),
+        )
+
+    def test_destruction_states_select_one_mesh_per_component(self):
+        names = ("Wall", "Wall_dmg", "Wall_gone", "Crate", "Dish", "Dish_dmg",
+                 "ruin", "Unlisted")
+        states = (
+            ("crate", ""),
+            ("dish", "dish_dmg", ""),
+            ("ruin",),
+            ("wall", "wall_dmg", "wall_gone"),
+        )
+        for state, hidden in (
+            ("INTACT", ("dish_dmg", "wall_dmg", "wall_gone")),
+            ("DAMAGED", ("dish", "wall", "wall_dmg")),
+            ("DESTROYED", ("crate", "dish", "dish_dmg", "wall", "wall_dmg")),
+        ):
+            with self.subTest(state=state):
+                selection = select_destruction_parts(states, state, names)
+                self.assertEqual(selection.hidden, hidden)
+                self.assertEqual(selection.unmatched, ())
+        with self.assertRaises(ValueError):
+            select_destruction_parts(states, "BROKEN", names)
+
+    def test_unmatched_destruction_parts_never_hide_the_healthy_mesh(self):
+        states = (("beam", "beam_dmg", ""), ("wall", "wall_dest"))
+        names = ("Wall", "Beam")
+        for state, hidden, unmatched in (
+            ("INTACT", (), ("beam_dmg", "wall_dest")),
+            ("DAMAGED", (), ("beam_dmg", "wall_dest")),
+            # The beam's lowest state has no mesh, so nothing replaces it.
+            ("DESTROYED", ("beam",), ("beam_dmg", "wall_dest")),
+        ):
+            with self.subTest(state=state):
+                selection = select_destruction_parts(states, state, names)
+                self.assertEqual(selection.hidden, hidden)
+                self.assertEqual(selection.unmatched, unmatched)
+        # A mesh without part names keeps everything.
+        self.assertEqual(
+            select_destruction_parts(states, "DESTROYED", ()).hidden, ()
         )
 
     def _group_documents(self, second_spawn: int = 9):
@@ -3844,6 +4199,54 @@ class LevelTests(unittest.TestCase):
         )
         self.assertEqual(placements[1].transform.translation, (4.0, 5.0, 6.0))
 
+    def test_tiny_transform_floats_are_not_read_as_integers(self):
+        word = bytes.fromhex("00025000")
+        text = _number32(word, "Transforms")
+        self.assertEqual(text, "151552")
+        self.assertEqual(
+            float32_from_text(text), struct.unpack(">f", word)[0]
+        )
+        self.assertEqual(float32_from_text("1.5"), 1.5)
+        self.assertEqual(float32_from_text("0"), 0.0)
+        with self.assertRaises(ValueError):
+            float32_from_text("4294967296")
+
+        level, group, havok = self._group_documents()
+        source = havok.primary_instance.child("array", "Transforms")
+        values = source.value.split("/")
+        values[1] = text
+        instance = element(
+            "instance",
+            element("array", value="/".join(values), name="Transforms"),
+            *(
+                child
+                for child in havok.primary_instance.children
+                if child is not source
+            ),
+            guid="HAVOK",
+        )
+        havok = DbxDocument(
+            element(
+                "partition",
+                instance,
+                guid="HAVOK_PARTITION",
+                primaryInstance="HAVOK",
+            )
+        )
+        resolver = LevelResolver(SimpleNamespace(), "TEST")
+        with (
+            mock.patch.object(
+                resolver, "_group_havok_document", return_value=havok
+            ),
+            mock.patch.object(
+                resolver, "_mesh", return_value=SimpleNamespace(key="mesh")
+            ),
+        ):
+            placements = resolver._group_placements(level, group)
+        self.assertLess(abs(placements[0].transform.values[1]), 1e-37)
+        # Enumerations are real integers and must not be reinterpreted.
+        self.assertEqual([item.enumeration for item in placements], [7, 9])
+
     def test_grouped_mesh_uses_matching_sibling_blueprint_states(self):
         def references(name, *guids):
             return element(
@@ -3873,7 +4276,7 @@ class LevelTests(unittest.TestCase):
         )
         states = (state("HI", "100", "wall"), state("LO", "0", "wall_dest"))
         for entities, reference, expected in (
-            (("A",), "objects/t/wall_mesh/m", ("wall_dest",)),
+            (("A",), "objects/t/wall_mesh/m", (("wall", "wall_dest"),)),
             # Another mesh, or an ambiguous owner, must not be guessed.
             (("A",), "Objects/T/Wall_Mesh/OTHER", ()),
             (("A", "B"), "Objects/T/Wall_Mesh/M", ()),
@@ -3899,7 +4302,7 @@ class LevelTests(unittest.TestCase):
                     resolver, "_document", return_value=document
                 ):
                     self.assertEqual(
-                        resolver._grouped_mesh_destroyed_parts(reference),
+                        resolver._grouped_mesh_part_states(reference),
                         expected,
                     )
 
@@ -4736,6 +5139,132 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(asset["archive_path"], "dist/xenon/test.fbrb")
             finally:
                 repository.close()
+
+    def _installed_game(self, root):
+        """An installed game with one patched and one unpatched shared level."""
+        def archive(path, name, payload):
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(make_fbrb(name, "MeshData", payload))
+
+        mesh = make_meshdata("<")
+        shared = "Objects/Test/Shared_Mesh_lod0_data.res"
+        levels = "Dist/win32/levels"
+        archive(f"{levels}/mp_001/level-00.fbrb", shared, mesh)
+        archive(
+            f"{levels}/mp_001/terrain-00.fbrb",
+            "Objects/Test/Terrain_Mesh_lod0_data.res",
+            mesh,
+        )
+        archive(f"{levels}/mp_common/level-00.fbrb", shared, mesh)
+        archive("Package/levels/mp_001/level-00.fbrb", shared, mesh + b"patch")
+        (root / "Dist/win32/package.mft").write_bytes(
+            b"Signature 00\r\nAuthorative\r\n\r\n"
+            b"BundleSource game:levels/mp_001/level-00.fbrb\r\n"
+            b"BundleTarget package:levels/mp_001/level-00.fbrb\r\n"
+            b"BundleTarget game:levels/mp_001/level-00.fbrb\r\n"
+            b"BundleTarget package:levels/mp_common/level-00.fbrb\r\n"
+            b"BundleTarget game:levels/mp_common/level-00.fbrb\r\n"
+        )
+        return shared, mesh
+
+    def test_bundle_manifest_keeps_load_order(self):
+        manifest = parse_bundle_manifest(
+            "Signature 00\r\n\r\n"
+            "BundleSource game:levels/MP_001/level-00.fbrb\r\n"
+            "BundleTarget package:levels/mp_001/level-00.fbrb\r\n"
+            "BundleTarget game:levels/mp_001/level-00.fbrb\r\n\r\n"
+            "BundleSource package:other-00.fbrb\r\n"
+            "BundleTarget game:ignored-00.fbrb\r\n"
+        )
+        self.assertEqual(
+            manifest,
+            {
+                "levels/mp_001/level-00.fbrb": (
+                    "Package/levels/mp_001/level-00.fbrb",
+                    "Dist/win32/levels/mp_001/level-00.fbrb",
+                )
+            },
+        )
+
+    def test_installed_folder_prefers_patched_archives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "game"
+            cache = Path(temporary) / "cache"
+            shared, mesh = self._installed_game(root)
+
+            def snapshot():
+                return {
+                    path: (path.stat().st_size, path.stat().st_mtime_ns)
+                    for path in root.rglob("*")
+                }
+
+            before = snapshot()
+            repository = AssetRepository(str(root / "Dist"), cache)
+            try:
+                self.assertEqual(repository.kind, "PC_FOLDER")
+                self.assertEqual(repository.image_path, str(root.resolve()))
+                repository.scan()
+                self.assertEqual(
+                    discover_pc_levels(
+                        row["path"] for row in repository.catalog.archives()
+                    ),
+                    ("MP_001",),
+                )
+                paths = repository_level_archive_paths(repository, "MP_001")
+                self.assertEqual(
+                    paths,
+                    (
+                        "Package/levels/mp_001/level-00.fbrb",
+                        "Dist/win32/levels/mp_001/level-00.fbrb",
+                        "Dist/win32/levels/mp_001/terrain-00.fbrb",
+                        "Dist/win32/levels/mp_common/level-00.fbrb",
+                    ),
+                )
+                # Index the base archives first; the patch must still win.
+                for path in reversed(paths):
+                    repository.index_archive_path(path)
+                _, raw = repository.read_asset_path(shared)
+                self.assertEqual(raw, mesh + b"patch")
+                rows = repository.catalog.search_assets(
+                    "MESH", "Shared", 10, 0, collapse_virtual_paths=True
+                )
+                self.assertEqual(
+                    [row["archive_path"] for row in rows], [paths[0]]
+                )
+                self.assertEqual(
+                    repository_level_archive_paths(repository, "MP_404")[0],
+                    "Dist/win32/levels/mp_404/level-00.fbrb",
+                )
+            finally:
+                repository.close()
+            self.assertEqual(snapshot(), before)
+
+    def test_installed_folder_rejects_unsafe_or_changed_input(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "game"
+            shared, _ = self._installed_game(root)
+            with self.assertRaisesRegex(UnsupportedSourceError, "inside"):
+                AssetRepository(str(root), root / "cache")
+            self.assertFalse((root / "cache").exists())
+            (Path(temporary) / "other").mkdir()
+            with self.assertRaisesRegex(UnsupportedSourceError, "Dist/win32"):
+                AssetRepository(
+                    str(Path(temporary) / "other"), Path(temporary) / "cache"
+                )
+
+            fingerprint = folder_fingerprint(root)
+            repository = AssetRepository(str(root), Path(temporary) / "cache")
+            try:
+                repository.scan()
+                path = "Dist/win32/levels/mp_common/level-00.fbrb"
+                with open(root / path, "ab") as stream:
+                    stream.write(b"\0")
+                with self.assertRaisesRegex(ExtractionError, "changed"):
+                    repository.index_archive_path(path)
+            finally:
+                repository.close()
+            self.assertNotEqual(folder_fingerprint(root), fingerprint)
 
     def test_zipped_xdvdfs_to_fbrb_to_mesh_end_to_end_and_reuses_cache(self):
         meshdata = make_meshdata(">")

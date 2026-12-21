@@ -230,9 +230,33 @@ was validated on demand, including the MedKit mesh and shader-related assets.
 The lightweight archive scan found 33 folders containing both
 `level-00.fbrb` and `terrain-00.fbrb`; these populate the map picker without
 extracting FbRB files. This is an implemented archive-name heuristic. A
-separate resolver/material audit now completes all 33 on the tested media;
-strict Blender construction, save/reopen, and visual-foundation checks remain
-verified only for `MP_001`.
+separate resolver/material audit now completes all 33 on the tested media.
+Blender construction and save/reopen are verified for `MP_001`, `MP_005`, `MP_007`,
+and `SP_04`.
+
+An installed game folder is also accepted. Its evidence and limits are in
+[Installed game folder](platforms/pc.md#installed-game-folder).
+
+### Additional PC maps in Blender
+
+**Verified (PC retail, Blender 5.2.2):** these maps pass import, save, and
+reopen against the counts recorded in `tests/blender_map_integration.py`:
+
+| Map | Placements | Mesh variants | Triangles | Heightfields | Images |
+|---|---:|---:|---:|---:|---:|
+| `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 183 |
+| `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 181 |
+| `SP_04` (snow, single-player) | 4,547 | 223 | 202,716 | 37 | 191 |
+
+Triangles count each mesh variant once. All mesh variants have custom normals
+after reopening.
+
+Overview renders were inspected but **not** compared with the game. They led to
+two fixes: stretched placements caused by
+[misread transform floats](formats/terrain-and-dbx.md#numeric-values-in-float-fields),
+and `_Occ_RGB` masks shown as color. Some terrain colors are still wrong. On
+`MP_007`, for example, rock areas appear bright green because
+`MP007_CliffFace_C` holds packed channels rather than a plain color.
 
 ### PC `MP_001` complete-map foundation
 
@@ -249,7 +273,6 @@ terrain, and `mp_common` archives indexed:
 | Terrain heightfields | 13 |
 | Water meshes | 1 |
 | Expected nonvisual references | 24 |
-| Expected unsupported terrain-decal diagnostic | 1 |
 | Unexpected unresolved geometry | 0 |
 
 Every one of the 178 LOD0 MeshData resources parsed. The unique geometry totals
@@ -267,7 +290,7 @@ The final Blender 5.2 integration scene was saved and reopened with:
 | Linked mesh datablocks | 211 |
 | Resolved shader database keys | 418 exact matches |
 | Connected Base Color graphs | 417 |
-| Native file-backed images available after reopen | 185 |
+| Native file-backed images available after reopen | 196 |
 | Matched visible subset slots | 485 of 485 |
 | Explicit unresolved subset slots | 0 |
 | Missing shader database keys | 0 |
@@ -279,8 +302,7 @@ The final Blender 5.2 integration scene was saved and reopened with:
 | Water topology | 569 of 569 vertices referenced by 1,013 triangles |
 
 The diagnostics Text has ten deduplicated nonvisual-reference descriptions
-covering the 24 raw nonvisual placements, one explicit unsupported-terrain-
-visual-decal description, 176 dynamic-transform descriptions, and three
+covering the 24 raw nonvisual placements, 176 dynamic-transform descriptions, and three
 routes to a physical vertex offset that cannot be exposed because it is a
 verified part-selector field. There were no missing-shader, missing-texture,
 texture-conversion, or unresolved-subset diagnostics.
@@ -295,25 +317,24 @@ preparation policy as the importer:
 |---|---:|
 | Completed maps / structural errors | 33 / 0 |
 | Serialized placements | 192,022 |
-| Mesh/material variants | 6,425 |
+| Mesh/material variants | 6,508 |
 | Unique MeshData paths | 1,194 |
-| Assigned subsets / source surfaces | 14,367 / 19,308 |
-| Exact shader-key matches | 14,367 |
-| Texture bindings / missing assets | 60,664 / 0 |
+| Assigned subsets / source surfaces | 14,553 / 19,494 |
+| Exact shader-key matches | 14,553 |
+| Texture bindings / missing assets | 61,352 / 0 |
 | Shader route-analysis errors | 0 |
 | Heightfield paths / WaterMesh paths | 321 / 33 |
 | Terrain classes / source-textured classes | 223 / 184 |
 
-All 14,367 assigned subsets used suffix surface matching and exact shader
-keys. Binding roles were 4,947 color, 2,933 decal, 20,681 detail, 323
-environment, 5,458 mask, 1,346 noise, 12,341 normal, 11,842 occlusion, six
-specular, and 787 unknown.
+All 14,553 assigned subsets used suffix surface matching and exact shader
+keys. Binding roles were 4,805 color, 2,949 decal, 20,950 detail, 325
+environment, 5,537 mask, 1,346 noise, 12,482 normal, 12,215 occlusion, six
+specular, and 737 unknown.
 
-Route evidence was 27,717 physical, 25,597 physical with dynamic transforms,
-7,005 semantic fallbacks, and 345 routes to vertex offsets not exposed by
+Route evidence was 28,360 physical, 25,618 physical with dynamic transforms,
+7,029 semantic fallbacks, and 345 routes to vertex offsets not exposed by
 the mesh decoder. These last two classes are retained limitations, not audit
-failures. The resolver also reported 791 expected nonvisual references, 33
-unsupported terrain-visual-decal diagnostics, and two missing shader
+failures. The resolver also reported 791 expected nonvisual references and two missing shader
 references for the same unused MP_005 industry-skyline surface in the base
 and SR graphs.
 
@@ -322,6 +343,76 @@ correctly covers shared mode-variant partitions. Of the 39 classes without a
 source texture, 16 are SeaBed, seven Dirt, five Tarmac, four Sand, four Water,
 and three Concrete. Those classes use explicit color fallbacks; they are not
 silently assigned an unrelated default texture.
+
+### PC stored normals
+
+All PC level MeshData was checked against the declared shader layouts; see
+[PC normals and tangent frames](formats/meshes.md#pc-normals-and-tangent-frames)
+for the counts. In Blender 5.2.2, `MP_001` passed import, save, and reopen with
+custom normals on all 211 mesh variants. The character, Japanese infantry,
+Scout, Raven, prop, and three vehicle integration checks also pass, which
+covers rigid, composite, and skinned meshes.
+
+Two older failures showed up during this work and are not caused by it:
+
+- `blender_mi28_integration.py` stops at its Main/MainMetal material check.
+- Ten character MeshData resources are rejected with "PC declared UV channels
+  are invalid". They include the `US_03` and `US_04` LOD0 bodies.
+
+### PC render state
+
+The render-state word was checked in all 33 PC level databases, and the
+all-map audit compares it with the older name rule. Counts and explanations
+are in
+[PC render state and coverage](shaders-and-materials.md#pc-render-state-and-coverage).
+`MP_001` passes import, save, and reopen with traced coverage on 29 materials
+and eight `shader_alpha_unresolved` reports.
+
+The same audit corrected older totals on this page. Seven more assigned
+subsets and 33 more bindings are found than were recorded before; the code
+before this change gives the same new totals.
+
+### PC terrain layers and decals
+
+The survey built the terrain of all 33 PC maps in Blender 5.2.2. Of 1,104
+layer combinations in the 21 distinct terrain files with a level database, all
+but one decode, and so does every decal shader. The exception is `SP_01`
+`Grass_Default_Cliffs_area`. On `MP_005` (`Asphalt_Road`) and `MP_008`
+(`MP008_Road_Distant`), one decal section draws nothing in the game's own
+color pass and is skipped.
+
+Counts checked by the save/reopen test:
+
+| Map | Layer materials (masked) | Decal objects | Decal materials | Decal triangles |
+|---|---:|---:|---:|---:|
+| `MP_001` | 57 (52) | 2 | 3 | 9,330 |
+| `MP_005` | 50 (45) | 1 | 1 | 6,458 |
+| `MP_007` | 33 (29) | 1 | 2 | 7,896 |
+| `SP_04` | 29 (27) | 1 | 2 | 14,512 |
+
+The smoke test renders generated nodes in Cycles and compares them with exact
+values. Renders of `MP_005`, `MP_007`, and `SP_04` were inspected: roads,
+tracks, snow, and cliffs are plausible and show no seams between cells. No
+in-game reference was available, so agreement with the game is **unknown**.
+Straight gaps between outer tiles are also visible. Each heightfield stops one
+sample short of its bounds; this predates the layer work.
+
+### PC sun and sky
+
+All 33 PC maps resolve a weather state and decode their sky shader. On 10
+weather systems, the sun painted in the panorama agrees with the lamp direction
+to within 14 degrees; see
+[Weather, sun, and sky](formats/weather.md#sun-direction).
+
+For `MP_001`, `MP_005`, `MP_007`, and `SP_04`, a Blender render of the World was
+compared with a separate evaluation of the shader. The median difference was
+below 0.1 percent, and the sun fell on the same pixel. The 95th percentile was
+2 percent, from texture filtering. The save/reopen test checks the state, sky,
+and sun direction of these maps. The smoke test renders a lit wall and
+compares it with the game's light formula.
+
+There was no in-game image to compare with, so overall brightness and the exact
+fog distances are **unknown**.
 
 ## Verified resource samples
 
@@ -351,11 +442,18 @@ silently assigned an unrelated default texture.
   5.2.2 prototype was reopened and checked for two complete threshold views,
   individual named and empty state toggles, and a real map placement. Runtime
   collapse, effect timing, Xbox equivalence, and export remain unverified.
+- PC destruction states: all 33 maps resolve in each state without an unmatched
+  part name. `MP_001` and `MP_007` were imported, saved, and reopened as
+  intact, damaged, and destroyed. `IND_Warehouse`, `GuardTower`, and `Dam` were
+  also imported directly in each state. See
+  [Destruction states](formats/levels-and-maps.md#destruction-states).
+- PC composite part lists: stored part bounds match the LOD0 geometry on all 275
+  mesh sets.
 - `MP_001` map materials: pixel-shader `RDEF` names retained for each binding;
   representative background-tree, bark, foliage, and layered-prop
   permutations checked with FXC disassembly.
 - PC all-map material catalog: all 33 discovered level/terrain pairs completed
-  with 14,367 exact subset shader keys, 60,664 indexed texture bindings, 223
+  with 14,553 exact subset shader keys, 61,352 indexed texture bindings, 223
   terrain classes, and no structural, missing-texture, or route-analysis
   errors. The report preserves route limitations rather than treating them as
   exact shader recovery.
@@ -392,8 +490,10 @@ silently assigned an unrelated default texture.
   material classes, and file-backed L8 Blender sampling.
 - Xbox `MP_001` terrain decals: 9 full, 2 group, and 20 spline records; 22
   level splines split into 20 Road, one River, and one Lake plane; full-decal
-  source mask bounds and densities preserved in DBX; runtime
-  `VisualTerrain`/format-code-3 atlas mapping still unknown.
+  source mask bounds and densities preserved in DBX; the Xbox
+  `VisualTerrain`/format-code-3 atlas mapping is still unknown.
+- PC `VisualTerrain`: see
+  [PC terrain layers and decals](#pc-terrain-layers-and-decals).
 - Placement transforms: source column-major reconstruction, positive target
   determinants, and no former X/Z reflection.
 - `IND_SmallFactory`: sparse metal override merged over the complete default
@@ -655,9 +755,11 @@ Current tests cover:
 - PC RGBA16F DDS and EXR output, its explicit rejection on Xbox, and six-face
   PC cube-map headers;
 - eight-influence skin blocks and their exclusion from UV detection;
-- intact-state part selection from blueprint health states,
+- PC composite part lists without `lod0|` prefixes, and rejection of a list
+  with a broken record;
+- intact, damaged, and destroyed part selection from blueprint health states,
   including a grouped mesh's sibling blueprint, and removal of the
-  damaged parts without changing subset order;
+  hidden parts without changing subset order;
 - generated L8 DDS output for decoded material-index images;
 - Xbox tiled L8 conversion;
 - NumPy and pure-Python untile parity for 1-, 4-, 8-, and 16-byte pitches;
@@ -698,7 +800,8 @@ blender --background --factory-startup --python tests\blender_smoke.py
 ```
 
 It checks bulk topology transfer, coordinate conversion, modern UV attribute
-assignment, smooth flags, named and numbered vertex weights, native armature
+assignment, smooth flags, stored normals with their fallbacks and save/reload,
+named and numbered vertex weights, native armature
 construction, Armature modifiers, Blender 5.2 layered/slotted Actions, terrain
 creation, shared terrain-partition shader lookup, evidence-backed terrain
 layer families, explicit unknown-layer fallback, the pure-Python mesh
@@ -749,6 +852,9 @@ blender --background --factory-startup `
   --output <OUTPUT_BLEND> --level MP_001
 ```
 
+`MP_005`, `MP_007`, and `SP_04` also have recorded counts. Other PC levels run
+the general checks and print a note that no counts are recorded.
+
 The retail-wide material audit produces a detailed local JSON report and
 fails on structural map errors, unresolved assigned materials, non-exact
 shader keys, missing indexed textures, shader-route analysis errors,
@@ -760,6 +866,9 @@ blender --background --factory-startup `
   --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
   --output <OUTPUT_JSON>
 ```
+
+Add `--shard N/M` to audit one part of the map list. When running shards at the
+same time, give each one its own cache directory and output file.
 
 Known source limitations and route classifications remain in the report.
 Generated reports can exceed 70 MB and are local derivatives; they are not
@@ -933,7 +1042,8 @@ These behaviors are useful but need broader format research:
 
 - MeshData payload-header search.
 - Half-float versus float position scoring across all related subsets sharing
-  a vertex stride.
+  a vertex stride, used on Xbox and where a PC mesh has no decisive tangent
+  frame.
 - Topology- and normalized-range-based coordinate selection for unknown PC
   composite declarations. The resolver is surveyed across 62 vehicle LOD0
   resources, but coordinate meaning remains shader-specific.
@@ -972,7 +1082,8 @@ These behaviors are useful but need broader format research:
 - Binary DBX 32-bit integer-versus-float rendering.
 - Grouped Xbox mip handling currently recovers only the base surface.
 - Non-MedKit DXT5nm decode and normal strength.
-- Cutout-family classification and Blender dithered-alpha approximation.
+- Name-based cutout classification where no PC render state exists, and the
+  Blender dithered-alpha approximation.
 - Index-based subset-to-surface fallback when normalized names do not match.
 - Terrain detail-repeat scale and semantic filename-family selection. The
   terrain partition itself is source-derived from the material-map path, but
@@ -984,7 +1095,7 @@ naive alternative choose incorrectly.
 
 ## Unsupported or incomplete areas
 
-- Full vertex declarations, normals, tangents, colors, and exporter-safe
+- Full vertex declarations, Xbox normals, tangents, colors, and exporter-safe
   semantics for topology-resolved composite coordinate layouts.
 - Complete shader arithmetic, constants, swizzles, UV sources, and all texture
   semantics.
@@ -1006,8 +1117,10 @@ naive alternative choose incorrectly.
   graphs.
 - Full DBX type coverage and lossless round trip.
 - Nonstatic level systems such as effects, game logic, lights, sound,
-  animation, destruction states, and collision.
-- Exact terrain shader blending, decals, atlas masks, and lossless terrain
+  animation, changing destruction states, and collision.
+- Console weather, PC cloud planes, fog, and exposure.
+- Console terrain blending and decals, PC terrain normal maps, undergrowth,
+  in-game comparison of terrain, and lossless terrain
   writing.
 - Exact WaterMesh shader reproduction.
 - Audio, SWF, Bink, physics, and most other resource decoders.

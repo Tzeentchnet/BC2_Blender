@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Callable
 
 from .catalog import AssetCatalog
-from .errors import BC2Error, CorruptDataError, ExtractionError
+from .errors import (
+    BC2Error,
+    CorruptDataError,
+    ExtractionError,
+    UnsupportedSourceError,
+)
 from .fbrb import (
     FbrbEntry,
     copy_entry,
@@ -19,6 +24,7 @@ from .fbrb import (
     read_entry_bytes,
     read_fbrb,
 )
+from .installed import find_installed_root, folder_fingerprint
 from .io import copy_exact, read_exact, safe_cache_name, source_fingerprint
 from .shaderdb import ShaderDatabase, parse_shader_database
 from .source import DiscSource, detect_source
@@ -39,7 +45,17 @@ class AssetRepository:
     ):
         self.image_path = str(Path(image_path).resolve())
         self.cache_root = Path(cache_root).resolve()
-        self.fingerprint = source_fingerprint(self.image_path)
+        if Path(self.image_path).is_dir():
+            root = find_installed_root(self.image_path)
+            if self.cache_root.is_relative_to(root):
+                raise UnsupportedSourceError(
+                    "The asset cache is inside the game folder. Choose a "
+                    f"cache directory outside {root}"
+                )
+            self.image_path = str(root)
+            self.fingerprint = folder_fingerprint(root)
+        else:
+            self.fingerprint = source_fingerprint(self.image_path)
         self.source_cache = self.cache_root / self.fingerprint[:20]
         self.source_cache.mkdir(parents=True, exist_ok=True)
         self.source: DiscSource = detect_source(

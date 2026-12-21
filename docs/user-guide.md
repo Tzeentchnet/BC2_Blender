@@ -20,7 +20,9 @@ design constraints, and cross-version evidence boundaries.
 - **Battlefield 1943 Xbox LIVE package / STFS**: pure-Python, read-only LIVE/PIRS STFS reader. A direct extensionless XBLA package is indexed without extracting its files first.
 - **PC retail ISO**: ISO9660 reader plus Windows Installer metadata and Microsoft LZX cabinet extraction. A background scan catalogs archive names and discovers map folders without unpacking the entire DVD; selected archives are indexed on demand.
 
-Each supported source may instead be selected as a ZIP containing exactly one
+- **Installed PC game folder**: reads the `.fbrb` archives in place, including patched archives in `Package`. It works on any operating system. It was tested with a folder built from the disc's archives, not with a real installed or patched copy.
+
+Each ISO or package may instead be selected as a ZIP containing exactly one
 identifiable ISO or STFS package. The add-on materializes that member once
 into the fingerprinted asset cache, then reuses the normal random-access
 reader. The original ZIP remains read-only. Encrypted ZIP members and
@@ -49,8 +51,9 @@ For a source checkout, install the repository root as an extension or add `bc2_f
 ## Workflow
 
 1. Open **File > Import > Bad Company 2 / Frostbite 1**, or use the **Frostbite** tab in the 3D View sidebar.
-2. Choose a PC/Xbox 360 ISO, the BF1943 Xbox LIVE package, or a ZIP containing
-   one source file. The add-on immediately scans it in a background worker.
+2. Use **File** to choose a PC/Xbox 360 ISO, the BF1943 Xbox LIVE package, or a
+   ZIP containing one source file. Use **Folder** to choose an installed PC
+   game. Keep the asset cache outside the game folder. The add-on immediately scans it in a background worker.
    Blender remains interactive, progress appears in the status area, and
    **Cancel After Current Archive** stops ZIP preparation between copy chunks
    or archive indexing at the next safe archive boundary. Xbox assets are
@@ -66,7 +69,8 @@ For a source checkout, install the repository root as an extension or add `bc2_f
    single-player levels. BF1943 preparation uses the level
    `reduced-level-00`, its terrain archive, and `levels-common-00`. To assemble
    the complete map instead, click **Import Map**. The PC resolver/material
-   path passes a 33-map retail audit and strict `MP_001` save/reopen checks.
+   path passes a 33-map retail audit, and `MP_001`, `MP_005`, `MP_007`, and
+   `SP_04` pass Blender save/reopen checks.
    All five BF1943 graphs resolve; Coral Sea and Iwo Jima pass Blender
    full-material save/reopen checks using their decoded Xbox material keys
    and texture bindings.
@@ -99,8 +103,8 @@ For a source checkout, install the repository root as an extension or add `bc2_f
 The map picker is derived locally from archive names and remains editable. It
 does not by itself prove that every discovered level is supported. On the
 validated PC retail sample, all 33 level/terrain pairs complete the structural
-and material audit; complete Blender construction and save/reopen checks
-remain verified with `MP_001`. On the verified BF1943 Xbox LIVE sample, all
+and material audit. Complete Blender construction and save/reopen are verified
+for `MP_001`, `MP_005`, `MP_007`, and `SP_04`. On the verified BF1943 Xbox LIVE sample, all
 five discovered graphs resolve and two representative scenes pass
 save/reopen. Xbox BC2 maps are not enabled. The manual **Scan Source** action
 reapplies the lightweight catalog scan while preserving a valid source catalog
@@ -113,7 +117,7 @@ Add-on Preferences store machine-wide configuration:
 - the last selected PC/Xbox 360 ISO, Xbox LIVE package, or source ZIP;
 - the asset cache directory and an **Open Cache Folder** action;
 - default axis conversion, UV flip, scale, Z-only, terrain-resolution,
-  material, composite-visibility, and related-animation options;
+  material, composite-visibility, destruction-state, sun-and-sky, and related-animation options;
 - whether detailed JSON diagnostics Text datablocks are created.
 
 The ISO path is no longer stored in new `.blend` scene settings. The
@@ -137,10 +141,22 @@ Material mode controls dependency work:
 
 Directly importing a selected texture still creates an Image in every mode.
 **Composite Visibility** can preserve the verified default-state hiding rules
-or show every imported part while retaining the original state metadata. It
-does not implement runtime destruction-state selection. For complete maps, the
-default leaves out the geometry that objects only show once damaged; choose
-**Show All Imported Parts** before importing to include it.
+or show every imported part while retaining the original state metadata.
+
+**Destruction State** sets how destructible objects look in maps and in single
+building or prop meshes:
+
+- **Intact**, the default, shows objects undamaged.
+- **Damaged** shows each part in its most damaged state that still has a mesh.
+- **Destroyed** shows each part in its lowest health state and leaves out
+  parts that are gone.
+
+Maps leave the other parts out, so choose the state before importing. Single
+meshes keep them in hidden collections. **Show All Imported Parts** overrides
+this setting. Vehicles are not affected. Small props made of one piece have no
+separate parts and stay whole, even in **Destroyed**.
+`destruction_state_unsupported` lists them, and
+`destroyed_part_names_unmatched` lists parts whose names were not found.
 
 For a complete PC character, select its high-level soldier `.dbx` rather than
 an individual mesh set. The importer follows `Meshes3p`, creates one shared
@@ -294,17 +310,17 @@ are not synthesized.
 ### Complete-map organization
 
 The PC and BF1943 map importers create a `BC2_<LEVEL>` collection with Direct,
-Forest, Middlegrowth, Rigid Group, Static Group, Terrain, Water, and
-Diagnostics child collections. Repeated placements share mesh datablocks.
+Forest, Middlegrowth, Rigid Group, Static Group, Terrain, Terrain Decals (PC
+only), Water, Lighting (PC only), and Diagnostics child collections. Repeated placements share mesh datablocks.
 `MP_001` resolves to 5,380 placed static objects backed by 178 unique MeshData
 resources and 211 geometry/material variants.
 
 The retail-wide structural/material audit completes all 33 discovered map
-pairs: 192,022 serialized placements, 6,425 mesh/material variants, 1,194
-unique MeshData paths, 14,367 assigned subset materials, and 60,664 texture
+pairs: 192,022 serialized placements, 6,508 mesh/material variants, 1,194
+unique MeshData paths, 14,553 assigned subset materials, and 61,352 texture
 bindings. Every assigned subset resolves an exact shader key and every binding
 references an indexed texture. This broad parser result is separate from the
-strict saved/reopened `MP_001` scene validation.
+saved/reopened scene validation of `MP_001`, `MP_005`, `MP_007`, and `SP_04`.
 
 Mesh materials use exact database keys and retain every recovered binding as
 metadata. DXBC `RDEF` reflection preserves the pixel-shader parameter name for
@@ -335,21 +351,50 @@ pairs at offsets 24, 28, 32, and 40. The MI28 uses another stride-48
 composite declaration: its repeated part selector is at byte 32 and its four
 shader-coordinate pairs are at 24, 28, 36, and 40.
 
-Physical-material maps are decoded to file-backed L8 images. Terrain texture
+On PC, terrain uses the game's own layer shaders, rebuilt as Blender nodes, and
+roads, tracks, and other ground decals are separate objects in **Terrain
+Decals**. Decals sit 3 to 19 cm above the ground, multiplied by the import
+scale, so they do not flicker against it. Only unlit color is rebuilt: terrain
+normal maps, undergrowth, and craters made during play are missing. Some
+materials fade with distance to the active camera, as in the game. Terrain
+diagnostics are:
+
+| Code | Meaning |
+|---|---|
+| `visual_terrain_unsupported` | The layer file could not be read; terrain uses the fallback below and has no decals |
+| `terrain_shader_unsupported` | One shader could not be rebuilt |
+| `missing_shader_key` | The level's shader database lacks the shader |
+| `terrain_texture_unbound` | A shader reads a texture the game never assigns; 50% gray is used |
+| `missing_terrain_texture`, `terrain_texture_import_failed` | A texture is missing or could not be loaded |
+
+With **Import sun and sky** on, the default, a PC map also brings the light it
+starts with: a sun lamp in **Lighting**, and a World with the map's sky. This
+replaces the scene's World, so turn the option off to keep your own. Only the
+camera sees the sky image; surfaces are lit by the game's simpler ambient
+colors. The picture is usually darker than in the game, which adapts its
+exposure. Raise **Render > Color Management > Exposure** to compensate. Fog is
+not drawn, but the World's Mist Pass range is set for compositing. Campaign
+maps change weather during play and show only their starting state.
+
+`weather_state_ambiguous` reports a map that starts several states at once.
+`weather_unsupported`, `sky_shader_unsupported`, `missing_sky_texture`, and
+`sky_texture_import_failed` mean the light, the sky, or its image is missing.
+
+BF1943 terrain, and PC terrain that cannot use its shaders, falls back to the
+physical-material map, decoded to file-backed L8 images. Its texture
 lookup follows the referenced material-map partition, so mode variants reuse
 their authored base terrain family. Evidence-backed semantic matching covers
 184 of 223 classes across the 33-map audit; the other 39 remain explicit color
-fallbacks rather than receiving arbitrary textures. The graphs are
-source-backed previews, not exact terrain shader or exporter specifications;
-terrain decals and exact blend constants remain future work.
+fallbacks rather than receiving arbitrary textures. Neither method is an
+exporter specification.
 
 The validated `MP_001` scene reopens with 5,380 placements, 211 linked mesh
 datablocks, 13 terrain tiles, one water mesh, 418 exact shader-key matches, 417
-connected Base Color graphs, and 185 available file-backed images.
+connected Base Color graphs, and 196 available file-backed images.
 Terrain and water remain in the heightfield's already-world-space frame; a
 ground-contact check measures a -1.09-unit median forest-origin offset. All 485
 visible subset slots resolve by source naming. The diagnostics Text preserves the ten distinct nonvisual-reference
-descriptions from 24 raw placements, one terrain-decal limitation, 176 dynamic
+descriptions from 24 raw placements, 176 dynamic
 UV transforms, and three routes blocked by verified part-selector fields.
 
 The BF1943 map picker exposes `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`,
@@ -488,6 +533,13 @@ scoped derivatives and may likewise be deleted when Blender is closed.
   verified. Other vehicle glass uses a semantic approximation, and exact
   Frostbite environment lighting, generic per-binding UV routes, and every
   alternate vehicle kit still require additional validation.
+- PC materials take transparency, cutouts, and two-sidedness from the game's
+  shader data. Surfaces that combine several textures for opacity, including
+  most building glass, stay opaque and are listed in the diagnostics. Xbox 360
+  and BF1943 cutouts are still guessed from names.
+- PC meshes use the normals stored in the game data. Xbox 360 and BF1943
+  meshes still use smooth normals computed by Blender, because their stored
+  layout is not verified. Tangents are not imported.
 - Composite part membership, ordered LOD0 records, bounds, and mesh-set bind
   transforms are imported. Initial visibility uses DBX health/model states
   plus explicit wreck/damaged/blurred names. Runtime pivots, parent hierarchy,
@@ -495,8 +547,10 @@ scoped derivatives and may likewise be deleted when Blender is closed.
   synthesized.
 - The PC resolver, LOD0 MeshData, assigned materials, texture references, and
   terrain material maps pass a structural audit across all 33 discovered
-  map pairs. Full Blender scene construction and save/reopen validation remain
-  limited to `MP_001`. All five verified BF1943 graphs resolve, and Coral Sea
+  map pairs. Full Blender scene construction and save/reopen validation cover
+  `MP_001`, `MP_005`, `MP_007`, and `SP_04`. Some
+  placed rocks and fences still show bright green, cyan, or red, because
+  their textures hold packed layer data. All five verified BF1943 graphs resolve, and Coral Sea
   plus Iwo Jima pass full-material Blender save/reopen checks. Their
   version-117 Xbox databases provide source material keys and texture
   bindings. The Coral Sea carrier's base/palette/AO routes are verified from
@@ -517,18 +571,19 @@ scoped derivatives and may likewise be deleted when Blender is closed.
 - A ZIP must resolve to one supported source member. Encrypted members,
   nested ZIPs, ambiguous source choices, more than 100,000 entries, and
   members larger than 16 GiB are unsupported.
-- Terrain physical-material indices and source detail layers are imported.
-  Semantic source-texture selection covers 184 of 223 audited PC terrain
-  classes; unmatched classes remain explicit color fallbacks.
-  Terrain full/group/spline decal records are detected and reported, but the
-  compiled `VisualTerrain`/`MaskTileAtlas` mapping, exact repeat constants, and
-  blend arithmetic are not decoded. Water geometry is complete; its Blender
+- PC terrain layers and decals import as unlit color, without normal maps,
+  undergrowth, or runtime craters, and additive decals are approximated. They
+  have not been compared with in-game images. BF1943 terrain uses matched
+  detail textures and has no decals. Narrow straight gaps can show between
+  outer terrain tiles. Water geometry is complete; its Blender
   material remains an explicit approximation.
-- Effects, game logic, collision, destruction states, audio, lights, weather,
-  and animation are not reconstructed by the static map importer. Objects are
-  imported intact; other health states cannot be selected, and standalone
-  composite imports do not interpret the building's part graph. See the
-  [PC building destruction research](formats/levels-and-maps.md#research-pc-building-destruction-assemblies).
+- PC maps import their starting sun and sky, without clouds in motion, fog,
+  exposure, or weather changes. BF1943 maps import no light.
+- Effects, game logic, collision, audio, local lights, and animation are not
+  reconstructed by the static map importer. One destruction state applies to
+  the whole import, one-piece props cannot be destroyed, and collapse and
+  debris are not simulated. See
+  [Destruction states](formats/levels-and-maps.md#destruction-states).
 - Deleted Frostbite archive entries are intentionally omitted from the asset browser.
 - Writing modified resources, rebuilding `.fbrb` archives, cabinets, disc
   images, or STFS packages is not implemented.
@@ -622,7 +677,9 @@ blender --background --factory-startup `
 
 This saves and reopens the map blend, then verifies placement, linked-mesh,
 terrain, and diagnostics counts. Images remain native file-backed DDS resources
-unless `--pack-images` is supplied.
+unless `--pack-images` is supplied. `--iso` also accepts an installed game
+folder. `MP_005`, `MP_007`, and `SP_04` also have
+recorded counts.
 
 For optional BF1943 map and Action validation with a legally owned Xbox LIVE
 package:
@@ -661,6 +718,9 @@ blender --background --factory-startup `
   --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
   --output <OUTPUT_JSON>
 ```
+
+To split the work, add `--shard N/M` and give each run its own cache directory
+and output file.
 
 The audit checks all assigned subset materials, level-local shader keys,
 bindings, texture availability, physical/semantic UV routes, and terrain

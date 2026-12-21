@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from .dbx import DbxDocument, DbxElement
+from .dbx import DbxDocument, DbxElement, float32_from_text
 from .errors import CorruptDataError
 from .level import FrostbiteTransform
 
@@ -423,7 +423,9 @@ def _component_transform(component: DbxElement) -> FrostbiteTransform | None:
     if value is None or value.value is None:
         return None
     try:
-        values = tuple(float(item) for item in value.value.split("/"))
+        values = tuple(
+            float32_from_text(item) for item in value.value.split("/")
+        )
     except ValueError as exc:
         raise CorruptDataError(
             "Vehicle component Transform contains a non-numeric value"

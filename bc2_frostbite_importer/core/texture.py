@@ -25,6 +25,9 @@ class TextureAsset:
     # of the base level (all faces stacked vertically for a cube map).
     exr: bytes | None = None
     face_count: int = 1
+    # Header flag: the samples are sRGB color rather than linear data. None
+    # when the platform's header has not been checked.
+    srgb: bool | None = None
 
     @property
     def image_data(self) -> bytes:
@@ -420,6 +423,13 @@ def create_luminance_dds(
     return _dds_header(width, height, 1, None, 1, "L8") + pixels
 
 
+def create_rgba_dds(width: int, height: int, pixels: bytes) -> bytes:
+    """Wrap uncompressed blue, green, red, alpha bytes in a DDS file."""
+    if width <= 0 or height <= 0 or len(pixels) != width * height * 4:
+        raise CorruptDataError("Color texture size does not match its pixels")
+    return _dds_header(width, height, 1, None, 4, "ARGB8888") + pixels
+
+
 def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
     wrapped, endian, values = _detect_header(data, platform)
     format_code, width, height, mip_count, sizes_offset, header_size = values
@@ -502,4 +512,11 @@ def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
         dds=header + payload,
         exr=exr,
         face_count=face_count,
+        srgb=(
+            None
+            if is_xbox or endian == ">"
+            else bool(
+                struct.unpack_from("<I", data, 76 if wrapped else 12)[0] & 1
+            )
+        ),
     )

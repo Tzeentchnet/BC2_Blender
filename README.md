@@ -19,7 +19,8 @@ No game files are included.
 - Assemble PC vehicles with named parts, authored transforms, and supported
   track components.
 - Build PC and BF1943 map scenes with source-backed material keys, texture
-  bindings, placed objects, terrain, and water.
+  bindings, placed objects, terrain, and water. PC maps include the game's
+  terrain layer blending, roads, ground decals, sun, and sky.
 - Extract unsupported resources as raw files for inspection.
 
 Support varies by asset and platform. See the
@@ -29,14 +30,17 @@ before planning a large import.
 ## Requirements
 
 - **Blender 5.2**
-- A legally owned **PC retail ISO**, **Xbox 360 XGD2 ISO**, or BF1943
-  **Xbox LIVE STFS package**, either directly or as the only identifiable
-  source member in a ZIP
+- A legally owned copy as one of these:
+  - a **PC retail ISO**, **Xbox 360 XGD2 ISO**, or BF1943 **Xbox LIVE STFS
+    package**, either directly or as the only identifiable source member in a
+    ZIP
+  - an **installed PC game folder** (not yet tested with a real installed or
+    patched copy)
 - Free disk space for the reusable asset cache
 
-PC retail extraction currently requires Windows because it uses the disc's
-Windows Installer database and `expand.exe`. Xbox 360 XGD2 and STFS reading
-are platform-independent.
+PC retail ISO extraction currently requires Windows because it uses the disc's
+Windows Installer database and `expand.exe`. Installed game folders, Xbox 360
+XGD2, and STFS reading are platform-independent.
 
 > **BF1943 status:** The verified extensionless Xbox LIVE package exposes 85
 > FbRB archives and 29,850 assets. All 1,209 MeshData resources parse; 1,505
@@ -74,8 +78,9 @@ an extension. Build and test commands are in
 
 1. Open **File > Import > Bad Company 2 / Frostbite 1**, or open the
    **Frostbite** tab in the 3D View sidebar.
-2. Choose the PC/Xbox 360 ISO, BF1943 Xbox LIVE package, or a ZIP containing
-   one of those source files. Scanning runs in the background, so Blender
+2. Use **File** to choose the PC/Xbox 360 ISO, BF1943 Xbox LIVE package, or a
+   ZIP containing one of those files, or **Folder** to choose an installed PC
+   game. Scanning runs in the background, so Blender
    remains usable.
 3. For a PC or BF1943 map, select a discovered level and choose **Import Map**.
    To browse that map's individual objects first, choose
@@ -110,8 +115,10 @@ options, material modes, and character or vehicle assembly behavior are in the
 - Direct descriptor-backed BF1943 mesh sets can use the same indexed
   version-117 material databases. Xbox BC2 and PS3 direct materials remain
   geometry-only and unverified.
-- Static map import does not recreate game logic, collision, destruction,
-  audio, lights, weather, or every shader effect.
+- Maps can be imported intact, damaged, or destroyed, but one-piece props stay
+  whole and collapse is not simulated.
+- Static map import does not recreate game logic, collision,
+  audio, local lights, fog, weather changes, or every shader effect.
 - Export and archive rebuilding are not implemented.
 
 Read the [complete limitations](docs/user-guide.md#current-limitations) and
@@ -135,7 +142,10 @@ Format behavior was studied and validated with help from:
 - [openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter)
 - Local Frostbite research tools supplied for this project
 
-This project does not bundle code, executables, or copyrighted game assets
-from those sources. Battlefield, Frostbite, Electronic Arts, and DICE are
+The PC render-state bit meanings and the PC `VisualTerrain` layout come from
+bc2-exporter, as does the way maps choose their weather. This project does not
+bundle code, executables, or copyrighted game assets from those sources.
+
+Battlefield, Frostbite, Electronic Arts, and DICE are
 trademarks of their respective owners. Use the importer only with media and
 assets you are legally permitted to access.

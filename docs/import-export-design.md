@@ -227,6 +227,12 @@ untouched header, type, value, string, and ordering decision. XML remains an
 inspection view, not export source. See
 [Terrain and DBX](formats/terrain-and-dbx.md).
 
+Imported PC terrain is also one-way. Masks are unpacked from their atlas,
+shader arithmetic is simplified, undrawn decals are dropped, and decal heights
+are raised. None of it can be written back to `VisualTerrain`, `MaskTileAtlas`,
+or a shader database. The sun and World are one-way for the same reason; see
+[Weather, sun, and sky](formats/weather.md#not-imported).
+
 ### PC mesh writer evidence
 
 The reviewed native source generates PC-style MeshData with a seven-byte
@@ -263,7 +269,10 @@ declaration value `0xFFFFFF00`, 50 used only element codes recognized by the
 external writer and all 50 stored the next element's byte offset in the second
 `uint16` of each four-byte declaration word. Only 24 of those layouts filled
 the declared stride exactly; 11 generic declarations included unrecognized
-codes. Trailing stride bytes and unknown declarations must therefore be
+codes. The importer now reads that value as four stream ids, with only stream 0
+in use; see
+[PC vertex-layout records](shaders-and-materials.md#pc-vertex-layout-records).
+Trailing stride bytes and unknown declarations must therefore be
 preserved rather than regenerated from the known-code list.
 
 The external encoder uses these source-reviewed interpretations:

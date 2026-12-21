@@ -5,10 +5,13 @@ from __future__ import annotations
 import io
 import struct
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .dxbc import (
     DxbcResourceBinding,
+    alpha_sources,
+    execute_shader,
     rdef_texture_bindings,
     shader_resources,
     texture_coordinate_routes,
@@ -36,10 +39,12 @@ class ShaderVertexField:
     size: int
     semantic_index: int
     semantic_components: tuple[int, ...]
+    stream: int = 0
 
     @property
     def is_uv(self) -> bool:
-        return self.code == 6
+        """A half2 UV in the mesh's own vertex buffer."""
+        return self.code == 6 and self.stream == 0
 
 
 @dataclass(frozen=True)
@@ -48,6 +53,10 @@ class ShaderVertexLayout:
     stride: int
     layout_type: int
     fields: tuple[ShaderVertexField, ...]
+
+    @property
+    def stream_count(self) -> int:
+        return len({field.stream for field in self.fields})
 
     @property
     def uv_offsets(self) -> tuple[int, ...]:
@@ -79,6 +88,60 @@ class ShaderTextureRoute:
 
 
 @dataclass(frozen=True)
+class ShaderRenderState:
+    """PC render-state word and alpha reference of one shader variant.
+
+    Bit meanings follow openbc2/bc2-exporter (GPL-3.0-or-later), which read
+    them from the retail client.
+    """
+
+    flags: int
+    alpha_reference: int
+
+    @property
+    def unknown_bits(self) -> int:
+        return self.flags & ~0xFFFDF7 & 0xFFFFFFFF
+
+    @property
+    def transparent(self) -> bool:
+        return bool(self.flags & 0x1)
+
+    @property
+    def decal(self) -> bool:
+        return bool(self.flags & 0x2)
+
+    @property
+    def alpha_test(self) -> bool:
+        return bool(self.flags & 0x10)
+
+    @property
+    def two_sided(self) -> bool:
+        return bool(self.flags & 0x40)
+
+    @property
+    def alpha_cutoff(self) -> float | None:
+        return self.alpha_reference / 255.0 if self.alpha_test else None
+
+    @property
+    def blend_mode(self) -> int:
+        """Color blend mode 0..7: 0 opaque, 1 alpha, 2 additive."""
+        for mode in range(1, 8):
+            if self.flags & (0x400 << (mode - 1)):
+                return mode
+        return 0
+
+    @property
+    def surface_state(self) -> tuple[bool, bool, bool, bool, float | None]:
+        return (
+            self.transparent,
+            self.decal,
+            self.alpha_test,
+            self.two_sided,
+            self.alpha_cutoff,
+        )
+
+
+@dataclass(frozen=True)
 class ShaderVariant:
     table_index: int
     vertex_shader_index: int
@@ -87,6 +150,19 @@ class ShaderVariant:
     layout: ShaderVertexLayout | None
     texture_routes: tuple[ShaderTextureRoute, ...] = ()
     route_error: str | None = None
+    render_state: ShaderRenderState | None = None
+    # (texture register, component) pairs that decide coverage.
+    alpha_sources: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class ShaderProgram:
+    """DXBC programs of one variant and the textures bound to its registers."""
+
+    vertex: bytes
+    pixel: bytes
+    textures: tuple[ShaderTextureBinding, ...]
+    layout: ShaderVertexLayout | None
 
 
 @dataclass(frozen=True)
@@ -94,6 +170,30 @@ class ShaderMaterial:
     key: str
     textures: tuple[ShaderTextureBinding, ...]
     variants: tuple[ShaderVariant, ...] = ()
+    # (texture path, component) pairs that decide coverage in any variant.
+    # Paths, because variants bind one texture to different registers.
+    alpha_sources: tuple[tuple[str, int], ...] = ()
+    # Kept for terrain keys only; see ``shadergraph``.
+    programs: tuple[ShaderProgram, ...] = field(default=(), repr=False)
+
+    def render_state(
+        self,
+        preferred: ShaderVariant | None = None,
+    ) -> ShaderRenderState | None:
+        """State shared by all variants, else that of ``preferred``.
+
+        None means the state is absent, disputed, or has unknown bits.
+        """
+        states = [variant.render_state for variant in self.variants]
+        if (
+            not states
+            or None in states
+            or any(state.unknown_bits for state in states)
+        ):
+            return None
+        if len({state.surface_state for state in states}) == 1:
+            return states[0]
+        return preferred.render_state if preferred is not None else None
 
     def compatible_variants(
         self,
@@ -162,6 +262,7 @@ class _Block4Item:
     vertex_shader_index: int
     pixel_shader_index: int
     parameter_group_index: int
+    render_state: ShaderRenderState
 
 
 @dataclass(frozen=True)
@@ -194,27 +295,27 @@ class _XboxProgramKey:
     layout_reference: bytes
 
 
-_VERTEX_FIELD_WIDTHS = {
-    263: 6,
-    258: 8,
-    259: 12,
-    1032: 8,
-    1288: 8,
-    1797: 2,
-    6: 4,
-    524: 4,
-    780: 4,
-    264: 8,
-    8: 8,
-    4: 16,
-    12: 4,
-    1544: 8,
-    21: 8,
-    3: 12,
-    15: 4,
-    2: 8,
-    1: 4,
+# Element format -> (byte width, component count). Together with the usage
+# byte, a format forms the little-endian field code, e.g. 6 for a half2 UV.
+_VERTEX_FORMATS = {
+    1: (4, 1),
+    2: (8, 2),
+    3: (12, 3),
+    4: (16, 4),
+    5: (2, 1),
+    6: (4, 2),
+    7: (6, 3),
+    8: (8, 4),
+    12: (4, 4),
+    15: (4, 2),
+    19: (4, 2),
+    21: (8, 4),
 }
+_UNUSED_STREAM = 0xFF
+_PROGRAM_KEY_PREFIXES = (
+    "terrains/",
+    "systems/weather/shaders/surface/environmentmain",
+)
 
 
 def _i32(stream: io.BytesIO, context: str) -> int:
@@ -256,115 +357,69 @@ def _cstring(
     raise CorruptDataError(f"{context} exceeds {maximum:,} bytes")
 
 
-def _vertex_layout(
-    reference: bytes,
-    stride: int,
-    layout_type: int,
-    codes: tuple[int, ...],
-) -> ShaderVertexLayout:
-    if not codes and layout_type != 0xFFFFFF00:
-        return ShaderVertexLayout(
-            reference=reference,
-            stride=stride,
-            layout_type=layout_type,
-            fields=(),
-        )
-    fields = []
-    offset = 0
-    semantic_index = 0
-    code_index = 0
-    while code_index < len(codes):
-        code = codes[code_index]
-        size = _VERTEX_FIELD_WIDTHS.get(code)
-        if size is None:
-            raise CorruptDataError(
-                f"Unsupported shader vertex field code: {code}"
-            )
-        if (
-            code == 263
-            and code_index + 1 < len(codes)
-            and codes[code_index + 1] == 1797
-        ):
-            fields.append(
-                ShaderVertexField(
-                    code=code,
-                    offset=offset,
-                    size=size,
-                    semantic_index=semantic_index,
-                    semantic_components=(0, 1, 2),
-                )
-            )
-            offset += size
-            scalar_size = _VERTEX_FIELD_WIDTHS[1797]
-            fields.append(
-                ShaderVertexField(
-                    code=1797,
-                    offset=offset,
-                    size=scalar_size,
-                    semantic_index=semantic_index,
-                    semantic_components=(3,),
-                )
-            )
-            offset += scalar_size
-            semantic_index += 1
-            code_index += 2
-            continue
-        if code == 6:
-            fields.append(
-                ShaderVertexField(
-                    code=code,
-                    offset=offset,
-                    size=size,
-                    semantic_index=semantic_index,
-                    semantic_components=(0, 1),
-                )
-            )
-            offset += size
-            code_index += 1
-            if code_index < len(codes) and codes[code_index] == 6:
-                fields.append(
-                    ShaderVertexField(
-                        code=6,
-                        offset=offset,
-                        size=size,
-                        semantic_index=semantic_index,
-                        semantic_components=(2, 3),
-                    )
-                )
-                offset += size
-                code_index += 1
-            semantic_index += 1
-            continue
-        components = (
-            (0, 1, 2)
-            if code == 259
-            else (0, 1)
-            if code in {2, 258}
-            else (0,)
-            if code == 1797
-            else (0, 1, 2, 3)
-        )
-        fields.append(
-            ShaderVertexField(
-                code=code,
-                offset=offset,
-                size=size,
-                semantic_index=semantic_index,
-                semantic_components=components,
-            )
-        )
-        offset += size
-        semantic_index += 1
-        code_index += 1
-    if offset > stride:
+def _vertex_layout(raw: bytes) -> ShaderVertexLayout:
+    """Decode one 89-byte PC geometry record.
+
+    ``+0x10`` holds 16 elements of format, usage, byte offset, and stream.
+    ``+0x50`` is the element count, ``+0x51`` four stream ids, and ``+0x55``
+    four strides. Stream 0 is the mesh's own vertex buffer. Most records with
+    a second stream use it for the rows of a per-instance transform.
+    """
+    count = raw[80]
+    stream_ids = raw[81:85]
+    strides = raw[85:89]
+    if not 1 <= count <= 16:
         raise CorruptDataError(
-            "Shader vertex fields total "
-            f"{offset} bytes, exceeding the declared stride of {stride}"
+            f"Shader vertex layout has an invalid field count: {count}"
         )
+    elements = [tuple(raw[16 + i * 4 : 20 + i * 4]) for i in range(count)]
+    fields = []
+    semantic_index = 0
+    index = 0
+    while index < count:
+        # The linker packs half3 position + half1 sign, and two adjacent half2
+        # UVs, into one shader input.
+        codes = [
+            element[0] | element[1] << 8 for element in elements[index:index + 2]
+        ]
+        packed = 2 if codes in ([263, 1797], [6, 6]) else 1
+        first_component = 0
+        for (kind, _, offset, stream), code in zip(
+            elements[index:index + packed], codes
+        ):
+            if kind not in _VERTEX_FORMATS:
+                raise CorruptDataError(
+                    f"Unsupported shader vertex field code: {code}"
+                )
+            size, components = _VERTEX_FORMATS[kind]
+            if stream > 3 or stream_ids[stream] == _UNUSED_STREAM:
+                raise CorruptDataError(
+                    f"Shader vertex field uses undeclared stream {stream}"
+                )
+            if offset + size > strides[stream]:
+                raise CorruptDataError(
+                    f"Shader vertex field ends at byte {offset + size}, "
+                    f"exceeding the declared stride of {strides[stream]}"
+                )
+            fields.append(
+                ShaderVertexField(
+                    code=code,
+                    offset=offset,
+                    size=size,
+                    semantic_index=semantic_index,
+                    semantic_components=tuple(
+                        range(first_component, first_component + components)
+                    ),
+                    stream=stream,
+                )
+            )
+            first_component += components
+        semantic_index += 1
+        index += packed
     return ShaderVertexLayout(
-        reference=reference,
-        stride=stride,
-        layout_type=layout_type,
+        reference=raw[:16],
+        stride=strides[0],
+        layout_type=struct.unpack_from("<I", raw, 81)[0],
         fields=tuple(fields),
     )
 
@@ -516,7 +571,7 @@ def _block4(stream: io.BytesIO) -> list[_Block4Item]:
     for _ in range(_count(stream, "shader block-4 item count")):
         reference = read_exact(stream, 16, "shader block-4 reference")
         values = struct.unpack(
-            "<8i", read_exact(stream, 32, "shader block-4 item")
+            "<2I6i", read_exact(stream, 32, "shader block-4 item")
         )
         items.append(
             _Block4Item(
@@ -524,6 +579,10 @@ def _block4(stream: io.BytesIO) -> list[_Block4Item]:
                 vertex_shader_index=values[4],
                 pixel_shader_index=values[5],
                 parameter_group_index=values[7],
+                render_state=ShaderRenderState(
+                    flags=values[0],
+                    alpha_reference=values[1],
+                ),
             )
         )
     return items
@@ -560,29 +619,9 @@ def _block5(
     for _ in range(group2_count):
         raw = read_exact(stream, 89, "shader block-5 group-2 item")
         reference = raw[:16]
-        field_count = raw[80]
-        layout_type = struct.unpack_from("<I", raw, 81)[0]
-        stride = raw[85]
-        if field_count > 16:
-            raise CorruptDataError(
-                f"Shader vertex layout has too many fields: {field_count}"
-            )
-        codes = (
-            tuple(
-                struct.unpack_from("<H", raw, 16 + index * 4)[0]
-                for index in range(field_count)
-            )
-            if layout_type == 0xFFFFFF00
-            else ()
-        )
         if reference in layouts:
             raise CorruptDataError("Shader vertex-layout reference is duplicated")
-        layouts[reference] = _vertex_layout(
-            reference,
-            stride,
-            layout_type,
-            codes,
-        )
+        layouts[reference] = _vertex_layout(raw)
     return children, layouts
 
 
@@ -658,16 +697,25 @@ def _parse_pc_shader_database(
             for partition in selected_partitions
         )
 
+    def variant_layout(block4_index: int) -> ShaderVertexLayout | None:
+        if not 0 <= block4_index < len(block5_children):
+            return None
+        return layouts.get(block5_children[block4_index].layout_reference)
+
     variant_cache: dict[
-        int,
+        tuple[int, bool],
         tuple[
             ShaderVariant,
             dict[int, tuple[DxbcResourceBinding, ...]],
         ],
     ] = {}
 
-    def resolve_variant(block4_index: int):
-        cached = variant_cache.get(block4_index)
+    # Many variants share their programs. The caches end with this call.
+    execute = lru_cache(maxsize=None)(execute_shader)
+    trace_alpha = lru_cache(maxsize=None)(alpha_sources)
+
+    def resolve_variant(block4_index: int, trace_routes: bool):
+        cached = variant_cache.get((block4_index, trace_routes))
         if cached is not None:
             return cached
         if block4_index >= len(block4):
@@ -701,23 +749,14 @@ def _parse_pc_shader_database(
         if pixel_shader is not None:
             for resource in shader_resources(pixel_shader.data):
                 resources.setdefault(resource.index, []).append(resource)
-        child = (
-            block5_children[block4_index]
-            if block4_index < len(block5_children)
-            else None
-        )
-        layout = (
-            layouts.get(child.layout_reference)
-            if child is not None
-            else None
-        )
+        layout = variant_layout(block4_index)
         routes = ()
         route_error = None
         if (
             vertex_shader is not None
             and pixel_shader is not None
             and layout is not None
-            and layout.fields
+            and trace_routes
         ):
             try:
                 routes = tuple(
@@ -733,10 +772,20 @@ def _parse_pc_shader_database(
                         vertex_shader.data,
                         pixel_shader.data,
                         layout.uv_offset,
+                        execute,
                     )
                 )
             except CorruptDataError as exc:
                 route_error = str(exc)
+        state = item.render_state
+        coverage = ()
+        if pixel_shader is not None and (
+            state.alpha_test or state.transparent or state.decal
+        ):
+            try:
+                coverage = trace_alpha(pixel_shader.data)
+            except CorruptDataError as exc:
+                route_error = route_error or str(exc)
         resolved = (
             ShaderVariant(
                 table_index=block4_index,
@@ -746,13 +795,15 @@ def _parse_pc_shader_database(
                 layout=layout,
                 texture_routes=routes,
                 route_error=route_error,
+                render_state=state,
+                alpha_sources=coverage,
             ),
             {
                 index: tuple(values)
                 for index, values in resources.items()
             },
         )
-        variant_cache[block4_index] = resolved
+        variant_cache[block4_index, trace_routes] = resolved
         return resolved
 
     materials = []
@@ -772,13 +823,54 @@ def _parse_pc_shader_database(
         ] = {}
         texture_dimensions: dict[tuple[int, str], set[int]] = {}
         variants = []
-        for block4_index in block7.get(reference, ()):
+        programs = []
+        keep_programs = normalized_key.startswith(_PROGRAM_KEY_PREFIXES)
+        coverage = {}
+        block4_indices = block7.get(reference, ())
+        # Instanced variants route textures exactly like the plain variants of
+        # the same stride, so tracing them again would only cost time.
+        plain_strides = {
+            layout.stride
+            for index in block4_indices
+            if (layout := variant_layout(index)) is not None
+            and layout.stream_count == 1
+        }
+        for block4_index in block4_indices:
+            layout = variant_layout(block4_index)
             variant, shader_resources_by_index = resolve_variant(
-                block4_index
+                block4_index,
+                layout is not None
+                and (
+                    layout.stream_count == 1
+                    or layout.stride not in plain_strides
+                ),
             )
             variants.append(variant)
             parameter_group_index = variant.parameter_group_index
+            if (
+                keep_programs
+                and vertex_shaders
+                and pixel_shaders
+                and variant.vertex_shader_index >= 0
+                and variant.pixel_shader_index >= 0
+            ):
+                programs.append(
+                    ShaderProgram(
+                        vertex=vertex_shaders[
+                            variant.vertex_shader_index
+                        ].data,
+                        pixel=pixel_shaders[variant.pixel_shader_index].data,
+                        textures=parameter_groups[parameter_group_index],
+                        layout=layout,
+                    )
+                )
             for texture in parameter_groups[parameter_group_index]:
+                for register, component in variant.alpha_sources:
+                    if register == texture.slot:
+                        coverage.setdefault(
+                            (texture.path.casefold(), component),
+                            texture.path,
+                        )
                 identity = (texture.index, texture.path.casefold())
                 if identity not in texture_parameters:
                     textures.append(texture)
@@ -830,6 +922,11 @@ def _parse_pc_shader_database(
                     for texture in textures
                 ),
                 variants=tuple(variants),
+                alpha_sources=tuple(
+                    (path, component)
+                    for (_, component), path in sorted(coverage.items())
+                ),
+                programs=tuple(programs),
             )
         )
 
