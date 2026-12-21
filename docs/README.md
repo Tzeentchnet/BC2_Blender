@@ -42,6 +42,7 @@ The documents use these terms deliberately:
 | NumPy acceleration and native Blender image loading | [Import performance](import-performance.md) |
 | Import/export architecture, external writer evidence, and round-trip constraints | [Import and export design](import-export-design.md) |
 | Evidence, test coverage, and open questions | [Validation and unknowns](validation-and-unknowns.md) |
+| Candidate improvements and suggested order | [Improvement roadmap](roadmap.md) |
 
 ## Data path
 

@@ -124,6 +124,7 @@ Read the [complete limitations](docs/user-guide.md#current-limitations) and
 - [PC platform notes](docs/platforms/pc.md)
 - [Xbox 360 platform notes](docs/platforms/xbox-360.md)
 - [Validation evidence and open questions](docs/validation-and-unknowns.md)
+- [Improvement roadmap](docs/roadmap.md)
 
 ## Credits and legal
 
