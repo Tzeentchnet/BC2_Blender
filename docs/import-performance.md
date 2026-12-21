@@ -151,6 +151,9 @@ parser decodes each distinct program once per file. For `MP_001` this cut the
 parse from 8.3 s to 3.2 s with identical output, on one test machine. Assigning
 terrain layers takes about 3 s there, mostly spent creating shader nodes.
 
+Decoding object colors adds time. The `MP_007` import, save, and reopen test took
+30.6 s against 23.4 s before, one run each, side by side.
+
 ## Selective shader-database discovery
 
 **Implemented:** direct full-material imports persist the complete material-key

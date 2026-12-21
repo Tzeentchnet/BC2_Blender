@@ -39,7 +39,8 @@ source-driven Blender graphs. PC DX11 records additionally expose reflected
 resource names, dimensions, variants, and bounded UV-route analysis. This is
 not equivalent to recovering arbitrary shader arithmetic: the MedKit
 `plastic` surface below remains the only path whose complete detail-normal
-calculation has been reproduced exactly. Xbox compiled shader arithmetic is
+calculation has been reproduced exactly. Most PC object colors are decoded
+separately; see [PC object shader colors](#pc-object-shader-colors). Xbox compiled shader arithmetic is
 not interpreted.
 
 ## Import material modes
@@ -1089,6 +1090,9 @@ FXC disassembly of retail `MP_001` permutations established these patterns:
 | Layered props | `texture_Texture` object `OcRGB`, reflected `Layer*Detail*` textures, optional mask and normal atlases | detail colors are combined under object-map channel control; channel packing varies by permutation; object UV, repeated detail UV, and selector/atlas pairs are distinct |
 | Wire and razor-wire cutouts | `texture_Texture` bound to `Dt_WireFence_001` or `Dt_RazorWire` | both use byte-36 `UV1`; wire fence repeats it 15 times and razor wire repeats it 10 times before sampling and alpha testing |
 
+PC materials first try the [decoded shader color](#pc-object-shader-colors). The
+layered graph described here is the fallback for shaders that do not decode.
+
 The Blender layered graph reproduces the recoverable high-level relationship:
 it mixes reflected detail-color layers with OcRGB channels and multiplies by
 source occlusion. For the common stride-48 static declaration, `OcRGB` samples
@@ -1116,8 +1120,9 @@ byte-32 `UV2`, and its generic mask from `UV1` repeated 30 times. Routing the
 primary color through byte-24 `UVMap` selected the wrong atlas region and
 caused the reported black appearance.
 
-`Decal_Atlas_001` is explicitly classified as `DECAL` and retained as an
-unconnected source node until its atlas selectors and coordinates are decoded.
+In fallback graphs, `Decal_Atlas_001` is classified as `DECAL` and retained as an
+unconnected source node, because its atlas selectors and coordinates are unknown
+there. A decoded shader color samples it at the shader's own coordinates.
 It must not be promoted to primary color merely because no ordinary color
 binding exists. Sampling the complete atlas through a repeating detail UV
 produced the reported red/white striping on GasSilo and IND_Silo_Medium; their
@@ -1274,6 +1279,58 @@ import and cannot be turned back into the original shader.
 
 The same method rebuilds the PC sky from its own shader; see
 [Weather, sun, and sky](formats/weather.md#sky).
+
+## PC object shader colors
+
+**Implemented for PC.** Many object textures hold packed masks that the pixel
+shader blends into a color. The importer decodes that blend with the method used
+for terrain, in `object_surface` in
+[`shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py), and builds Base
+Color from the result. Such materials have `bc2_color_model` set to
+`decoded pixel shader`.
+
+How the color is recovered:
+
+- A program counts as lit when its vertex or pixel shader reads
+  `outdoorLightTopColor`. Among lit programs with the mesh's vertex stride, the
+  importer takes the fewest vertex streams, then the most textures, then the
+  shortest pixel program. This choice is **heuristic**. Among four maps, 54
+  material and stride groups had differently written programs, and all gave the
+  same color.
+- Lighting is neutral. Reflections and highlights are left out.
+- The surface is viewed straight on, at distance zero, so view-dependent tints
+  and distance fades are not reproduced.
+- Some shaders use the surface normal for color. `MP007_Stone` puts snow on faces
+  that point up. Blender's normal is used there, without the normal map.
+- World position is kept, for example for grime masks spread across the map.
+- Transparent shaders multiply the color by opacity, which is divided out again.
+- Textures use the sRGB flag stored in the game file.
+
+Vertex layout fields, **verified** on PC retail: the low byte of the field code is
+the data format and the high byte is the usage.
+
+| Usage | Meaning |
+|---:|---|
+| 1 | position |
+| 3 | bone weights |
+| 4 | normal |
+| 5 | tangent |
+| 6 | binormal |
+| 7 | binormal sign |
+
+`boneVectors` holds three matrix rows per bone. `boneMatrices` only selects which
+part is shown.
+
+A shader is rejected when it reads an unknown constant or vertex field, or when
+its color uses no texture, as with most glass. A mesh may also lack a UV field
+that the shader needs. The material then keeps its earlier approximate graph and
+the diagnostics list `object_shader_unsupported`. Counts are in
+[Validation and unknowns](validation-and-unknowns.md#pc-object-shader-colors).
+
+Characters, the vehicle surfaces with verified graphs, and all Xbox 360 and
+BF1943 materials do not use this path. Only the color is decoded this way;
+normals and opacity still follow the rules above. This is a preview of unlit
+color, **not** an exporter-safe material.
 
 ## Material-map terrain fallback
 

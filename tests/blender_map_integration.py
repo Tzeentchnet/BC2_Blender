@@ -666,12 +666,13 @@ PC_LEVELS = {
         "diagnostics": {
             "missing_shader_reference": 1,
             "non_visual_reference": 3,
+            "object_shader_unsupported": 21,
             "shader_alpha_unresolved": 5,
             "shader_uv_route_unavailable": 10,
             "shader_uv_transform_unsupported": 158,
         },
         "heightfields": 1,
-        "images": 194,
+        "images": 211,
         "mesh_variants": 174,
         "meshes_with_hidden_parts": 20,
         "meshes_with_stored_normals": 174,
@@ -700,12 +701,13 @@ PC_LEVELS = {
         },
         "diagnostics": {
             "non_visual_reference": 2,
+            "object_shader_unsupported": 23,
             "shader_alpha_unresolved": 8,
             "shader_uv_route_unavailable": 4,
             "shader_uv_transform_unsupported": 185,
         },
         "heightfields": 13,
-        "images": 195,
+        "images": 206,
         "mesh_variants": 187,
         "meshes_with_hidden_parts": 30,
         "meshes_with_stored_normals": 187,
@@ -735,12 +737,13 @@ PC_LEVELS = {
         },
         "diagnostics": {
             "non_visual_reference": 27,
+            "object_shader_unsupported": 19,
             "shader_alpha_unresolved": 18,
             "shader_uv_route_unavailable": 5,
             "shader_uv_transform_unsupported": 173,
         },
         "heightfields": 37,
-        "images": 205,
+        "images": 212,
         "mesh_variants": 223,
         "meshes_with_hidden_parts": 30,
         "meshes_with_stored_normals": 223,
@@ -1042,6 +1045,7 @@ def _validate_saved_scene(root_name, expected):
     )
     unexpected_codes = set(diagnostic_counts) - {
         "non_visual_reference",
+        "object_shader_unsupported",
         "shader_alpha_unresolved",
         "shader_uv_route_unavailable",
         "shader_uv_transform_unsupported",
@@ -1053,6 +1057,7 @@ def _validate_saved_scene(root_name, expected):
     if expected["level"] == "MP_001":
         expected_diagnostics = {
             "non_visual_reference": 10,
+            "object_shader_unsupported": 29,
             "shader_alpha_unresolved": 8,
             "shader_uv_route_unavailable": 3,
             "shader_uv_transform_unsupported": 176,
@@ -1237,6 +1242,15 @@ def _validate_saved_scene(root_name, expected):
         )
         for material in resolved_materials
     )
+    decoded_colors = sum(
+        material.get("bc2_color_model") == "decoded pixel shader"
+        for material in resolved_materials
+    )
+    if expected["level"] == "MP_001" and decoded_colors < 380:
+        raise AssertionError(
+            "Expected at least 380 colors decoded from pixel shaders, got "
+            f"{decoded_colors}"
+        )
     if expected["level"] == "MP_001" and base_color_graphs < 395:
         raise AssertionError(
             "Expected at least 395 resolved Base Color graphs, got "
@@ -1325,7 +1339,7 @@ def _validate_saved_scene(root_name, expected):
             if slot_decals and not slot.material.get(
                 "bc2_color_model",
                 "",
-            ).startswith("OcRGB-controlled"):
+            ).startswith(("OcRGB-controlled", "decoded pixel shader")):
                 raise AssertionError(
                     f"Placement {enumeration} samples its decal atlas "
                     "as primary color"

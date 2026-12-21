@@ -324,7 +324,9 @@ saved/reopened scene validation of `MP_001`, `MP_005`, `MP_007`, and `SP_04`.
 
 Mesh materials use exact database keys and retain every recovered binding as
 metadata. DXBC `RDEF` reflection preserves the pixel-shader parameter name for
-each texture slot. The importer uses those names together with source texture
+each texture slot. For most PC objects, Base Color is rebuilt from the game's own
+pixel shader; `bc2_color_model` then reads `decoded pixel shader`. Otherwise the
+importer uses the parameter names together with source texture
 families to construct primary-color, layered detail/OcRGB, occlusion, cutout,
 and normal graphs. The shader-validated `Nm_General_001` detail normal uses the
 game's alpha/green DXT5nm decode, 8x UV repeat, and
@@ -340,7 +342,7 @@ selected source shaders, while never exposing a verified composite part
 selector. Material nodes route by physical byte offset, so resources such as
 Ship System can use byte 40/44 without asset-specific code. A sole non-atlas
 decal binding can provide Base Color when no color/detail binding exists;
-shared decal atlases remain unconnected.
+shared decal atlases are used only where the shader color is decoded.
 Placement matrices are reconstructed from the source column-major transform
 without the former X/Z reflection, so signs and other readable texture
 content are no longer mirrored. Sparse shader-set overrides are merged over
@@ -548,18 +550,21 @@ scoped derivatives and may likewise be deleted when Blender is closed.
 - The PC resolver, LOD0 MeshData, assigned materials, texture references, and
   terrain material maps pass a structural audit across all 33 discovered
   map pairs. Full Blender scene construction and save/reopen validation cover
-  `MP_001`, `MP_005`, `MP_007`, and `SP_04`. Some
-  placed rocks and fences still show bright green, cyan, or red, because
-  their textures hold packed layer data. All five verified BF1943 graphs resolve, and Coral Sea
+  `MP_001`, `MP_005`, `MP_007`, and `SP_04`. All five verified BF1943 graphs resolve, and Coral Sea
   plus Iwo Jima pass full-material Blender save/reopen checks. Their
   version-117 Xbox databases provide source material keys and texture
   bindings. The Coral Sea carrier's base/palette/AO routes are verified from
   its linked layout and compiled programs; complete Xenos arithmetic and
   general physical UV routing remain unsupported. Xbox BC2 whole-map assembly
   remains unverified and disabled.
-- Representative map color, alpha, normal, OcRGB, and detail bindings are
-  reflected and connected, but general shader constants, exact UV sources,
-  swizzles, blend arithmetic, and every permutation are not decoded.
+- Most PC object materials take their color from the game's own pixel shader,
+  without lighting, reflections, or highlights. Glass, some foliage and bark,
+  and burning wrecks do not decode and keep an approximate color. They are
+  listed in the diagnostics as `object_shader_unsupported`. Decoded colors have
+  not been compared with in-game images.
+- Characters, the vehicle surfaces with verified graphs, and all Xbox 360 and
+  BF1943 materials do not use decoded colors. Their general shader constants,
+  exact UV sources, swizzles, and blend arithmetic are not decoded.
   Unresolved bindings and subset matches are retained in diagnostics rather
   than silently guessed.
 - Console texture formats outside the listed formats are rejected explicitly.

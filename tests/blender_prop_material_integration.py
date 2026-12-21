@@ -53,9 +53,10 @@ SAMPLES = (
             "Metal_NoSoot",
             "TnTShader12",
         },
-        "images": 8,
+        "images": 9,
         "shader_archive": "levels/sp_02/",
         "diagnostics": {
+            "object_shader_unsupported": 4,
             "shader_alpha_unresolved": 1,
             "shader_uv_route_unavailable": 3,
         },
@@ -115,7 +116,7 @@ SAMPLES = (
         "assigned_surfaces": {"plastic"},
         "images": 2,
         "shader_archive": "levels/mp_001/",
-        "diagnostics": {},
+        "diagnostics": {"object_shader_unsupported": 1},
     },
     {
         "name": "barn_door",
@@ -129,7 +130,7 @@ SAMPLES = (
         "triangles": 206,
         "source_surfaces": 2,
         "assigned_surfaces": {"Wood_Planks", "Metal"},
-        "images": 9,
+        "images": 10,
         "shader_archive": "levels/mp_003/",
         "diagnostics": {},
     },
@@ -147,7 +148,7 @@ SAMPLES = (
         "assigned_surfaces": {"BarbWire1"},
         "images": 0,
         "shader_archive": "levels/sp_02/",
-        "diagnostics": {},
+        "diagnostics": {"object_shader_unsupported": 1},
     },
     {
         "name": "acacia_tree",
@@ -163,7 +164,10 @@ SAMPLES = (
         "assigned_surfaces": {"Bark", "Cut", "Leaves"},
         "images": 6,
         "shader_archive": "levels/sp_006/",
-        "diagnostics": {"shader_uv_transform_unsupported": 5},
+        "diagnostics": {
+            "object_shader_unsupported": 2,
+            "shader_uv_transform_unsupported": 5,
+        },
     },
 )
 

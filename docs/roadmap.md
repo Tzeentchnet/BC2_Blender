@@ -18,12 +18,16 @@ alone and must be verified here before the docs call it **verified**.
 - **Fog and exposure:** draw the PC fog and offer the game's exposure limits.
   The fog values are already read. Compare the result with in-game images.
 - **Xbox weather:** check whether BF1943 maps use the same weather resources.
-- **Packed object textures:** some rocks, fences, and backdrops show green, cyan,
-  red, or black. Decoding their shaders the way terrain shaders are decoded
-  should fix them.
+- **Remaining object shaders:** PC object colors are decoded, but some foliage,
+  bark, glass, and burning wrecks still use the older approximation. They read
+  runtime constants or vertex fields the importer does not decode.
+- **Object colors against the game:** compare decoded rocks, fences, and
+  buildings with in-game images.
+- **Import time:** decoding object colors slowed the `MP_007` test by about 30%.
 - **Terrain tile gaps:** join outer terrain tiles, which stop one sample short
   of their bounds.
-- **Texture color spaces:** use the PC sRGB flag for object materials too.
+- **Texture color spaces:** use the PC sRGB flag for object materials whose
+  shader is not decoded. Decoded ones already use it.
 - **`SP_01` cliff grass:** one terrain shader reads an unknown constant.
 - **Xbox normals:** PC normals are decoded, but Xbox 360 and BF1943 layouts
   need their own evidence.

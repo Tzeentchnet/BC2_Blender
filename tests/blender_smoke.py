@@ -559,6 +559,7 @@ def _test_import_policies(context):
         {},
         diagnostics,
         False,
+        settings=None,
     )
     if (
         material.get("bc2_material_status")
@@ -1268,6 +1269,12 @@ def _test_expression_nodes():
             node("slope", 2),
             graph.equal(node("floor", x), constant(1.0)),
         ),
+        # Object shaders: the mesh is moved before this one is drawn.
+        (
+            graph.mul(x, constant(0.1)),
+            node("normal", 2),
+            node("mesh_uv", 28, 1),
+        ),
     )
     scene = bpy.data.scenes.new("Expression test")
     scene.render.engine = "CYCLES"
@@ -1294,9 +1301,13 @@ def _test_expression_nodes():
         [],
         [(0, 1, 2, 3)],
     )
-    scene.collection.objects.link(
-        bpy.data.objects.new("Expression test", mesh)
+    # The second UV map holds a tenth of Frostbite Z, stored upside down.
+    mesh.uv_layers.new(name="UVMap")
+    mesh.uv_layers.new(name="UV1").data.foreach_set(
+        "uv", [value for pz in (-1, 5, 5, -1) for value in (0, 1 - pz * 0.1)]
     )
+    test_object = bpy.data.objects.new("Expression test", mesh)
+    scene.collection.objects.link(test_object)
     image = bpy.data.images.new("Expression test", 4, 4, alpha=True)
     image.colorspace_settings.name = "Non-Color"
     image.alpha_mode = "CHANNEL_PACKED"
@@ -1329,6 +1340,9 @@ def _test_expression_nodes():
             material.node_tree.links.new(
                 emission.outputs[0], target.inputs["Surface"]
             )
+            moved = index == len(surfaces) - 1
+            if moved:
+                test_object.location.x = 0.5
             builder = ExpressionNodes(
                 material.node_tree,
                 ShaderSurface(color, graph.one, graph),
@@ -1336,6 +1350,9 @@ def _test_expression_nodes():
                 mask_image=(image, masks),
                 axis_conversion=True,
                 unit_scale=1.0,
+                uv_flipped=moved,
+                mesh_uv_maps={28: "UV1"},
+                world_space=moved,
             )
             builder.connect(builder.color_socket(), emission.inputs["Color"])
             scene.render.filepath = str(Path(temporary) / f"{index}.exr")
@@ -1354,6 +1371,10 @@ def _test_expression_nodes():
                             return position[args[0]]
                         if op == "camera":
                             return 20.0
+                        if op == "normal":
+                            return (-0.5, 1, 0.25)[args[0]] / 1.3125**0.5
+                        if op == "mesh_uv":
+                            return pz * 0.1
                         if op == "slope":
                             return (0.5, None, -0.25)[args[0]]
                         if op == "mask":
@@ -2552,6 +2573,7 @@ def _test_shader_driven_vehicle_routes():
         {},
         [],
         False,
+        settings=None,
         vertex_stride=48,
         uv_offsets=(24, 28),
     )
@@ -2564,6 +2586,7 @@ def _test_shader_driven_vehicle_routes():
         {},
         [],
         False,
+        settings=None,
         vertex_stride=48,
         uv_offsets=(28, 24),
     )

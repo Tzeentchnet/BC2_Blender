@@ -86,7 +86,9 @@ from .core.shadergraph import (
     SKY_PANORAMA,
     SKY_PANORAMA_ALPHA,
     decal_surface,
+    is_lit_object_program,
     is_lit_program,
+    object_surface,
     sky_surface,
     terrain_surface,
 )
@@ -5793,6 +5795,107 @@ def _shader_lookup_terms(
     )
 
 
+def _decoded_color_output(
+    repository,
+    material,
+    shader_material,
+    render_state,
+    preferred_archives,
+    image_cache,
+    diagnostics,
+    settings,
+    texture_nodes,
+    vertex_stride: int | None,
+    uv_offsets: tuple[int, ...],
+):
+    """Build the color of an object from its PC pixel shader.
+
+    Returns None when there is no program or it cannot be followed.
+    """
+    # Point-light variants have longer programs and the same color.
+    programs = sorted(
+        (
+            program
+            for program in shader_material.programs
+            if program.layout is not None
+            and program.layout.stride == vertex_stride
+            and is_lit_object_program(program.vertex, program.pixel)
+        ),
+        key=lambda program: (
+            program.layout.stream_count,
+            -len(program.textures),
+            len(program.pixel),
+        ),
+    )
+    if not programs:
+        return None
+
+    def report(code: str, reference: str, message: str):
+        diagnostics.append(
+            {"code": code, "reference": reference, "message": message}
+        )
+
+    program = programs[0]
+    try:
+        surface = object_surface(
+            program.vertex,
+            program.pixel,
+            program.layout,
+            transparent=render_state is not None and render_state.transparent,
+        )
+        expressions = surface.expressions()
+        uv_maps = {}
+        for expression in expressions:
+            if expression.op != "mesh_uv":
+                continue
+            offset = expression.args[0]
+            uv_maps[offset] = _uv_map_for_offset(uv_offsets, offset)
+            if uv_maps[offset] is None:
+                raise CorruptDataError(
+                    f"Shader reads vertex byte {offset}, which is not "
+                    "decoded on this mesh subset"
+                )
+        paths = {texture.slot: texture.path for texture in program.textures}
+        images = {}
+        for slot in sorted(
+            {item.args[0] for item in expressions if item.op == "texture"}
+        ):
+            if slot not in paths:
+                raise CorruptDataError(f"Shader reads unbound texture t{slot}")
+            image = _source_value_image(
+                repository,
+                paths[slot],
+                preferred_archives,
+                image_cache,
+                report,
+                "object",
+            )
+            if image is None:
+                raise CorruptDataError(f"Texture t{slot} is not available")
+            images[slot] = image
+    except CorruptDataError as exc:
+        report("object_shader_unsupported", shader_material.key, str(exc))
+        return None
+    # Do not keep a second copy of these images with a guessed color space.
+    images_by_path = {
+        paths[slot].casefold(): image for slot, image in images.items()
+    }
+    for binding, role, node in texture_nodes:
+        if role != "NORMAL":
+            node.image = images_by_path.get(binding.path.casefold(), node.image)
+    builder = ExpressionNodes(
+        material.node_tree,
+        surface,
+        images=images,
+        axis_conversion=settings.axis_conversion,
+        unit_scale=settings.unit_scale,
+        uv_flipped=settings.flip_v,
+        mesh_uv_maps=uv_maps,
+        world_space=True,
+    )
+    return builder.color_socket()
+
+
 def _surface_material(
     repository,
     surface: SurfaceShader,
@@ -5803,6 +5906,7 @@ def _surface_material(
     diagnostics: list[dict[str, str]],
     import_textures: bool,
     *,
+    settings,
     vertex_stride: int | None = None,
     uv_offsets: tuple[int, ...] = (),
 ):
@@ -6224,12 +6328,30 @@ def _surface_material(
     ):
         return material
 
-    color_output, color_node, color_model = _layered_color_output(
-        nodes,
-        links,
+    color_node = None
+    color_output = _decoded_color_output(
+        repository,
+        material,
+        shader_material,
+        render_state,
+        preferred_archives,
+        image_cache,
+        diagnostics,
+        settings,
         texture_nodes,
-        surface,
+        vertex_stride,
+        uv_offsets,
     )
+    decoded = color_output is not None
+    if decoded:
+        color_model = "decoded pixel shader"
+    else:
+        color_output, color_node, color_model = _layered_color_output(
+            nodes,
+            links,
+            texture_nodes,
+            surface,
+        )
     material["bc2_color_model"] = color_model
     if color_output is not None:
         links.new(color_output, shader.inputs["Base Color"])
@@ -6678,6 +6800,7 @@ def _resolve_mesh_subset_materials(
                 material_context.image_cache,
                 material_context.diagnostics,
                 material_context.import_textures,
+                settings=settings,
                 vertex_stride=subset.vertex_stride,
                 uv_offsets=subset.uv_offsets,
             )
@@ -8010,6 +8133,7 @@ def _create_level_scene(
                     image_cache,
                     diagnostics,
                     load_source_textures,
+                    settings=settings,
                     vertex_stride=subset.vertex_stride,
                     uv_offsets=subset.uv_offsets,
                 )

@@ -6,9 +6,15 @@ import struct
 import unittest
 
 from bc2_frostbite_importer.core.errors import CorruptDataError
+from bc2_frostbite_importer.core.shaderdb import (
+    ShaderVertexField,
+    ShaderVertexLayout,
+)
 from bc2_frostbite_importer.core.shadergraph import (
     decal_surface,
+    is_lit_object_program,
     is_lit_program,
+    object_surface,
     terrain_surface,
 )
 from bc2_frostbite_importer.core.texture import (
@@ -267,6 +273,8 @@ def program(instructions, *, inputs, outputs=(), resources=None) -> bytes:
 ADD, AND, DP3, ELSE, ENDIF, IF = 0, 1, 16, 18, 21, 31
 ITOF, LT, MAD, MOV, MUL, RET, SAMPLE = 43, 49, 50, 54, 56, 62, 69
 IF_NONZERO = IF | 1 << 18
+IEQ, SWAPC = 32, 142
+DISCARD_NONZERO = 13 | 1 << 18
 
 
 def op(opcode, *operands, saturate=False):
@@ -424,6 +432,134 @@ class TerrainShaderTests(unittest.TestCase):
             repr(surface.color[1]), "select(lt(0.25, mask(1)), 1, 0)"
         )
         self.assertIs(surface.color[0], surface.color[2])
+
+
+class ObjectShaderTests(unittest.TestCase):
+    LAYOUT = ShaderVertexLayout(
+        b"",
+        32,
+        0,
+        (
+            ShaderVertexField(263, 0, 6, 0, (0, 1, 2)),
+            ShaderVertexField(1032, 8, 8, 1, (0, 1, 2, 3)),
+            ShaderVertexField(6, 24, 4, 2, (0, 1)),
+            ShaderVertexField(6, 28, 4, 2, (2, 3)),
+            ShaderVertexField(4, 32, 16, 3, (0, 1, 2, 3)),
+        ),
+    )
+    VERTEX = program(
+        [
+            *(op(MOV, output(index + 1, 0xF), source(index))
+              for index in range(4)),
+            op(RET),
+        ],
+        inputs=((0, 0), (1, 1), (2, 2), (3, 3)),
+        outputs=((0, 1), (1, 2), (2, 3), (3, 4)),
+    )
+
+    def pixel(self, *instructions):
+        return program(
+            [*instructions, op(RET)],
+            inputs=((0, 1), (1, 2), (2, 3), (3, 4)),
+            resources=rdef(
+                {"texture_A": 1, "texture_B": 2},
+                {"outdoorLightTopColor": (0, 1), "cameraPos": (1, 1)},
+            ),
+        )
+
+    def color(self, pixel, transparent=False):
+        surface = object_surface(
+            self.VERTEX, pixel, self.LAYOUT, transparent=transparent
+        )
+        return [repr(channel) for channel in surface.color]
+
+    def test_recovers_masked_layers_without_view_or_opacity(self):
+        pixel = self.pixel(
+            # A at the second UV pair, B projected from above.
+            sample(temp(1, 0xF), source(3, (2, 3, 3, 3)), 1),
+            op(MUL, temp(0, 0x3), source(1, (0, 2, 2, 2)),
+               _dxbc_immediate(0.5, 0.5)),
+            sample(temp(2, 0xF), temp(0), 2),
+            op(MUL, temp(3, 0x7), temp(1, swizzle=(2,) * 4), temp(2)),
+            op(MUL, temp(3, 0x7), temp(3), buffer(0)),
+            # The usual alpha test: discard when not (0.5 < alpha).
+            op(LT, temp(4, 0x1), _dxbc_immediate(0.5),
+               temp(1, swizzle=(3,) * 4)),
+            op(IEQ, temp(4, 0x1), temp(4), _dxbc_immediate(0.0)),
+            op(DISCARD_NONZERO, temp(4, swizzle=(0,) * 4)),
+            # Darken by the angle between view and normal.
+            op(ADD, temp(5, 0x7), source(1, modifier=1), buffer(1)),
+            op(DP3, temp(5, 0x1), temp(5), source(2)),
+            op(MUL, temp(3, 0x7), temp(3), temp(5, swizzle=(0,) * 4)),
+            op(MUL, output(0, 0x7), temp(3), temp(1, swizzle=(3,) * 4)),
+            op(MOV, output(0, 0x8), temp(1)),
+        )
+        self.assertTrue(is_lit_object_program(self.VERTEX, pixel))
+        self.assertFalse(is_lit_object_program(self.VERTEX, self.VERTEX))
+        mask = "texture(1, 2, mesh_uv(28, 0), mesh_uv(28, 1))"
+        alpha = "texture(1, 3, mesh_uv(28, 0), mesh_uv(28, 1))"
+        layers = [
+            f"mul({mask}, texture(2, {channel}, mul(position(0), 0.5), "
+            "mul(position(2), 0.5)))"
+            for channel in range(3)
+        ]
+        self.assertEqual(
+            self.color(pixel), [f"mul({layer}, {alpha})" for layer in layers]
+        )
+        self.assertEqual(self.color(pixel, transparent=True), layers)
+
+    def test_keeps_a_normal_that_chooses_the_layer(self):
+        pixel = self.pixel(
+            sample(temp(1, 0x7), source(3), 1),
+            sample(temp(2, 0x7), source(3), 2),
+            op(LT, temp(3, 0x1), _dxbc_immediate(0.5), source(2, (1,) * 4)),
+            op(SWAPC, temp(4, 0x7), temp(5, 0x7), temp(3, swizzle=(0,) * 4),
+               temp(1), temp(2)),
+            op(MOV, output(0, 0x7), temp(4)),
+        )
+        uv = "mesh_uv(24, 0), mesh_uv(24, 1)"
+        self.assertEqual(
+            self.color(pixel)[0],
+            "select(lt(0.5, normal(1)), "
+            f"texture(2, 0, {uv}), texture(1, 0, {uv}))",
+        )
+
+    def test_places_shown_parts_with_identity_bones(self):
+        vertex = program(
+            [
+                op(LT, temp(0, 0x1), _dxbc_immediate(0.0), buffer(3)),
+                op(IF_NONZERO, temp(0, swizzle=(0,) * 4)),
+                *(op(DP3, output(1, 1 << row), source(0), buffer(row))
+                  for row in range(3)),
+                *(op(MOV, output(index + 1, 0xF), source(index))
+                  for index in range(1, 4)),
+                op(ENDIF),
+                op(RET),
+            ],
+            inputs=((0, 0), (1, 1), (2, 2), (3, 3)),
+            outputs=((0, 1), (1, 2), (2, 3), (3, 4)),
+            resources=rdef({}, {"boneVectors": (0, 3), "boneMatrices": (3, 1)}),
+        )
+        surface = object_surface(
+            vertex,
+            self.pixel(
+                sample(output(0, 0x7), source(1, (0, 2, 2, 2)), 1)
+            ),
+            self.LAYOUT,
+            transparent=False,
+        )
+        self.assertEqual(
+            repr(surface.color[0]), "texture(1, 0, position(0), position(2))"
+        )
+
+    def test_rejects_unread_fields_and_missing_textures(self):
+        for value, message in (
+            (source(4), "unknown value"),
+            (_dxbc_immediate(0, 0, 0, 0), "no texture"),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(CorruptDataError, message):
+                    self.color(self.pixel(op(MOV, output(0, 0x7), value)))
 
 
 class TextureFlagTests(unittest.TestCase):

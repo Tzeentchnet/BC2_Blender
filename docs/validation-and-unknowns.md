@@ -244,9 +244,9 @@ reopen against the counts recorded in `tests/blender_map_integration.py`:
 
 | Map | Placements | Mesh variants | Triangles | Heightfields | Images |
 |---|---:|---:|---:|---:|---:|
-| `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 183 |
-| `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 181 |
-| `SP_04` (snow, single-player) | 4,547 | 223 | 202,716 | 37 | 191 |
+| `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 211 |
+| `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 206 |
+| `SP_04` (snow, single-player) | 4,547 | 223 | 202,716 | 37 | 212 |
 
 Triangles count each mesh variant once. All mesh variants have custom normals
 after reopening.
@@ -254,9 +254,38 @@ after reopening.
 Overview renders were inspected but **not** compared with the game. They led to
 two fixes: stretched placements caused by
 [misread transform floats](formats/terrain-and-dbx.md#numeric-values-in-float-fields),
-and `_Occ_RGB` masks shown as color. Some terrain colors are still wrong. On
-`MP_007`, for example, rock areas appear bright green because
-`MP007_CliffFace_C` holds packed channels rather than a plain color.
+and `_Occ_RGB` masks shown as color. They also showed bright green rocks and
+tinted fences, because textures such as `MP007_CliffFace_C` hold packed channels
+that the game blends in its pixel shader. The importer now decodes those shaders.
+
+### PC object shader colors
+
+**Verified (PC retail):** decoding every material in the 33 map databases gave:
+
+| Result | Materials |
+|---|---:|
+| Color decoded | 14,836 |
+| Rejected: reads a vertex field that is not decoded | 432 |
+| Rejected: no texture in the color | 238 |
+| Rejected: reads a runtime constant | 223 |
+| No lit program | 531 |
+| **Total** | **16,260** |
+
+This counts materials that decode, not colors checked against the game. In
+Blender, import, save, and reopen pass on four maps. "Not decoded" counts the
+`object_shader_unsupported` diagnostics:
+
+| Map | Decoded color materials | Not decoded |
+|---|---:|---:|
+| `MP_001` | 385 | 29 |
+| `MP_005` | 306 | 21 |
+| `MP_007` | 357 | 23 |
+| `SP_04` | 411 | 19 |
+
+Renders of the four maps before and after show the green rocks, lilac fences,
+and yellow panels gone. They were **not** compared with in-game images. The
+distant `Vista_Fire` card on `MP_001` is still opaque, now white instead of
+green, because its opacity is not resolved.
 
 ### PC `MP_001` complete-map foundation
 
@@ -692,7 +721,7 @@ python -m compileall -q bc2_frostbite_importer
 python -m unittest discover -s tests -v
 ```
 
-The 2026-12-21 run of both commands succeeded; `unittest` reported 96 passing
+The 2026-12-21 run of both commands succeeded; `unittest` reported 128 passing
 tests.
 
 Current tests cover:

@@ -55,8 +55,14 @@ class ExpressionNodes:
         unit_scale: float,
         uv_flipped: bool = False,
         uv_map: str = "UVMap",
+        mesh_uv_maps: dict[int, str] | None = None,
         vertex_attribute: str = "",
+        world_space: bool = False,
     ):
+        """``mesh_uv_maps`` names the UV map of each vertex byte offset.
+
+        ``world_space`` is for objects that are not placed at the origin.
+        """
         self.nodes = node_tree.nodes
         self.links = node_tree.links
         self.surface = surface
@@ -67,7 +73,9 @@ class ExpressionNodes:
         self.unit_scale = unit_scale
         self.uv_flipped = uv_flipped
         self.uv_map = uv_map
+        self.mesh_uv_maps = mesh_uv_maps or {}
         self.vertex_attribute = vertex_attribute
+        self.world_space = world_space
         self._scalars: dict[Expression, object] = {}
         self._vectors: dict[tuple, object] = {}
         self._shared: dict[object, object] = {}
@@ -151,6 +159,29 @@ class ExpressionNodes:
             self._shared["coordinates"] = node
         return node
 
+    def _geometry(self):
+        node = self._shared.get("geometry")
+        if node is None:
+            node = self._node("ShaderNodeNewGeometry")
+            self._shared["geometry"] = node
+        return node
+
+    def _position(self):
+        if self.world_space:
+            return self._geometry().outputs["Position"]
+        return self._coordinates().outputs["Object"]
+
+    def _uv(self, key, uv_map: str, component: int):
+        def uv_output():
+            node = self._node("ShaderNodeUVMap")
+            node.uv_map = uv_map
+            return node.outputs["UV"]
+
+        value = self._components(key, uv_output)[component]
+        if component == 1 and self.uv_flipped:
+            return self._math("SUBTRACT", 1.0, value)
+        return value
+
     def _camera(self):
         geometry = self._node("ShaderNodeNewGeometry")
         distance = self._node("ShaderNodeCameraData").outputs["View Distance"]
@@ -168,9 +199,7 @@ class ExpressionNodes:
         op, args = expression.op, expression.args
         if op == "position":
             value, sign = self._source_axis(
-                self._components(
-                    "position", lambda: self._coordinates().outputs["Object"]
-                ),
+                self._components("position", self._position),
                 args[0],
             )
             scale = sign / self.unit_scale
@@ -194,6 +223,17 @@ class ExpressionNodes:
                 self._components("camera", self._camera), args[0]
             )
             return self._math("MULTIPLY", value, sign / self.unit_scale)
+        if op == "normal":
+            value, sign = self._source_axis(
+                self._components(
+                    "world normal",
+                    lambda: self._geometry().outputs["Normal"],
+                ),
+                args[0],
+            )
+            return value if sign == 1.0 else self._math(
+                "MULTIPLY", value, sign
+            )
         if op == "slope":
             normal = self._components(
                 "normal", lambda: self._coordinates().outputs["Normal"]
@@ -206,15 +246,11 @@ class ExpressionNodes:
                 self._math("MAXIMUM", rise, 0.01),
             )
         if op == "uv":
-            def uv_output():
-                node = self._node("ShaderNodeUVMap")
-                node.uv_map = self.uv_map
-                return node.outputs["UV"]
-
-            value = self._components("uv", uv_output)[args[0]]
-            if args[0] == 1 and self.uv_flipped:
-                return self._math("SUBTRACT", 1.0, value)
-            return value
+            return self._uv("uv", self.uv_map, args[0])
+        if op == "mesh_uv":
+            return self._uv(
+                ("mesh uv", args[0]), self.mesh_uv_maps[args[0]], args[1]
+            )
         if op == "vertex":
             node = self._shared.get("vertex")
             if node is None:
@@ -265,7 +301,7 @@ class ExpressionNodes:
             if image is not None:
                 node = self._image_node(image, u, v)
                 node.label = f"t{register} {image.name}"
-                node["bc2_binding_index"] = register
+                node["bc2_shader_register"] = register
             self._shared[key] = node
         return self._shared[key]
 

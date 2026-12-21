@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Turn compiled terrain and sky shaders into the expressions behind them.
+"""Turn compiled PC shaders into the expressions behind them.
 
-How terrain layers, terrain decals, and the sky blend exists only in the PC
-DXBC programs. For terrain, lighting, shadows, and runtime masks are replaced
-with neutral constants, so what is left is the unlit surface color.
+How terrain layers, terrain decals, object textures, and the sky blend exists
+only in the PC DXBC programs. Except for the sky, lighting, shadows, and
+runtime masks are replaced with neutral constants, so what is left is the
+unlit surface color.
 """
 
 from __future__ import annotations
@@ -18,8 +19,11 @@ from . import dxbc
 from .errors import CorruptDataError
 
 _AND = 1
+_DISCARD = 13
 _EQ = 24
 _GE = 29
+_IEQ = 32
+_IMUL = 38
 _LD = 45
 _LT = 49
 _NE = 57
@@ -27,6 +31,7 @@ _RET = 62
 _SINCOS = 77
 _GATHER4_C = 126
 _GATHER4_PO_C = 128
+_SWAPC = 142
 _TEXTURE_OPCODES = {
     dxbc._OPCODE_SAMPLE,
     dxbc._OPCODE_SAMPLE_L,
@@ -41,6 +46,7 @@ _SHADOW_OPCODES = {
     _GATHER4_PO_C,
 }
 _OPERAND_CONSTANT_BUFFER = 8
+_OPERAND_NULL = 13
 
 
 class Expression:
@@ -108,8 +114,13 @@ class ExpressionGraph:
             return self.add(
                 a.args[0], self.constant(a.args[1].value + b.value)
             )
-        if b.value is None and a is self.negate(b):
-            return self.zero
+        if b.value is None:
+            if a is self.negate(b):
+                return self.zero
+            # (x + y) - x, in either order.
+            for total, other in ((a, b), (b, a)):
+                if total.op == "add" and total.args[0] is self.negate(other):
+                    return total.args[1]
         return self.node("add", a, b)
 
     def mul(self, a: Expression, b: Expression) -> Expression:
@@ -274,7 +285,9 @@ def _run(
     ``input_value(semantic index, component)`` supplies interpolators or
     vertex fields, ``constant_value(name, element, component)`` shader
     constants, and ``sample_value(name, register, component, u, v)`` texture
-    reads. Shadow lookups count as fully lit.
+    reads. Shadow lookups count as fully lit, and faces as seen from the
+    front. A constant read through a vertex index reports its fixed part.
+    Discarded pixels keep their color, because opacity is handled apart.
     """
     variables = _variables(data)
     names = {
@@ -285,6 +298,11 @@ def _run(
         parameter.register: parameter.semantic_index
         for parameter in dxbc._signature(data, b"ISGN")
         if parameter.semantic.casefold() == "texcoord"
+    }
+    front_face = {
+        parameter.register
+        for parameter in dxbc._signature(data, b"ISGN")
+        if parameter.semantic.casefold() == "sv_isfrontface"
     }
     state: dict[tuple[int, int, int], Expression] = {}
     branches = []
@@ -297,12 +315,15 @@ def _run(
             result = graph.constant(value)
         elif kind == dxbc._OPERAND_INPUT:
             semantic = semantics.get(operand.register)
-            # The pixel position has no texture-coordinate semantic.
-            result = (
-                graph.node("unknown", "input", operand.register, component)
-                if semantic is None
-                else input_value(semantic, component)
-            )
+            if semantic is not None:
+                result = input_value(semantic, component)
+            elif operand.register in front_face:
+                result = graph.one
+            else:
+                # The pixel position has no texture-coordinate semantic.
+                result = graph.node(
+                    "unknown", "input", operand.register, component
+                )
         elif kind == _OPERAND_CONSTANT_BUFFER:
             if len(operand.indices) != 2 or None in operand.indices:
                 raise CorruptDataError("Shader indexes a constant dynamically")
@@ -379,7 +400,7 @@ def _run(
 
     for instruction in dxbc._instructions(data, all_operands=True):
         opcode, operands = instruction.opcode, instruction.operands
-        if opcode in dxbc._DECLARATION_OPCODES or opcode == 53:
+        if opcode in dxbc._DECLARATION_OPCODES or opcode in (_DISCARD, 53):
             continue
         if opcode == _RET:
             if branches:
@@ -409,6 +430,35 @@ def _run(
             continue
         if not operands:
             raise CorruptDataError(f"Unsupported shader opcode {opcode}")
+        if opcode == _IMUL:
+            # Skinning only: the result picks a bone. It is never a color.
+            for target in operands[:2]:
+                if target.operand_type != _OPERAND_NULL:
+                    write(
+                        target,
+                        {
+                            c: graph.node("unknown", "integer")
+                            for c in dxbc._destination_components(target)
+                        },
+                        False,
+                    )
+            continue
+        if opcode == _SWAPC:
+            values = [
+                {
+                    c: graph.select(
+                        read(operands[2], c), read(a, c), read(b, c)
+                    )
+                    for c in dxbc._destination_components(target)
+                }
+                for target, a, b in (
+                    (operands[0], operands[4], operands[3]),
+                    (operands[1], operands[3], operands[4]),
+                )
+            ]
+            for target, swapped in zip(operands, values):
+                write(target, swapped, instruction.saturate)
+            continue
         target = operands[0]
         components = dxbc._destination_components(target)
         sources = operands[1:]
@@ -439,6 +489,16 @@ def _run(
                 c: graph.bitwise_and(read(sources[0], c), read(sources[1], c))
                 for c in components
             }
+        elif opcode == _IEQ:
+            # Integers are not tracked, but "condition == 0" is a plain NOT.
+            values = {}
+            for c in components:
+                pair = read(sources[0], c), read(sources[1], c)
+                if graph.zero not in pair or not all(
+                    map(graph.is_condition, pair)
+                ):
+                    raise CorruptDataError("Unsupported integer comparison")
+                values[c] = graph.equal(*pair)
         elif opcode in dxbc._DOT_WIDTHS:
             value = dot(sources[0], sources[1], dxbc._DOT_WIDTHS[opcode])
             values = dict.fromkeys(components, value)
@@ -501,15 +561,18 @@ def _reachable(roots) -> set[Expression]:
 
 @dataclass(frozen=True)
 class ShaderSurface:
-    """Color and opacity of one terrain, decal, or sky shader.
+    """Color and opacity of one terrain, decal, object, or sky shader.
 
     Leaves, all in Frostbite axes and world units:
 
     ``texture(register, component, u, v)`` is a bound texture.
     ``mask(layer)`` is the coverage of one masked layer.
     ``position(axis)`` and ``camera(axis)`` are world positions.
+    ``normal(axis)`` is the world normal of an object.
     ``slope(axis)`` is the height gradient along X (0) or Z (2).
     ``uv(component)`` is the decal texture coordinate.
+    ``mesh_uv(offset, component)`` is the object texture coordinate stored at
+    that byte of the vertex.
     ``vertex(component)`` is the decal vertex value; component 3 is opacity.
     ``direction(axis)`` is the view direction of a sky.
     """
@@ -538,6 +601,11 @@ def is_lit_program(pixel_shader: bytes) -> bool:
         name == "outdoorLightTopColor"
         for name, _, _ in _variables(pixel_shader).values()
     )
+
+
+def is_lit_object_program(vertex_shader: bytes, pixel_shader: bytes) -> bool:
+    """Like ``is_lit_program``, but simple objects are lit per vertex."""
+    return is_lit_program(pixel_shader) or is_lit_program(vertex_shader)
 
 
 def _reject_unknown(channels):
@@ -718,6 +786,156 @@ def decal_surface(
             graph.divide(channel, surface.alpha) for channel in surface.color
         )
     return ShaderSurface(color, surface.alpha, graph)
+
+
+# Usages of vertex fields: the second byte of the field code.
+_USAGE_POSITION = 1
+_USAGE_BONE_WEIGHTS = 3
+_USAGE_NORMAL = 4
+_USAGE_TANGENT = 5
+_USAGE_BINORMAL = 6
+_USAGE_BINORMAL_SIGN = 7
+_ENVIRONMENT_MAP = "texture_outdoorLightReflectionEnvmap"
+# Two unrelated (normal, tangent, binormal) sets to look at an object along.
+_OBJECT_FRAMES = (
+    ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+    ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)),
+)
+
+
+def object_surface(
+    vertex_shader: bytes, pixel_shader: bytes, layout, *, transparent: bool
+) -> ShaderSurface:
+    """Color of one object material, seen straight on and without lighting.
+
+    ``layout`` is the vertex layout of the program. Reflections and highlights
+    count as lighting. The normal still darkens grazing views in most shaders,
+    so the program is first followed with a fixed normal. If another normal
+    gives another color, the shader really uses it, for example to put snow
+    on top of a rock, and the normal becomes part of the expression. It is the
+    normal of the mesh: without a tangent, normal maps do not bend it.
+
+    ``transparent`` shaders store color times opacity. The opacity is divided
+    out again. It is not returned: ``alpha`` is always one.
+    """
+    graph = ExpressionGraph()
+
+    def channels(*frame):
+        return _object_channels(
+            graph, vertex_shader, pixel_shader, layout, *frame
+        )
+
+    first, second = (
+        channels(*([graph.constant(value) for value in axis] for axis in frame))
+        for frame in _OBJECT_FRAMES
+    )
+    if first[:3] != second[:3]:
+        first = channels(
+            [graph.node("normal", axis) for axis in range(3)],
+            [graph.zero] * 3,
+            [graph.zero] * 3,
+        )
+    color, alpha = first[:3], first[3]
+    if transparent:
+        divided = tuple(
+            graph.without_factor(channel, alpha) for channel in color
+        )
+        if None not in divided:
+            color = divided
+    _reject_unknown(color)
+    if not any(item.op == "texture" for item in _reachable(color)):
+        raise CorruptDataError("Shader color uses no texture")
+    return ShaderSurface(color, graph.one, graph)
+
+
+def _object_channels(
+    graph: ExpressionGraph,
+    vertex_shader: bytes,
+    pixel_shader: bytes,
+    layout,
+    normal: list[Expression],
+    tangent: list[Expression],
+    binormal: list[Expression],
+) -> tuple[Expression, ...]:
+    fields = {
+        (field.semantic_index, component): (field, lane)
+        for field in layout.fields
+        for lane, component in enumerate(field.semantic_components)
+    }
+    position = [graph.node("position", axis) for axis in range(3)]
+    vectors = {
+        _USAGE_POSITION: [*position, graph.one],
+        _USAGE_BONE_WEIGHTS: [graph.one, *[graph.zero] * 3],
+        _USAGE_NORMAL: [*normal, graph.one],
+        _USAGE_TANGENT: [*tangent, graph.one],
+        _USAGE_BINORMAL: [*binormal, graph.one],
+        _USAGE_BINORMAL_SIGN: [graph.one],
+    }
+
+    def vertex_input(semantic: int, component: int) -> Expression:
+        field, lane = fields.get((semantic, component), (None, 0))
+        if field is not None:
+            if field.is_uv:
+                return graph.node("mesh_uv", field.offset, lane)
+            if field.code >> 8 in vectors:
+                return vectors[field.code >> 8][lane]
+        return graph.node("unknown", "field", semantic, component)
+
+    def constant_value(name: str, element: int, component: int):
+        if name in _WHITE:
+            return graph.one
+        if name in _BLACK:
+            return graph.zero
+        if name == "cameraPos" and component < 3:
+            return graph.add(position[component], normal[component])
+        return graph.node("unknown", name, element, component)
+
+    def vertex_constant(name: str, element: int, component: int):
+        # With identity matrices, object space is world space.
+        if name == "worldMatrix":
+            return graph.constant(float(element == component))
+        if name == "boneVectors":
+            # Despite the names, these are the matrices: three rows a bone.
+            return graph.constant(float(element % 3 == component))
+        if name == "boneMatrices":
+            # Positive for parts that are shown.
+            return graph.one
+        if name in ("worldViewProjMatrix", "viewProjMatrix") and element == 3:
+            # The view depth. It only fades transparent objects.
+            return graph.zero
+        if name == "transparentStartAndEndAndClamp":
+            return graph.constant((0.0, 1.0, 1.0, 0.0)[component])
+        return constant_value(name, element, component)
+
+    def vertex_sample(name, register, component, u, v):
+        return graph.node("unknown", "vertex texture", register, component)
+
+    outputs = _run(
+        graph, vertex_shader, vertex_input, vertex_constant, vertex_sample
+    )
+    registers = {
+        parameter.semantic_index: parameter.register
+        for parameter in dxbc._signature(vertex_shader, b"OSGN")
+        if parameter.semantic.casefold() == "texcoord"
+    }
+
+    def interpolated(semantic: int, component: int) -> Expression:
+        value = outputs.get((registers.get(semantic, -1), component))
+        if value is None:
+            raise CorruptDataError("Pixel input has no vertex output")
+        return value
+
+    def pixel_sample(name, register, component, u, v):
+        if name == _ENVIRONMENT_MAP:
+            return graph.zero
+        return graph.node("texture", register, component, u, v)
+
+    result = _run(
+        graph, pixel_shader, interpolated, constant_value, pixel_sample
+    )
+    return tuple(
+        result.get((0, component), graph.zero) for component in range(4)
+    )
 
 
 SKY_PANORAMA, SKY_PANORAMA_ALPHA = 0, 1

@@ -173,7 +173,7 @@ class ShaderMaterial:
     # (texture path, component) pairs that decide coverage in any variant.
     # Paths, because variants bind one texture to different registers.
     alpha_sources: tuple[tuple[str, int], ...] = ()
-    # Kept for terrain keys only; see ``shadergraph``.
+    # PC only; see ``shadergraph``.
     programs: tuple[ShaderProgram, ...] = field(default=(), repr=False)
 
     def render_state(
@@ -312,10 +312,6 @@ _VERTEX_FORMATS = {
     21: (8, 4),
 }
 _UNUSED_STREAM = 0xFF
-_PROGRAM_KEY_PREFIXES = (
-    "terrains/",
-    "systems/weather/shaders/surface/environmentmain",
-)
 
 
 def _i32(stream: io.BytesIO, context: str) -> int:
@@ -824,7 +820,6 @@ def _parse_pc_shader_database(
         texture_dimensions: dict[tuple[int, str], set[int]] = {}
         variants = []
         programs = []
-        keep_programs = normalized_key.startswith(_PROGRAM_KEY_PREFIXES)
         coverage = {}
         block4_indices = block7.get(reference, ())
         # Instanced variants route textures exactly like the plain variants of
@@ -848,8 +843,7 @@ def _parse_pc_shader_database(
             variants.append(variant)
             parameter_group_index = variant.parameter_group_index
             if (
-                keep_programs
-                and vertex_shaders
+                vertex_shaders
                 and pixel_shaders
                 and variant.vertex_shader_index >= 0
                 and variant.pixel_shader_index >= 0

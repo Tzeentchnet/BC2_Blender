@@ -43,8 +43,10 @@ mip count, but a known platform should always be supplied.
 
 The sRGB bit is **verified** on about 480 PC textures: color textures set it,
 while masks, normal maps, and `OcRGB` textures do not. Other bits are
-**unknown**, and the field is not read on consoles. Only PC terrain materials
-use the bit so far. Object materials still choose a color space by texture role.
+**unknown**, and the field is not read on consoles. PC terrain
+materials and object materials with a
+[decoded shader color](../shaders-and-materials.md#pc-object-shader-colors) use the
+bit. Other object materials still choose a color space by texture role.
 
 ## Implemented format codes
 
