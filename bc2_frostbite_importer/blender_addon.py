@@ -959,6 +959,15 @@ def _apply_scan_result(context, operator, result, *, cancelled: bool):
     repository = _get_repository(context)
     _load_archives(context)
     _load_assets(context, reset_page=True)
+    maps = [item.name for item in settings.available_maps]
+    if (
+        maps
+        and result["kind"] in SUPPORTED_MAP_SOURCE_KINDS
+        and not result["target_archives"]
+        and settings.map_name.strip().upper() not in maps
+    ):
+        # The name may be the default or come from another game's source.
+        settings.map_name = maps[0]
     summary = (
         f"{result['kind']}: "
         f"{repository.catalog.archive_count():,} archives, "
@@ -9549,14 +9558,14 @@ class BC2_PT_source(Panel):
 
 class BC2_PT_map(Panel):
     bl_idname = "BC2_PT_map"
-    bl_label = "Complete PC Map"
+    bl_label = "Complete Map"
     bl_parent_id = BC2_PT_tools.bl_idname
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
 
     @classmethod
     def poll(cls, context):
-        return _settings(context).source_kind in PC_SOURCE_KINDS
+        return _settings(context).source_kind in SUPPORTED_MAP_SOURCE_KINDS
 
     def draw(self, context):
         layout = self.layout

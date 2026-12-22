@@ -868,7 +868,8 @@ verifies that a new source is
 cataloged while an already-valid catalog is reused without deleting its
 indexed assets. It also verifies that the default PC policy does not index
 unrelated archives, that map-object preparation targets only the selected
-level and `mp_common`, that explicit full indexing remains available, and that
+level and `mp_common`, that explicit full indexing remains available, that the
+map panel appears for PC and BF1943 sources with a level the source has, and that
 worker results repopulate Blender's map, archive, and asset collections. Core
 coverage verifies cancellation between archives and per-archive failure
 recording for both full and targeted indexing.

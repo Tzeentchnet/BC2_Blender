@@ -39,9 +39,6 @@ alone and must be verified here before the docs call it **verified**.
 - **Installed game check:** test the folder source with a real installed and
   patched copy, including the `Package` load order. Then consider finding EA
   and Steam installs automatically.
-- **BF1943 map panel:** the sidebar's level picker is only drawn for PC
-  sources, so BF1943 levels must be
-  [named by hand](user-guide.md#importing-a-bf1943-map).
 - **BF1943 map recheck:** run the destroyed-part rule, the transform fix, and
   the map test on the five BF1943 maps. This needs the BF1943 package.
 - **One-piece props:** rigid and skinned props have health states but no parts,

@@ -85,10 +85,9 @@ an extension. Build and test commands are in
    ZIP containing one of those files, or **Folder** to choose an installed PC
    game. Scanning runs in the background, so Blender
    remains usable.
-3. For a PC map, select a discovered level and choose **Import Map**.
-   To browse that map's individual objects first, choose
-   **Index Map Objects**. The level picker is not shown for BF1943 yet; see
-   [importing a BF1943 map](docs/user-guide.md#importing-a-bf1943-map).
+3. For a PC or BF1943 map, select a discovered level and choose **Import Map**.
+   To browse a PC map's individual objects first, choose
+   **Index Map Objects**.
 4. For other PC content, choose an archive and select
    **Index Selected Archive**. Xbox assets are indexed during the initial scan.
 5. Filter or search the asset list, select an item, and choose

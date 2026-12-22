@@ -66,10 +66,11 @@ For a source checkout, install the repository root as an extension or add `bc2_f
 4. To browse objects associated with a PC map, choose a discovered
    level and click **Index Map Objects**. PC preparation uses the level
    `level-00` archive and shared `mp_common`, plus `sp_common` for
-   single-player levels. To assemble
-   the complete map instead, click **Import Map**. BF1943 maps have no picker
-   yet; see [Importing a BF1943 map](#importing-a-bf1943-map). Their import uses
-   the level `reduced-level-00`, its terrain archive, and `levels-common-00`.
+   single-player levels. BF1943 objects are already indexed by the scan. To
+   assemble the complete map instead of browsing it, choose a PC or BF1943 level
+   and click **Import Map**. BF1943 maps use the level `reduced-level-00`, its
+   terrain archive, and `levels-common-00`. After a scan, the picker selects the
+   first discovered level if the current name is not in the source.
    The PC resolver/material
    path passes a 33-map retail audit, and `MP_001`, `MP_005`, `MP_007`, and
    `SP_04` pass Blender save/reopen checks.
@@ -111,22 +112,6 @@ five discovered graphs resolve and two representative scenes pass
 save/reopen. Xbox BC2 maps are not enabled. The manual **Scan Source** action
 reapplies the lightweight catalog scan while preserving a valid source catalog
 and its previously indexed assets instead of resetting them.
-
-### Importing a BF1943 map
-
-The sidebar shows the level picker only for PC sources. A BF1943 level has to
-be named by hand after the package is scanned. Run this in Blender's Python
-console:
-
-```python
-bpy.context.window_manager.bc2_settings.map_name = "CORAL_SEA"
-bpy.ops.bc2.import_map()
-```
-
-The levels are `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`, `WAKE_ISLAND_S`, and
-`WAKE_ISLAND_TUTORIAL`. Once the name is set,
-**File > Import > Bad Company 2 / Frostbite 1 > Import Complete Map** uses it
-too. The name starts as `MP_001`, which is not a BF1943 level.
 
 ### Preferences and session settings
 

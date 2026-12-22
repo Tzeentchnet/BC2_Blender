@@ -429,6 +429,9 @@ def _test_settings_registration(context):
                 terminal[1],
                 cancelled=False,
             )
+            _test_map_selection_by_source(
+                context, settings, operator, repository, terminal[1]
+            )
         finally:
             blender_addon.AssetRepository = original_asset_repository
             blender_addon._preferences = original_preferences
@@ -511,6 +514,57 @@ def _test_settings_registration(context):
         blender_addon.unregister()
     if hasattr(bpy.types.WindowManager, "bc2_settings"):
         raise AssertionError("WindowManager session settings were not unregistered")
+
+
+def _test_map_selection_by_source(
+    context, settings, operator, repository, pc_result
+):
+    """Every source with map support shows the panel and a level it has."""
+
+    def scan_as(kind, target_archives=()):
+        blender_addon._apply_scan_result(
+            context,
+            operator,
+            {**pc_result, "kind": kind, "target_archives": target_archives},
+            cancelled=False,
+        )
+        return settings.map_name
+
+    original_archives = repository.catalog.archives
+    xbox_archives = tuple(
+        {"path": f"Dist/xenon/levels/{level}/{name}-00.fbrb"}
+        for level in ("coral_sea", "wake_island_s")
+        for name in ("reduced-level", "terrain")
+    )
+    try:
+        repository.catalog.archives = lambda query="", limit=1000, offset=0: (
+            original_archives(query) if query else xbox_archives
+        )
+        settings.map_name = "MP_001"
+        chosen = [scan_as("XBOX360_STFS")]
+        # A valid choice and a name typed for object indexing are both kept.
+        settings.map_name = "wake_island_s"
+        chosen.append(scan_as("XBOX360_STFS"))
+        settings.map_name = "TYPED"
+        chosen.append(scan_as("XBOX360_STFS", ("Dist/Test.fbrb",)))
+        if chosen != ["CORAL_SEA", "wake_island_s", "TYPED"]:
+            raise AssertionError(f"Wrong level after a scan: {chosen}")
+        shown = {}
+        for kind in ("PC_ISO", "PC_FOLDER", "XBOX360_STFS", "XBOX360_ISO", ""):
+            settings.source_kind = kind
+            shown[kind] = blender_addon.BC2_PT_map.poll(context)
+        if shown != {
+            "PC_ISO": True,
+            "PC_FOLDER": True,
+            "XBOX360_STFS": True,
+            "XBOX360_ISO": False,
+            "": False,
+        }:
+            raise AssertionError(f"Map panel visibility is wrong: {shown}")
+    finally:
+        repository.catalog.archives = original_archives
+    if scan_as("PC_ISO") != "MP_001":
+        raise AssertionError("A PC scan did not select a PC level")
 
 
 def _test_import_policies(context):
