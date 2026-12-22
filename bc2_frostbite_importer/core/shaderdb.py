@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import io
 import struct
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache, partial
 
 from .dxbc import (
     DxbcResourceBinding,
@@ -141,6 +141,25 @@ class ShaderRenderState:
         )
 
 
+class ShaderRoutes:
+    """Texture routes of one variant, traced when they are first read.
+
+    A level database holds thousands of materials and a map uses a few
+    hundred, so tracing all of them would mostly be wasted. ``trace`` returns
+    the routes and an error message or None.
+    """
+
+    def __init__(
+        self,
+        trace: Callable[[], tuple[tuple[ShaderTextureRoute, ...], str | None]],
+    ):
+        self._trace = trace
+
+    @cached_property
+    def result(self) -> tuple[tuple[ShaderTextureRoute, ...], str | None]:
+        return self._trace()
+
+
 @dataclass(frozen=True)
 class ShaderVariant:
     table_index: int
@@ -148,11 +167,20 @@ class ShaderVariant:
     pixel_shader_index: int
     parameter_group_index: int
     layout: ShaderVertexLayout | None
-    texture_routes: tuple[ShaderTextureRoute, ...] = ()
-    route_error: str | None = None
+    routes: ShaderRoutes | None = field(default=None, repr=False)
     render_state: ShaderRenderState | None = None
     # (texture register, component) pairs that decide coverage.
     alpha_sources: tuple[tuple[int, int], ...] = ()
+    coverage_error: str | None = None
+
+    @property
+    def texture_routes(self) -> tuple[ShaderTextureRoute, ...]:
+        return self.routes.result[0] if self.routes is not None else ()
+
+    @property
+    def route_error(self) -> str | None:
+        error = self.routes.result[1] if self.routes is not None else None
+        return error or self.coverage_error
 
 
 @dataclass(frozen=True)
@@ -706,9 +734,31 @@ def _parse_pc_shader_database(
         ],
     ] = {}
 
-    # Many variants share their programs. The caches end with this call.
+    # Many variants share their programs. The caches live as long as the
+    # database, because routes are traced later.
     execute = lru_cache(maxsize=None)(execute_shader)
     trace_alpha = lru_cache(maxsize=None)(alpha_sources)
+
+    def trace_routes_of(vertex: bytes, pixel: bytes, layout):
+        try:
+            return (
+                tuple(
+                    ShaderTextureRoute(
+                        texture_index=route.texture_index,
+                        uv_offset=route.uv_offset,
+                        source_semantic_index=route.source_semantic_index,
+                        source_components=route.source_components,
+                        scale=route.scale,
+                        offset=route.offset,
+                    )
+                    for route in texture_coordinate_routes(
+                        vertex, pixel, layout.uv_offset, execute
+                    )
+                ),
+                None,
+            )
+        except CorruptDataError as exc:
+            return (), str(exc)
 
     def resolve_variant(block4_index: int, trace_routes: bool):
         cached = variant_cache.get((block4_index, trace_routes))
@@ -746,33 +796,22 @@ def _parse_pc_shader_database(
             for resource in shader_resources(pixel_shader.data):
                 resources.setdefault(resource.index, []).append(resource)
         layout = variant_layout(block4_index)
-        routes = ()
-        route_error = None
+        routes = None
+        coverage_error = None
         if (
             vertex_shader is not None
             and pixel_shader is not None
             and layout is not None
             and trace_routes
         ):
-            try:
-                routes = tuple(
-                    ShaderTextureRoute(
-                        texture_index=route.texture_index,
-                        uv_offset=route.uv_offset,
-                        source_semantic_index=route.source_semantic_index,
-                        source_components=route.source_components,
-                        scale=route.scale,
-                        offset=route.offset,
-                    )
-                    for route in texture_coordinate_routes(
-                        vertex_shader.data,
-                        pixel_shader.data,
-                        layout.uv_offset,
-                        execute,
-                    )
+            routes = ShaderRoutes(
+                partial(
+                    trace_routes_of,
+                    vertex_shader.data,
+                    pixel_shader.data,
+                    layout,
                 )
-            except CorruptDataError as exc:
-                route_error = str(exc)
+            )
         state = item.render_state
         coverage = ()
         if pixel_shader is not None and (
@@ -781,7 +820,7 @@ def _parse_pc_shader_database(
             try:
                 coverage = trace_alpha(pixel_shader.data)
             except CorruptDataError as exc:
-                route_error = route_error or str(exc)
+                coverage_error = str(exc)
         resolved = (
             ShaderVariant(
                 table_index=block4_index,
@@ -789,10 +828,10 @@ def _parse_pc_shader_database(
                 pixel_shader_index=item.pixel_shader_index,
                 parameter_group_index=parameter_group_index,
                 layout=layout,
-                texture_routes=routes,
-                route_error=route_error,
+                routes=routes,
                 render_state=state,
                 alpha_sources=coverage,
+                coverage_error=coverage_error,
             ),
             {
                 index: tuple(values)

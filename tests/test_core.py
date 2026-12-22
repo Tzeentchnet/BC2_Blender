@@ -62,7 +62,9 @@ from bc2_frostbite_importer.core.level import (
 from bc2_frostbite_importer.core.mesh import (
     MeshAsset,
     MeshSubset,
+    _decode_uv_channel,
     _position_format,
+    _unpack_vertices,
     parse_composite_lod_part_names,
     parse_composite_lod_parts,
     parse_meshdata,
@@ -79,6 +81,8 @@ from bc2_frostbite_importer.core.dxbc import (
     texture_coordinate_routes,
 )
 from bc2_frostbite_importer.core.shaderdb import (
+    ShaderRoutes,
+    ShaderVariant,
     _rdef_texture_parameters,
     _vertex_layout,
     parse_shader_database,
@@ -1211,6 +1215,38 @@ class MeshTests(unittest.TestCase):
             .positions,
             subset.positions,
         )
+
+    def test_unpacks_one_field_of_every_vertex(self):
+        for endian in "<>":
+            data = b"??" + b"".join(
+                struct.pack(endian + "H2eH", 7, i, -i, 9) for i in range(3)
+            )
+            expected = [(0.0, 0.0), (1.0, -1.0), (2.0, -2.0)]
+            # The last vertex may end right after the field, but not inside.
+            for end in (len(data), len(data) - 2):
+                self.assertEqual(
+                    _unpack_vertices(data[:end], 4, 3, 8, endian + "2e"),
+                    expected,
+                )
+            with self.assertRaises(struct.error):
+                _unpack_vertices(data[:-3], 4, 3, 8, endian + "2e")
+            self.assertEqual(_unpack_vertices(data, 4, 0, 8, endian + "2e"), [])
+
+    def test_uv_channel_rejects_values_that_are_not_coordinates(self):
+        def decode(*values, **options):
+            data = b"".join(struct.pack("<2e", *value) for value in values)
+            return _decode_uv_channel(
+                data, 0, len(values), 4, 0, "<", **options
+            )
+
+        good = ((0.0, 0.5), (-64.0, 64.0))
+        self.assertEqual(decode(*good), good)
+        nan, inf = float("nan"), float("inf")
+        for bad in ((nan, 0.0), (0.0, nan), (0.0, -inf), (0.0, -65.0)):
+            self.assertIsNone(decode(*good, bad))
+        self.assertIsNone(decode(*good, (inf, 0.0), max_magnitude=None))
+        self.assertIsNotNone(decode(*good, (99.0, 0.0), max_magnitude=None))
+        self.assertIsNone(decode((1.0, 1.0), (1.0, 1.0)))
 
     def test_splitting_keeps_normals_with_their_vertices(self):
         subset = parse_meshdata(self._framed_mesh("<"), "pc").subsets[0]
@@ -3485,6 +3521,24 @@ class ShaderDatabaseTests(unittest.TestCase):
             alpha_sources(_dxbc_program(blended)), ((4, 1), (6, 0))
         )
 
+    def test_traces_routes_once_and_only_when_read(self):
+        calls = []
+
+        def trace():
+            calls.append(1)
+            return ("route",), "route problem"
+
+        variant = ShaderVariant(
+            0, 0, 0, 0, None, ShaderRoutes(trace), coverage_error="coverage"
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(variant.texture_routes, ("route",))
+        self.assertEqual(variant.route_error, "route problem")
+        self.assertEqual(len(calls), 1)
+        untraced = dataclasses.replace(variant, routes=None)
+        self.assertEqual(untraced.texture_routes, ())
+        self.assertEqual(untraced.route_error, "coverage")
+
     def test_parses_material_texture_bindings(self):
         database = parse_shader_database(make_shader_database())
         self.assertEqual(database.trailing_bytes, 0)
@@ -4441,6 +4495,43 @@ class LevelDiscoveryTests(unittest.TestCase):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_finds_the_nearest_mesh_lod_in_any_case(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
+            try:
+                archive_id = catalog.upsert_archive(
+                    ArchiveDescriptor("a.fbrb", 4096, "pc", {"path": "a.fbrb"})
+                )
+                names = (
+                    ("Objects/Rock_Mesh_lod1_data.res", "MeshData"),
+                    ("Objects/Rock_Mesh_LOD0_Data.res", "MeshData"),
+                    ("Objects/Rock_Mesh_lod0_data.res.txt", "MeshData"),
+                    ("Objects/Rock_Mesh2_lod0_data.res", "MeshData"),
+                    ("Objects/Tree_Mesh_lod2_data.res", "MeshData"),
+                    ("Objects/Fake_Mesh_lod0_data.res", "Texture"),
+                )
+                catalog.replace_archive_assets(
+                    archive_id,
+                    [
+                        FbrbEntry(name, kind, index * 16, 16, 16, 1)
+                        for index, (name, kind) in enumerate(names)
+                    ],
+                    payload_offset=0,
+                    payload_compressed=False,
+                    payload_size=4096,
+                )
+
+                def find(name):
+                    row = catalog.find_mesh_data("objects/" + name)
+                    return row and row["path"]
+
+                self.assertEqual(find("rock_mesh"), names[1][0])
+                self.assertEqual(find("TREE_MESH"), names[4][0])
+                self.assertIsNone(find("fake_mesh"))
+                self.assertIsNone(find("rock"))
+            finally:
+                catalog.close()
+
     def test_discovers_xbox_shader_database_candidates_explicitly(self):
         with tempfile.TemporaryDirectory() as temporary:
             catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")

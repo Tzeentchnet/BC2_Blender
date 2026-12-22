@@ -48,6 +48,7 @@ from bc2_frostbite_importer.core.shaderdb import (
     ShaderMaterial,
     ShaderRenderState,
     ShaderTextureBinding,
+    ShaderRoutes,
     ShaderTextureRoute,
     ShaderVariant,
     ShaderVertexField,
@@ -2509,23 +2510,28 @@ def _test_shader_driven_vehicle_routes():
         1712,
         0,
         layout,
-        (
-            ShaderTextureRoute(
-                2,
-                28,
-                3,
-                (2, 3),
-                (1.0, 1.0),
-                (0.0, 0.0),
-            ),
-            ShaderTextureRoute(
-                3,
-                28,
-                3,
-                (2, 3),
-                (8.0, 8.0),
-                (0.0, 0.0),
-            ),
+        ShaderRoutes(
+            lambda: (
+                (
+                    ShaderTextureRoute(
+                        2,
+                        28,
+                        3,
+                        (2, 3),
+                        (1.0, 1.0),
+                        (0.0, 0.0),
+                    ),
+                    ShaderTextureRoute(
+                        3,
+                        28,
+                        3,
+                        (2, 3),
+                        (8.0, 8.0),
+                        (0.0, 0.0),
+                    ),
+                ),
+                None,
+            )
         ),
     )
     shader_material = ShaderMaterial(

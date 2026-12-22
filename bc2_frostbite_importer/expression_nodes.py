@@ -82,10 +82,29 @@ class ExpressionNodes:
         self._count = 0
 
     def color_socket(self):
-        return self.vector(self.surface.color)
+        return self._placed(lambda: self.vector(self.surface.color))
 
     def alpha_socket(self):
-        return self.scalar(self.surface.alpha)
+        return self._placed(lambda: self.scalar(self.surface.alpha))
+
+    def _placed(self, build):
+        """Build nodes, then arrange them in a grid.
+
+        Blender updates the whole tree after every single change, so all
+        locations are set in one call.
+        """
+        first = len(self.nodes)
+        result = build()
+        locations = [0.0] * (2 * len(self.nodes))
+        self.nodes.foreach_get("location", locations)
+        for index in range(first, len(self.nodes)):
+            locations[2 * index : 2 * index + 2] = (
+                -300 - 190 * (self._count % _ROW_NODES),
+                -600 - 220 * (self._count // _ROW_NODES),
+            )
+            self._count += 1
+        self.nodes.foreach_set("location", locations)
+        return result
 
     def connect(self, value, socket):
         """Link a socket, or store a constant as the input's own value."""
@@ -96,18 +115,15 @@ class ExpressionNodes:
         if hasattr(default, "__len__"):
             if not isinstance(value, tuple):
                 value = (value,) * 3
-            socket.default_value = (*value, 1.0)[: len(default)]
-        else:
+            value = (*value, 1.0)[: len(default)]
+            default = tuple(default)
+        # Setting a value updates the whole tree, even if nothing changes.
+        if value != default:
             socket.default_value = value
 
     def _node(self, kind: str):
         node = self.nodes.new(kind)
-        node.location = (
-            -300 - 190 * (self._count % _ROW_NODES),
-            -600 - 220 * (self._count // _ROW_NODES),
-        )
         node.hide = True
-        self._count += 1
         return node
 
     def _math(self, operation: str, *values):

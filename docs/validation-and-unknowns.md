@@ -721,7 +721,7 @@ python -m compileall -q bc2_frostbite_importer
 python -m unittest discover -s tests -v
 ```
 
-The 2026-12-21 run of both commands succeeded; `unittest` reported 128 passing
+The 2026-12-21 run of both commands succeeded; `unittest` reported 132 passing
 tests.
 
 Current tests cover:

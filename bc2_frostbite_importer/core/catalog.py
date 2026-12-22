@@ -561,20 +561,23 @@ class AssetCatalog:
         mesh_partition_path: str,
         preferred_archives: Iterable[str] = (),
     ):
+        # The range lets SQLite use the path index, and the unary plus keeps
+        # it from reading every mesh through the type index instead.
         rows = self.connection.execute(
             """
             SELECT assets.*, archives.path AS archive_path,
                    archives.platform, archives.locator,
                    archives.size AS archive_size
             FROM assets JOIN archives ON archives.id = assets.archive_id
-            WHERE assets.asset_type = 'MeshData'
-              AND lower(assets.path) LIKE lower(?)
+            WHERE +assets.asset_type = 'MeshData'
+              AND assets.path >= ? AND assets.path < ?
+              AND assets.path LIKE '%_data.res'
             ORDER BY
                 CASE WHEN lower(assets.path) LIKE '%_lod0_data.res' THEN 0 ELSE 1 END,
                 assets.path COLLATE NOCASE,
                 assets.id
             """,
-            (mesh_partition_path + "_lod%_data.res",),
+            (mesh_partition_path + "_lod", mesh_partition_path + "_loe"),
         ).fetchall()
         if not rows:
             return None

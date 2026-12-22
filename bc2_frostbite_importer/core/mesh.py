@@ -240,6 +240,24 @@ def _position_format(
     return scored[0][1]
 
 
+def _unpack_vertices(
+    data: bytes,
+    start: int,
+    count: int,
+    stride: int,
+    fmt: str,
+) -> list[tuple]:
+    """Read one field of ``count`` vertices; ``start`` is its first byte."""
+    if count <= 0:
+        return []
+    size = struct.calcsize(fmt)
+    if start + (count - 1) * stride + size > len(data):
+        raise struct.error("Vertex field exceeds the data")
+    # The bytes after the last field may be missing. They are never read.
+    block = data[start : start + count * stride].ljust(count * stride, b"\0")
+    return list(struct.iter_unpack(f"{fmt}{stride - size}x", block))
+
+
 def _decode_half_pair(
     data: bytes, offset: int, endian: str
 ) -> tuple[float, float] | None:
@@ -306,14 +324,15 @@ def _is_unit_half_vector(
     if offset + 6 > stride:
         return False
     step = max(1, count // 256)
-    samples = range(0, count, step)
-    unit = 0
-    for vertex in samples:
-        vector = struct.unpack_from(
-            endian + "3e", data, start + vertex * stride + offset
-        )
-        unit += abs(math.hypot(*vector) - 1.0) < 0.03
-    return unit >= 0.9 * len(samples)
+    vectors = _unpack_vertices(
+        data,
+        start + offset,
+        len(range(0, count, step)),
+        stride * step,
+        endian + "3e",
+    )
+    unit = sum(abs(math.hypot(*vector) - 1.0) < 0.03 for vector in vectors)
+    return unit >= 0.9 * len(vectors)
 
 
 def _tangent_frame_offset(
@@ -337,22 +356,27 @@ def _tangent_frame_offset(
         for offset in range(first_offset, stride - 5, 8)
         if _is_unit_half_vector(data, start, count, stride, offset, endian)
     ]
-    samples = range(0, count, max(1, count // 256))
+    step = max(1, count // 256)
+    samples = len(range(0, count, step))
+    vectors = {
+        offset: _unpack_vertices(
+            data, start + offset, samples, stride * step, endian + "3e"
+        )
+        for offset in units
+    }
     for normal in units:
         for tangent in units:
             if tangent <= normal or (
                 tangent != normal + 8 and not detached_tangent
             ):
                 continue
-            orthogonal = 0
-            for vertex in samples:
-                base = start + vertex * stride
-                left = struct.unpack_from(endian + "3e", data, base + normal)
-                right = struct.unpack_from(endian + "3e", data, base + tangent)
-                orthogonal += (
-                    abs(sum(a * b for a, b in zip(left, right))) < 0.1
+            orthogonal = sum(
+                abs(a * x + b * y + c * z) < 0.1
+                for (a, b, c), (x, y, z) in zip(
+                    vectors[normal], vectors[tangent]
                 )
-            if orthogonal * 2 > len(samples):
+            )
+            if orthogonal * 2 > samples:
                 return normal
     return None
 
@@ -411,10 +435,9 @@ def _decode_normals(
     endian: str,
 ) -> tuple[tuple[float, float, float], ...]:
     normals = []
-    for vertex in range(count):
-        x, y, z = struct.unpack_from(
-            endian + "3e", data, start + vertex * stride + offset
-        )
+    for x, y, z in _unpack_vertices(
+        data, start + offset, count, stride, endian + "3e"
+    ):
         length = math.hypot(x, y, z)
         normals.append(
             (x / length, y / length, z / length)
@@ -520,31 +543,24 @@ def _decode_uv_channel(
     require_variation: bool = True,
     max_magnitude: float | None = 64.0,
 ) -> tuple[tuple[float, float], ...] | None:
-    values = []
-    for vertex in range(count):
-        value = _decode_half_pair(
-            data,
-            start + vertex * stride + offset,
-            endian,
+    try:
+        values = _unpack_vertices(
+            data, start + offset, count, stride, endian + "2e"
         )
-        if value is None or (
-            max_magnitude is not None
-            and (
-                abs(value[0]) > max_magnitude
-                or abs(value[1]) > max_magnitude
-            )
-        ):
-            return None
-        values.append(value)
+    except struct.error:
+        return None
     if not values:
         return None
-    u_span = max(value[0] for value in values) - min(
-        value[0] for value in values
-    )
-    v_span = max(value[1] for value in values) - min(
-        value[1] for value in values
-    )
-    if require_variation and u_span + v_span < 1e-5:
+    us, vs = zip(*values)
+    if not all(map(math.isfinite, us)) or not all(map(math.isfinite, vs)):
+        return None
+    bounds = min(us), max(us), min(vs), max(vs)
+    if max_magnitude is not None and max(map(abs, bounds)) > max_magnitude:
+        return None
+    if (
+        require_variation
+        and bounds[1] - bounds[0] + (bounds[3] - bounds[2]) < 1e-5
+    ):
         return None
     return tuple(values)
 
@@ -635,12 +651,16 @@ def _uv_triangle_coverage(
     index_base: int,
 ) -> tuple[int, int]:
     nondegenerate = 0
-    for face in range(header.primitive_count):
-        offset = header.index_offset + face * 3
-        first, second, third = (
-            values[int(indices[offset + corner]) - index_base]
-            for corner in range(3)
-        )
+    corners = iter(
+        indices[
+            header.index_offset : header.index_offset
+            + header.primitive_count * 3
+        ]
+    )
+    for a, b, c in zip(corners, corners, corners):
+        first = values[a - index_base]
+        second = values[b - index_base]
+        third = values[c - index_base]
         area = abs(
             (second[0] - first[0]) * (third[1] - first[1])
             - (second[1] - first[1]) * (third[0] - first[0])
@@ -1077,17 +1097,14 @@ def parse_meshdata(
             + index_base * header.stride
         )
         encoding = position_formats[header.stride]
-        position_struct = "fff" if encoding == "FLOAT" else "eee"
         positions = tuple(
-            tuple(
-                float(value)
-                for value in struct.unpack_from(
-                    endian + position_struct,
-                    data,
-                    subset_vertex_start + vertex * header.stride,
-                )
+            _unpack_vertices(
+                data,
+                subset_vertex_start,
+                header.vertex_count,
+                header.stride,
+                endian + ("3f" if encoding == "FLOAT" else "3e"),
             )
-            for vertex in range(header.vertex_count)
         )
         faces = _subset_faces(header, indices, index_base)
         part_indices, part_index_offset = composite_part_data.get(

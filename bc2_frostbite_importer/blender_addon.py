@@ -5845,10 +5845,9 @@ def _decoded_color_output(
         )
         expressions = surface.expressions()
         uv_maps = {}
-        for expression in expressions:
-            if expression.op != "mesh_uv":
-                continue
-            offset = expression.args[0]
+        for offset in sorted(
+            {item.args[0] for item in expressions if item.op == "mesh_uv"}
+        ):
             uv_maps[offset] = _uv_map_for_offset(uv_offsets, offset)
             if uv_maps[offset] is None:
                 raise CorruptDataError(

@@ -151,8 +151,26 @@ parser decodes each distinct program once per file. For `MP_001` this cut the
 parse from 8.3 s to 3.2 s with identical output, on one test machine. Assigning
 terrain layers takes about 3 s there, mostly spent creating shader nodes.
 
-Decoding object colors adds time. The `MP_007` import, save, and reopen test took
-30.6 s against 23.4 s before, one run each, side by side.
+The level database holds about 8,000 materials and a map uses a few hundred, so
+UV routes are traced when a material first reads them. Decoded instructions and
+object shaders are reused, vertex fields are unpacked in bulk, and mesh lookups
+use the catalog's path index.
+
+Blender updates a material's whole node tree after every change, so the time per
+node grows with the size of the graph. Decoded shader nodes are placed in one
+call, and inputs that already hold the right value are left alone. Creating nodes
+is now the largest single cost of a map import.
+
+Time to import a map, with archives already indexed and cached (two runs each,
+old and new side by side, Blender 5.2.2):
+
+| Map | Before | After |
+|---|---:|---:|
+| `MP_001` | 29.1 to 30.3 s | 18.9 to 19.3 s |
+| `MP_007` | 28.3 to 28.8 s | 19.1 to 19.6 s |
+
+Both versions create the same meshes, materials, objects, and images on `MP_001`,
+`MP_005`, `MP_007`, and `SP_04`.
 
 ## Selective shader-database discovery
 
@@ -168,8 +186,9 @@ version-117 Xbox databases. A subsequent lookup considers:
 
 Known indexed databases that cannot resolve any remaining surface are skipped.
 The shader database parser still validates the complete container structure,
-but it decodes texture bindings and, for PC DX11 only, symbolically traces
-DXBC coordinate routes only for requested material keys or shader partitions.
+but it decodes texture bindings only for requested material keys or shader
+partitions. For PC DX11 only, it symbolically traces the DXBC coordinate routes
+of those materials when they are first read.
 Xbox bytecode is never sent through the DXBC analyzer. Missing source keys
 remain explicit diagnostics; they no longer force every known nonmatching
 database to be parsed again. Catalog records are invalidated automatically

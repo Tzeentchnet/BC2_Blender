@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable
 
 from . import dxbc
@@ -217,6 +218,8 @@ class ExpressionGraph:
         return None
 
 
+# The variants of a material are checked and followed one after another.
+@lru_cache(maxsize=64)
 def _variables(data: bytes) -> dict[tuple[int, int], tuple[str, int, int]]:
     """Map (buffer register, element * 4 + component) to its RDEF variable."""
     chunk = dxbc._chunks(data).get(b"RDEF")
@@ -595,6 +598,7 @@ _BLACK = {
 }
 
 
+@lru_cache(maxsize=1024)
 def is_lit_program(pixel_shader: bytes) -> bool:
     """True for the main pass; other passes write something else."""
     return any(
@@ -609,11 +613,16 @@ def is_lit_object_program(vertex_shader: bytes, pixel_shader: bytes) -> bool:
 
 
 def _reject_unknown(channels):
-    for expression in _reachable(channels):
-        if expression.op in ("unknown", "mask_uv"):
-            raise CorruptDataError(
-                f"Shader color depends on an unknown value: {expression!r}"
-            )
+    unknown = [
+        repr(expression)
+        for expression in _reachable(channels)
+        if expression.op in ("unknown", "mask_uv")
+    ]
+    if unknown:
+        # Sets have no fixed order; always report the same value.
+        raise CorruptDataError(
+            f"Shader color depends on an unknown value: {min(unknown)}"
+        )
 
 
 def _surface(
@@ -803,6 +812,8 @@ _OBJECT_FRAMES = (
 )
 
 
+# Materials that differ only in their textures share programs.
+@lru_cache(maxsize=256)
 def object_surface(
     vertex_shader: bytes, pixel_shader: bytes, layout, *, transparent: bool
 ) -> ShaderSurface:

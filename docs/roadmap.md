@@ -23,7 +23,6 @@ alone and must be verified here before the docs call it **verified**.
   runtime constants or vertex fields the importer does not decode.
 - **Object colors against the game:** compare decoded rocks, fences, and
   buildings with in-game images.
-- **Import time:** decoding object colors slowed the `MP_007` test by about 30%.
 - **Terrain tile gaps:** join outer terrain tiles, which stop one sample short
   of their bounds.
 - **Texture color spaces:** use the PC sRGB flag for object materials whose

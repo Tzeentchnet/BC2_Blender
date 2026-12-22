@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from typing import Callable
+from functools import lru_cache
+from typing import Callable, NamedTuple
 
 from .errors import CorruptDataError
 
@@ -61,6 +62,23 @@ _SAMPLE_OPCODES = frozenset(
         _OPCODE_SAMPLE_B,
     }
 )
+# Opcodes that keep the origin of a coordinate but not its scale and offset.
+_UNCERTAIN_OPCODES = frozenset(
+    {
+        _OPCODE_EXP,
+        _OPCODE_FRC,
+        _OPCODE_FTOI,
+        _OPCODE_FTOU,
+        _OPCODE_ITOF,
+        _OPCODE_LOG,
+        _OPCODE_ROUND_NE,
+        _OPCODE_ROUND_NI,
+        _OPCODE_ROUND_PI,
+        _OPCODE_ROUND_Z,
+        _OPCODE_RSQ,
+        _OPCODE_SQRT,
+    }
+)
 _DOT_WIDTHS = {_OPCODE_DP2: 2, _OPCODE_DP3: 3, _OPCODE_DP4: 4}
 # Resource, sampler, input, output, and other dcl_* opcodes.
 _DECLARATION_OPCODES = range(88, 107)
@@ -91,8 +109,9 @@ class _SignatureParameter:
     mask: int
 
 
-@dataclass(frozen=True)
-class _Expression:
+# Following a program creates these by the hundred thousand, and named tuples
+# are much cheaper to create than frozen dataclasses.
+class _Expression(NamedTuple):
     register: int | None
     component: int | None
     scale: float | None
@@ -115,8 +134,7 @@ class _Expression:
         return self.register is None
 
 
-@dataclass(frozen=True)
-class _Operand:
+class _Operand(NamedTuple):
     operand_type: int
     indices: tuple[int | None, ...]
     components: tuple[int, ...]
@@ -139,8 +157,7 @@ class _Operand:
         return self.components[destination_component]
 
 
-@dataclass(frozen=True)
-class _Instruction:
+class _Instruction(NamedTuple):
     opcode: int
     operands: tuple[_Operand, ...]
     saturate: bool = False
@@ -401,49 +418,49 @@ def _instructions(
             length = (token >> 24) & 0x7F
         if length <= 0 or position + length > declared_length:
             raise CorruptDataError("DXBC instruction length is invalid")
-        operand_count = _OPERAND_COUNTS.get(opcode)
-        if (
-            all_operands
-            and opcode != _OPCODE_CUSTOM_DATA
-            and opcode not in _DECLARATION_OPCODES
-        ):
-            # Every operand fills at least one token, so the length bounds it.
-            operand_count = length - 1
-        if operand_count is not None:
-            operand_position = position + 1
-            extended = bool(token & 0x80000000)
-            while extended:
-                if operand_position >= position + length:
-                    raise CorruptDataError("DXBC extended opcode is truncated")
-                extended_token = tokens[operand_position]
-                operand_position += 1
-                extended = bool(extended_token & 0x80000000)
-            operands = []
-            try:
-                for _ in range(operand_count):
-                    if all_operands and operand_position == position + length:
-                        break
-                    operand, operand_position = _parse_operand(
-                        tokens,
-                        operand_position,
-                        position + length,
-                    )
-                    operands.append(operand)
-            except CorruptDataError as exc:
-                raise CorruptDataError(
-                    f"DXBC opcode {opcode} operands are unsupported: {exc}"
-                ) from exc
+        if opcode == _OPCODE_CUSTOM_DATA:
+            result.append(_Instruction(opcode, ()))
+        else:
             result.append(
-                _Instruction(
-                    opcode,
-                    tuple(operands),
-                    bool(token & 0x00002000),
+                _instruction(
+                    tokens[position : position + length], all_operands
                 )
             )
-        else:
-            result.append(_Instruction(opcode, ()))
         position += length
     return tuple(result)
+
+
+@lru_cache(maxsize=1 << 15)
+def _instruction(tokens: tuple[int, ...], all_operands: bool) -> _Instruction:
+    """Decode one instruction. Programs share most of theirs."""
+    token = tokens[0]
+    opcode = token & 0x7FF
+    length = len(tokens)
+    operand_count = _OPERAND_COUNTS.get(opcode)
+    if all_operands and opcode not in _DECLARATION_OPCODES:
+        # Every operand fills at least one token, so the length bounds it.
+        operand_count = length - 1
+    if operand_count is None:
+        return _Instruction(opcode, ())
+    position = 1
+    extended = bool(token & 0x80000000)
+    while extended:
+        if position >= length:
+            raise CorruptDataError("DXBC extended opcode is truncated")
+        extended = bool(tokens[position] & 0x80000000)
+        position += 1
+    operands = []
+    try:
+        for _ in range(operand_count):
+            if all_operands and position == length:
+                break
+            operand, position = _parse_operand(tokens, position, length)
+            operands.append(operand)
+    except CorruptDataError as exc:
+        raise CorruptDataError(
+            f"DXBC opcode {opcode} operands are unsupported: {exc}"
+        ) from exc
+    return _Instruction(opcode, tuple(operands), bool(token & 0x00002000))
 
 
 def _constant_value(expression: _Expression) -> float | None:
@@ -678,14 +695,7 @@ def execute_shader(
                 if key[0] != _OPERAND_TEMP
             }
             continue
-        if instruction.opcode in {
-            _OPCODE_SAMPLE,
-            _OPCODE_SAMPLE_C,
-            _OPCODE_SAMPLE_C_LZ,
-            _OPCODE_SAMPLE_L,
-            _OPCODE_SAMPLE_D,
-            _OPCODE_SAMPLE_B,
-        }:
+        if instruction.opcode in _SAMPLE_OPCODES:
             coordinate = operands[1]
             resource = operands[2]
             if resource.register is not None:
@@ -729,20 +739,7 @@ def execute_shader(
                         )
                     if expression is None:
                         expression = _common_origin(*sources)
-                elif instruction.opcode in {
-                    _OPCODE_EXP,
-                    _OPCODE_FRC,
-                    _OPCODE_FTOI,
-                    _OPCODE_FTOU,
-                    _OPCODE_ITOF,
-                    _OPCODE_LOG,
-                    _OPCODE_ROUND_NE,
-                    _OPCODE_ROUND_NI,
-                    _OPCODE_ROUND_PI,
-                    _OPCODE_ROUND_Z,
-                    _OPCODE_RSQ,
-                    _OPCODE_SQRT,
-                }:
+                elif instruction.opcode in _UNCERTAIN_OPCODES:
                     expression = _uncertain(sources[0])
                 elif instruction.opcode in {_OPCODE_MIN, _OPCODE_MAX}:
                     expression = _common_origin(*sources)
