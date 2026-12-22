@@ -87,7 +87,9 @@ derivatives.
 | STFS | [`core/stfs.py`](../bc2_frostbite_importer/core/stfs.py) |
 | ZIP source wrapper | [`core/zip_source.py`](../bc2_frostbite_importer/core/zip_source.py) |
 | MSI mapping | [`core/msi.py`](../bc2_frostbite_importer/core/msi.py) |
+| Installed PC game folder | [`core/installed.py`](../bc2_frostbite_importer/core/installed.py) |
 | Platform source abstraction | [`core/source.py`](../bc2_frostbite_importer/core/source.py) |
+| Cache, archive indexing, and asset reads | [`core/repository.py`](../bc2_frostbite_importer/core/repository.py) |
 | FbRB | [`core/fbrb.py`](../bc2_frostbite_importer/core/fbrb.py) |
 | SQLite catalog | [`core/catalog.py`](../bc2_frostbite_importer/core/catalog.py) |
 | Mesh and water | [`core/mesh.py`](../bc2_frostbite_importer/core/mesh.py) |
@@ -96,7 +98,8 @@ derivatives.
 | Terrain | [`core/terrain.py`](../bc2_frostbite_importer/core/terrain.py) |
 | PC terrain layers and decals | [`core/visualterrain.py`](../bc2_frostbite_importer/core/visualterrain.py) |
 | PC weather states | [`core/weather.py`](../bc2_frostbite_importer/core/weather.py) |
-| PC terrain and sky shader decoding | [`core/shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py) |
+| DXBC reflection, instructions, and UV routes | [`core/dxbc.py`](../bc2_frostbite_importer/core/dxbc.py) |
+| PC object, terrain, decal, and sky shader decoding | [`core/shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py) |
 | Shader nodes from decoded shaders | [`expression_nodes.py`](../bc2_frostbite_importer/expression_nodes.py) |
 | DBX | [`core/dbx.py`](../bc2_frostbite_importer/core/dbx.py) |
 | Character/vehicle assembly links | [`core/assembly.py`](../bc2_frostbite_importer/core/assembly.py) |
@@ -104,6 +107,7 @@ derivatives.
 | PC DX11 and BF1943 Xbox shader databases | [`core/shaderdb.py`](../bc2_frostbite_importer/core/shaderdb.py) |
 | Blender conversion | [`blender_addon.py`](../bc2_frostbite_importer/blender_addon.py) |
 | Regression fixtures | [`tests/test_core.py`](../tests/test_core.py), [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), [`tests/test_weather.py`](../tests/test_weather.py) |
+| Blender smoke test | [`tests/blender_smoke.py`](../tests/blender_smoke.py) |
 
 ## General rules for format work
 

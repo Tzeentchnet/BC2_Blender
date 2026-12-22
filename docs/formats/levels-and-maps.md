@@ -509,8 +509,8 @@ does not apply it to either geometry type.
 
 This is validated geometrically rather than by an arbitrary corrective offset:
 after import, all 878 forest placement origins have terrain hits and their
-median vertical difference is approximately `-1.09` Blender units. Applying the
-serialized translation produced a median difference of approximately `91.47`.
+median vertical difference is approximately `-0.02` Blender units. Applying the
+serialized translation would leave terrain about 89 units too low.
 Water remains at its source elevation, approximately `130.5..133.25`.
 
 Three targeted placement origins now agree with the full-resolution central

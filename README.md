@@ -21,6 +21,9 @@ No game files are included.
 - Build PC and BF1943 map scenes with source-backed material keys, texture
   bindings, placed objects, terrain, and water. PC maps include the game's
   terrain layer blending, roads, ground decals, sun, and sky.
+- Color most PC objects from the game's own pixel shaders, and use the normals,
+  cutouts, and transparency stored in the PC game data.
+- Import maps and buildings intact, damaged, or destroyed.
 - Extract unsupported resources as raw files for inspection.
 
 Support varies by asset and platform. See the
@@ -82,9 +85,10 @@ an extension. Build and test commands are in
    ZIP containing one of those files, or **Folder** to choose an installed PC
    game. Scanning runs in the background, so Blender
    remains usable.
-3. For a PC or BF1943 map, select a discovered level and choose **Import Map**.
+3. For a PC map, select a discovered level and choose **Import Map**.
    To browse that map's individual objects first, choose
-   **Index Map Objects**.
+   **Index Map Objects**. The level picker is not shown for BF1943 yet; see
+   [importing a BF1943 map](docs/user-guide.md#importing-a-bf1943-map).
 4. For other PC content, choose an archive and select
    **Index Selected Archive**. Xbox assets are indexed during the initial scan.
 5. Filter or search the asset list, select an item, and choose
@@ -117,6 +121,8 @@ options, material modes, and character or vehicle assembly behavior are in the
   geometry-only and unverified.
 - Maps can be imported intact, damaged, or destroyed, but one-piece props stay
   whole and collapse is not simulated.
+- Decoded PC colors are unlit and have not been compared with the game. Glass
+  and some foliage keep an approximate color.
 - Static map import does not recreate game logic, collision,
   audio, local lights, fog, weather changes, or every shader effect.
 - Export and archive rebuilding are not implemented.

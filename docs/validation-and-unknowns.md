@@ -2,16 +2,19 @@
 
 ## Audit status
 
-This document was audited on 2026-11-02 against the current implementation,
-the complete test inventory, and the named integration-runner assertions.
+The whole document was last audited on 2026-11-02 against the implementation,
+the complete test inventory, and the named integration-runner assertions. PC
+sections added or changed since then were checked with the work they describe.
 
-- `python -m compileall -q bc2_frostbite_importer` completed successfully.
-- All 88 dependency-free tests in `tests/test_core.py` passed.
-- The Blender 5.2.2 factory-startup smoke test passed.
+- On 2026-12-21, `python -m compileall -q bc2_frostbite_importer`, all 132
+  dependency-free tests, and the Blender 5.2.2 factory-startup smoke test
+  passed. The PC `MP_001`, AH60, and MI28 retail integrations were rerun and
+  passed.
 - The BF1943 package-wide mesh/UV audit, seven-database/five-map shader audit,
   direct Japanese-infantry/Corsair imports, Coral Sea full-material
-  integration, and sampled-animation retail-media integration were rerun.
-  Other optional retail integrations below remain recorded evidence from
+  integration, and sampled-animation integration were last run for the
+  2026-11-02 audit. They have not been repeated with later importer changes.
+- Other optional retail integrations below remain recorded evidence from
   their named runs, not results inferred from the unit suite.
 
 Synthetic regression coverage, Blender-hosted validation, recorded retail-media
@@ -98,7 +101,7 @@ cryptographic authenticity.
 
 ### Battlefield 1943 complete maps
 
-The map picker found five complete `reduced-level-00`/`terrain-00` pairs. Each
+Level discovery found five complete `reduced-level-00`/`terrain-00` pairs. Each
 was prepared with the shared `levels-common-00` archive and resolved through
 the production semantic graph:
 
@@ -311,7 +314,7 @@ transform counts, asset counts, and serialized enumeration order agree.
 The level DX11 database parser recovered 8,222 unique material keys from a
 26,905,158-byte resource with no trailing bytes.
 
-The final Blender 5.2 integration scene was saved and reopened with:
+The Blender 5.2.2 integration scene was saved and reopened on 2026-12-21 with:
 
 | Measurement | Result |
 |---|---:|
@@ -319,21 +322,22 @@ The final Blender 5.2 integration scene was saved and reopened with:
 | Linked mesh datablocks | 211 |
 | Resolved shader database keys | 418 exact matches |
 | Connected Base Color graphs | 417 |
-| Native file-backed images available after reopen | 196 |
+| Native file-backed images available after reopen | 212 |
 | Matched visible subset slots | 485 of 485 |
 | Explicit unresolved subset slots | 0 |
 | Missing shader database keys | 0 |
-| Terrain world footprint | `-1024..1024` on Blender X and Y |
-| Terrain world elevation | approximately `0..482.43` on Blender Z |
+| Terrain world footprint | `-1024..1016` on Blender X, `-1016..1024` on Y |
+| Terrain world elevation, all tiles | approximately `5.52..284.66` on Blender Z |
 | Central heightfield vertices | 1,048,576 |
-| Median forest-origin terrain offset | approximately `-1.09` Blender units |
+| Median forest-origin terrain offset | approximately `-0.02` Blender units |
 | Water world elevation | approximately `130.5..133.25` on Blender Z |
 | Water topology | 569 of 569 vertices referenced by 1,013 triangles |
 
 The diagnostics Text has ten deduplicated nonvisual-reference descriptions
-covering the 24 raw nonvisual placements, 176 dynamic-transform descriptions, and three
-routes to a physical vertex offset that cannot be exposed because it is a
-verified part-selector field. There were no missing-shader, missing-texture,
+covering the 24 raw nonvisual placements, 176 dynamic-transform descriptions,
+three routes to a physical vertex offset that cannot be exposed because it is a
+verified part-selector field, 29 object shaders without a decoded color, and
+eight unresolved opacities. There were no missing-shader, missing-texture,
 texture-conversion, or unresolved-subset diagnostics.
 
 ### PC all-map structural/material audit
@@ -593,7 +597,7 @@ fog distances are **unknown**.
   subsets; all 23 materials resolved; 56 unique file-backed DDS images; every
   module bound to the same 147-bone `ske01` armature.
 - PC AH60 assembly: 36 ordered source-part collections, 66 surface fragments,
-  27,388 total triangles, 11 resolved source materials, and 14 file-backed
+  27,388 total triangles, 11 resolved source materials, and 15 file-backed
   images. Thirty-four healthy/static collections are visible by default; only
   two blurred high-RPM rotor collections are hidden at collection level. The
   four single-`Wreck` collections remain visible.
@@ -818,9 +822,22 @@ Current tests cover:
   import, including reuse of the materialized ZIP member;
 - synthetic direct and deflated-ZIP extensionless STFS -> FbRB -> MeshData
   end-to-end import, plus progress, cancellation cleanup, cache reuse, and
-  ambiguous ZIP member rejection.
+  ambiguous ZIP member rejection;
+- installed game folders, including patched-archive order and rejection of
+  unsafe or changed input;
+- PC normals behind a verified tangent frame, kept with their vertices when
+  parts are split;
+- PC render-state flags, and refusal of unknown or disputed states;
+- UV routes traced once, and only when read;
+- PC `VisualTerrain` layers, decals, and mask tiles, and rejection of damaged
+  records;
+- terrain, decal, and object color recovery from synthetic shaders, including
+  rejected vertex fields and missing textures;
+- weather state choice, sun direction, light, sky, and fog values.
 
-See [`tests/test_core.py`](../tests/test_core.py).
+See [`tests/test_core.py`](../tests/test_core.py),
+[`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), and
+[`tests/test_weather.py`](../tests/test_weather.py).
 
 Blender-facing validation runs separately:
 

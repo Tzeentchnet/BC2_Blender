@@ -63,12 +63,14 @@ For a source checkout, install the repository root as an extension or add `bc2_f
    folders containing both `level-00.fbrb` and `terrain-00.fbrb`; it does not
    extract every cabinet member or build a bundled game-data manifest.
    **Index All (Slow)** remains an explicit action in the archive panel.
-4. To browse objects associated with a PC or BF1943 map, choose a discovered
+4. To browse objects associated with a PC map, choose a discovered
    level and click **Index Map Objects**. PC preparation uses the level
    `level-00` archive and shared `mp_common`, plus `sp_common` for
-   single-player levels. BF1943 preparation uses the level
-   `reduced-level-00`, its terrain archive, and `levels-common-00`. To assemble
-   the complete map instead, click **Import Map**. The PC resolver/material
+   single-player levels. To assemble
+   the complete map instead, click **Import Map**. BF1943 maps have no picker
+   yet; see [Importing a BF1943 map](#importing-a-bf1943-map). Their import uses
+   the level `reduced-level-00`, its terrain archive, and `levels-common-00`.
+   The PC resolver/material
    path passes a 33-map retail audit, and `MP_001`, `MP_005`, `MP_007`, and
    `SP_04` pass Blender save/reopen checks.
    All five BF1943 graphs resolve; Coral Sea and Iwo Jima pass Blender
@@ -110,17 +112,35 @@ save/reopen. Xbox BC2 maps are not enabled. The manual **Scan Source** action
 reapplies the lightweight catalog scan while preserving a valid source catalog
 and its previously indexed assets instead of resetting them.
 
+### Importing a BF1943 map
+
+The sidebar shows the level picker only for PC sources. A BF1943 level has to
+be named by hand after the package is scanned. Run this in Blender's Python
+console:
+
+```python
+bpy.context.window_manager.bc2_settings.map_name = "CORAL_SEA"
+bpy.ops.bc2.import_map()
+```
+
+The levels are `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`, `WAKE_ISLAND_S`, and
+`WAKE_ISLAND_TUTORIAL`. Once the name is set,
+**File > Import > Bad Company 2 / Frostbite 1 > Import Complete Map** uses it
+too. The name starts as `MP_001`, which is not a BF1943 level.
+
 ### Preferences and session settings
 
 Add-on Preferences store machine-wide configuration:
 
-- the last selected PC/Xbox 360 ISO, Xbox LIVE package, or source ZIP;
+- the last selected PC/Xbox 360 ISO, Xbox LIVE package, source ZIP, or installed
+  game folder;
 - the asset cache directory and an **Open Cache Folder** action;
 - default axis conversion, UV flip, scale, Z-only, terrain-resolution,
-  material, composite-visibility, destruction-state, sun-and-sky, and related-animation options;
+  material, composite-visibility, destruction-state, sun-and-sky,
+  linked-vehicle, and related-animation options;
 - whether detailed JSON diagnostics Text datablocks are created.
 
-The ISO path is no longer stored in new `.blend` scene settings. The
+The source path is not stored in new `.blend` scene settings. The
 **Frostbite** sidebar keeps filters, selections, map input, status, and current
 import-option overrides only for the Blender session. Use **Reset to Preference
 Defaults** in **Import Settings** to discard those overrides. The File > Import
@@ -255,7 +275,7 @@ package indexes 85 archives and 29,850 active assets.
 | `XenonTexture` | Untiles Xbox 360 surfaces, fixes compressed-block byte order, converts to DDS, and creates an Image plus node material. DXT1 (including format code 3), DXT3, DXT5, ARGB8888, and L8 headers are recognized. Grouped, padded mip allocations import their base level so Blender can generate lower display mips. |
 | `TerrainHeightfield` | Creates a Blender terrain mesh with configurable sampling. The 1024-edge default preserves the complete `MP_001` playable heightfield; lower settings are explicit previews. |
 | Other binary `.dbx` | Converts the implemented Frostbite binary subset to XML in a Blender Text datablock for inspection. Arbitrary instances and fields are not converted into native Blender data, and the XML is not editable round-trip source. |
-| PC complete map | Resolves direct and compact-group placements into linked Blender objects; imports all level heightfields and water; combines mesh subsets; and applies the selected material mode. A JSON diagnostics Text datablock and diagnostic empty are created only when detailed diagnostics are enabled. |
+| PC complete map | Resolves direct and compact-group placements into linked Blender objects; imports all level heightfields, water, terrain layers, ground decals, and the starting sun and sky; combines mesh subsets; and applies the selected material mode and destruction state. A JSON diagnostics Text datablock and diagnostic empty are created only when detailed diagnostics are enabled. |
 | BF1943 complete map | Resolves the same static placement foundation from `reduced-level-00`, terrain, and `levels-common-00`; imports heightfields and water; preserves linked mesh reuse; and uses verified version-117 Xbox material keys and texture bindings. The Coral Sea carrier has a verified three-UV base/palette/AO fetch path. Complete Xenos shader arithmetic and general physical UV routing remain unsupported, so other generated Blender roles/graphs are preview heuristics with a persistent diagnostic. |
 | Other resources | Extracts the original resource to the cache without pretending that a native import succeeded. |
 
@@ -392,21 +412,23 @@ exporter specification.
 
 The validated `MP_001` scene reopens with 5,380 placements, 211 linked mesh
 datablocks, 13 terrain tiles, one water mesh, 418 exact shader-key matches, 417
-connected Base Color graphs, and 196 available file-backed images.
+connected Base Color graphs, and 212 available file-backed images.
 Terrain and water remain in the heightfield's already-world-space frame; a
-ground-contact check measures a -1.09-unit median forest-origin offset. All 485
-visible subset slots resolve by source naming. The diagnostics Text preserves the ten distinct nonvisual-reference
-descriptions from 24 raw placements, 176 dynamic
-UV transforms, and three routes blocked by verified part-selector fields.
+ground-contact check measures a -0.02-unit median forest-origin offset. All 485
+visible subset slots resolve by source naming. The diagnostics Text preserves
+the ten distinct nonvisual-reference descriptions from 24 raw placements, 176
+dynamic UV transforms, three routes blocked by verified part-selector fields, 29
+object shaders without a decoded color, and eight unresolved opacities.
 
-The BF1943 map picker exposes `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`,
+BF1943 level discovery finds `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`,
 `WAKE_ISLAND_S`, and `WAKE_ISLAND_TUTORIAL`. All five static graphs resolve.
 Reduced-resolution Blender runs saved and reopened Coral Sea with 2,889
 placements, 29 linked variants, 71 source materials, 91 source images, one
 terrain tile, and one water mesh, and Iwo Jima with 3,672 placements, 110
 linked variants, 263 source materials, 207 source images, 13 terrain tiles,
 and one water mesh. These checks verify construction, material identity,
-texture selection, and persistence, not Xbox renderer parity. Each scene retains an explicit `unsupported_xbox_shader_bytecode` diagnostic
+texture selection, and persistence, not Xbox renderer parity. Each scene
+retains an explicit `unsupported_xbox_shader_bytecode` diagnostic
 because complete compiled arithmetic and general physical UV routing remain
 unknown.
 
@@ -455,7 +477,7 @@ including fragments split into otherwise healthy part collections. Fragments
 with one `Wreck` occurrence remain visible inside single-`Wreck` part
 collections. Known
 doors, rotors, wheels, and wings use their decoded retail bind transforms.
-The import resolves 11 source materials and 14 file-backed images using a
+The import resolves 11 source materials and 15 file-backed images using a
 matching retail level DX11 database. The reported
 `01_lod0_WreckPartTail_Main.001` piece is verified as authored LOD0 with 948
 vertices and 722 triangles, compared with 434/251 at LOD1 and 56/34 at LOD2.
@@ -612,9 +634,13 @@ Format behavior was studied and validated against:
 
 - [AnirohDev/FBOneTools](https://github.com/AnirohDev/FBOneTools)
 - [Powback/Bad-Company-2-Map-Editor](https://github.com/powback/Bad-Company-2-Map-Editor)
+- [openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter)
 - Local Frostbite research tools supplied for this project
 
-The extension is a Python 3 implementation designed for Blender and does not bundle code executables or copyrighted game assets from those projects.
+The PC render-state bit meanings, the PC `VisualTerrain` layout, and the way maps
+choose their weather come from bc2-exporter. The extension is a Python 3
+implementation designed for Blender and does not bundle code, executables, or
+copyrighted game assets from those projects.
 
 Battlefield, Frostbite, Electronic Arts, and DICE are trademarks of their respective owners. Use the importer only with game media and assets you are legally permitted to access.
 
@@ -656,7 +682,9 @@ An optional reproducible performance benchmark is also available:
 blender --background --factory-startup --python tests\benchmark_blender_import.py
 ```
 
-The tests cover PC/Xbox mesh byte order, shared composite index streams,
+The tests cover installed-folder reading, stored PC normals, PC render state,
+PC terrain layers and decals, weather, object and terrain shader decoding,
+PC/Xbox mesh byte order, shared composite index streams,
 source part-ID inference, lossless splitting, little-/big-endian composite
 bind records, modular DBX resolution, repeated skinned-track component
 transforms, and vehicle state classification,
@@ -874,8 +902,8 @@ blender --background --factory-startup `
 
 It verifies 24 source parts, 44 surface fragments, 21,032 imported triangles,
 the byte-32 part selector and 24/28/36/40 coordinate layout across all ten
-LOD0 subsets, shader-verified Main/MainMetal texture routing, the 36-vertex
-transmissive windshield, and save/reopen persistence.
+LOD0 subsets, shader-verified Main/MainMetal texture routing and color
+constants, the 36-vertex transmissive windshield, and save/reopen persistence.
 
 The broader vehicle declaration/material check is:
 

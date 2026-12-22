@@ -252,9 +252,10 @@ to about 1.45 billion Python calls. Blender mesh construction took about 0.17
 seconds, confirming that NumPy batching was already effective and not the T90
 bottleneck.
 
-With the three map payloads and converted DDS files warm in the cache, the
-real-media Blender integration runner assembled, saved, reopened, and validated
-the complete `MP_001` foundation in about 5.5 seconds on the tested machine.
+An early version assembled, saved, reopened, and validated `MP_001` in about 5.5
+seconds with a warm cache. It had no terrain layers, decals, stored normals, or
+decoded object colors. For current times, see
+[Repository and map caches](#repository-and-map-caches).
 Cold cabinet extraction, payload materialization, and texture conversion add
 source- and hardware-dependent time.
 

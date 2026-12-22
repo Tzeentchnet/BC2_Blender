@@ -2,17 +2,16 @@
 
 ## Audit status
 
-This document was audited on 2026-11-02 against the current shader parser,
+The whole document was last audited on 2026-11-02 against the shader parser,
 catalog/repository lookup, Blender material construction, unit tests, smoke
-assertions, and named retail-media audit scripts.
+assertions, and named retail-media audit scripts. The BF1943 results come from
+that audit. PC sections added or changed since then were checked with the work
+they describe.
 
-- `python -m compileall -q bc2_frostbite_importer` completed successfully.
-- All 88 dependency-free tests in `tests/test_core.py` passed.
-- The Blender 5.2.2 factory-startup smoke test passed. Optional retail-media
-  integrations were not all rerun; the BF1943 package-wide mesh audit,
-  direct Japanese-infantry/Corsair material imports, and Coral Sea
-  full-material save/reopen integration were rerun. Other numeric retail
-  results remain recorded evidence from the named Blender 5.2/5.2.2 runs.
+On 2026-12-21 the 132 dependency-free tests, the Blender 5.2.2 factory-startup
+smoke test, and the retail `MP_001`, AH60, and MI28 integrations passed. Other
+numeric retail results remain recorded evidence from the named Blender
+5.2/5.2.2 runs.
 
 The terms **verified**, **implemented**, **heuristic**, and **unknown** follow
 the [documentation confidence labels](README.md#confidence-labels). The full
@@ -40,8 +39,8 @@ resource names, dimensions, variants, and bounded UV-route analysis. This is
 not equivalent to recovering arbitrary shader arithmetic: the MedKit
 `plastic` surface below remains the only path whose complete detail-normal
 calculation has been reproduced exactly. Most PC object colors are decoded
-separately; see [PC object shader colors](#pc-object-shader-colors). Xbox compiled shader arithmetic is
-not interpreted.
+separately; see [PC object shader colors](#pc-object-shader-colors). Xbox
+compiled shader arithmetic is not interpreted.
 
 ## Import material modes
 
@@ -873,7 +872,7 @@ vehicle-name or fixed-level table.
 The AH60's `MP_004` records exactly match its composite mesh/shader keys. The
 validated import resolves 11 visible surface families, including Main, Wreck,
 metal, cockpit/interior, glass, lights, minigun, and blurred rotors, and loads
-14 file-backed images. The material graph uses the same reflected texture-role
+15 file-backed images. The material graph uses the same reflected texture-role
 pipeline as complete maps. This solves source bindings, not vehicle runtime
 behavior; rotor animation, damage switching, lighting constants, and exact
 blend arithmetic remain outside the current scope.
@@ -1377,7 +1376,7 @@ reproduction. Class-to-texture matching and the 16 m detail repeat are
 decals with material references, tiled source mask bounds, pixels-per-meter
 values, and Road spline links. Runtime `VisualTerrain` records and a
 2048 x 1024 format-code-3 `MaskTileAtlas` compile those authoring records, but
-which this fallback does not use. These terrain decals are also separate from the
+this fallback does not use them. These terrain decals are also separate from the
 mesh-material `Decal_Atlas_001` binding discussed above. None of this preview
 selection is an exporter-safe terrain-material specification.
 
