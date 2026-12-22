@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "bc2_frostbite_importer"
-version = "0.8.0"
+version = "0.9.0"
 name = "Bad Company 2 Frostbite Importer"
 tagline = "Import Frostbite 1 assets and maps from BC2 and BF1943"
 maintainer = "BC2 Blender Contributors"

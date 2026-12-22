@@ -39,8 +39,9 @@ alone and must be verified here before the docs call it **verified**.
 - **Installed game check:** test the folder source with a real installed and
   patched copy, including the `Package` load order. Then consider finding EA
   and Steam installs automatically.
-- **BF1943 map recheck:** run the destroyed-part rule, the transform fix, and
-  the map test on the five BF1943 maps. This needs the BF1943 package.
+- **BF1943 map recheck:** run the destroyed-part rule, the transform fix, the
+  map panel, and the map test on the five BF1943 maps. This needs the BF1943
+  package.
 - **One-piece props:** rigid and skinned props have health states but no parts,
   so **Destroyed** leaves them whole. Find out whether a prop with one
   component can be left out safely.
