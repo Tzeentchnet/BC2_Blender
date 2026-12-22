@@ -46,8 +46,6 @@ alone and must be verified here before the docs call it **verified**.
   component can be left out safely.
 - **Destruction in the game:** compare the damaged and destroyed states with
   in-game images.
-- **MI28 check:** the MI28 integration test fails on its Main/MainMetal
-  material.
 - **DBX byte arrays:** the value type handled as a fallback is a counted byte
   array. The count was 1 in all 3.6 million cases checked, so nothing is known
   to break today.

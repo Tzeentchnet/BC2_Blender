@@ -4365,13 +4365,10 @@ def _surface_binding_uv_scale(
     family = _verified_surface_family(surface)
     if family == "AH60_MAIN" and binding.index == 5:
         return (15.0, 15.0)
-    if (
-        family == "MI28_MAIN"
-        and binding.index == 6
-        or family == "MI28_MAIN_METAL"
-        and binding.index == 7
-    ):
+    if family == "MI28_MAIN" and binding.index == 6:
         return (10.0, 10.0)
+    if family == "MI28_MAIN_METAL" and binding.index == 7:
+        return (20.0, 20.0)
     if family == "MINIGUN_MAIN" and binding.index == 3:
         return (13.0, 13.0)
     if family == "CORSAIR_MAIN" and binding.index == 2:
@@ -5401,6 +5398,9 @@ def _configure_verified_surface_material(
             if main_metal
             else "MP_005 vertex shaders 751/1049 and pixel shaders 3/1454"
         )
+        # The two shaders share their layout but not their constants.
+        dirt_bias = 0.04 if main_metal else 0.045
+        detail_factor = 1.0 if main_metal else 0.725
         return _configure_verified_vehicle_main(
             material,
             nodes,
@@ -5415,14 +5415,14 @@ def _configure_verified_surface_material(
             detail_index=first_index + 4,
             dirt_channel="Red",
             dirt_scale=0.3,
-            dirt_bias=0.045,
-            detail_factor=0.725,
+            dirt_bias=dirt_bias,
+            detail_factor=detail_factor,
             detail_label="Mi28Havoc_D x 2",
-            lighting_repeat=10.0,
+            lighting_repeat=20.0 if main_metal else 10.0,
             color_model=(
                 "Mi28Havoc_C blended to Symbols_Rus by alpha, "
-                "DirtMaskRGB red x0.3 + 0.045, then Mi28Havoc_D "
-                "detail modulation x0.725"
+                f"DirtMaskRGB red x0.3 + {dirt_bias:g}, then Mi28Havoc_D "
+                f"detail modulation x{detail_factor:g}"
             ),
             evidence=evidence,
         )

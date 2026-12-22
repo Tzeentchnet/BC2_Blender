@@ -112,6 +112,18 @@ def _texture_routes(material):
     }
 
 
+def _color_constants_match(material, prefix, dirt_bias, detail_factor):
+    nodes = material.node_tree.nodes
+    bias = nodes.get(f"BC2 {prefix} dirt bias")
+    detail = nodes.get(f"BC2 {prefix} detail modulation")
+    return (
+        bias is not None
+        and detail is not None
+        and abs(bias.inputs[1].default_value - dirt_bias) < 1e-6
+        and abs(detail.inputs["Fac"].default_value - detail_factor) < 1e-6
+    )
+
+
 def main():
     arguments = _arguments()
     output = Path(arguments.output)
@@ -257,19 +269,21 @@ def main():
             index + 1: route
             for index, route in expected_main_routes.items()
         }
+        expected_metal_routes[7] = ("UV1", (20.0, 20.0))
         if (
             main.get("bc2_material_family") != "MI28 main"
             or _texture_routes(main) != expected_main_routes
-            or main.node_tree.nodes.get(
-                "BC2 MI28 main detail modulation"
-            )
-            is None
+            or not _color_constants_match(main, "MI28 main", 0.045, 0.725)
             or main_metal.get("bc2_material_family")
             != "MI28 main metal"
             or _texture_routes(main_metal) != expected_metal_routes
+            or not _color_constants_match(
+                main_metal, "MI28 main metal", 0.04, 1.0
+            )
         ):
             raise AssertionError(
-                "MI28 Main/MainMetal material decoding is incorrect"
+                "MI28 Main/MainMetal material decoding is incorrect: "
+                f"{_texture_routes(main)} {_texture_routes(main_metal)}"
             )
 
         glass_shader = next(

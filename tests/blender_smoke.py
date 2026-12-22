@@ -3366,11 +3366,38 @@ def _test_verified_vehicle_material_graphs():
             mi28_metal_surface,
             mi28_metal_bindings[5],
         )
-        != (10.0, 10.0)
+        != (20.0, 20.0)
     ):
         raise AssertionError(
             "Verified MI28 MainMetal routing is incorrect"
         )
+
+    material = bpy.data.materials.new("BC2 Verified MI28 MainMetal")
+    nodes, links, shader = blender_addon._material_nodes(material)
+    texture_nodes = []
+    for binding, role in zip(mi28_metal_bindings, mi28_metal_roles):
+        node = nodes.new("ShaderNodeTexImage")
+        node.name = f"t{binding.index}"
+        texture_nodes.append((binding, role, node))
+    if not blender_addon._configure_verified_surface_material(
+        material,
+        mi28_metal_surface,
+        nodes,
+        links,
+        shader,
+        texture_nodes,
+    ):
+        raise AssertionError("Verified MI28 MainMetal graph was not created")
+    # MainMetal has its own dirt bias and applies the detail in full.
+    dirt_bias = nodes["BC2 MI28 main metal dirt bias"].inputs[1]
+    detail_factor = nodes["BC2 MI28 main metal detail modulation"].inputs[
+        "Fac"
+    ]
+    if (
+        abs(dirt_bias.default_value - 0.04) > 1e-6
+        or abs(detail_factor.default_value - 1.0) > 1e-6
+    ):
+        raise AssertionError("MI28 MainMetal color constants are incorrect")
 
     minigun_surface = SurfaceShader(
         "Minigun_Main",

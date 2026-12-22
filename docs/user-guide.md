@@ -471,9 +471,9 @@ The validated MI28 vehicle assembly creates 24 source-part collections and 44
 surface fragments totaling 21,032 imported triangles. Its LOD0 MeshData uses
 the byte-32 composite part selector and exposes byte 24/28/36/40 as
 `UVMap`/`UV1`/`UV2`/`UV3`. Retail `MP_005` shader disassembly routes the main
-normal/detail through `UVMap`, color and the 10x generic mask through `UV1`,
-Russian symbols through `UV2`, and dirt through `UV3`. Main and MainMetal
-receive their recovered color graphs. The textureless
+normal/detail through `UVMap`, color and the generic mask (10x on Main, 20x on
+MainMetal) through `UV1`, Russian symbols through `UV2`, and dirt through
+`UV3`. Main and MainMetal receive their recovered color graphs. The textureless
 `06_lod0_Windshields_Glass` surface receives a transmissive view-angle glass
 graph rather than an opaque fallback.
 

@@ -382,11 +382,9 @@ custom normals on all 211 mesh variants. The character, Japanese infantry,
 Scout, Raven, prop, and three vehicle integration checks also pass, which
 covers rigid, composite, and skinned meshes.
 
-Two older failures showed up during this work and are not caused by it:
-
-- `blender_mi28_integration.py` stops at its Main/MainMetal material check.
-- Ten character MeshData resources are rejected with "PC declared UV channels
-  are invalid". They include the `US_03` and `US_04` LOD0 bodies.
+One older failure showed up during this work and is not caused by it: ten
+character MeshData resources are rejected with "PC declared UV channels are
+invalid". They include the `US_03` and `US_04` LOD0 bodies.
 
 ### PC render state
 
@@ -646,9 +644,11 @@ fog distances are **unknown**.
 - PC MI28 assembly: 24 source parts, 44 surface fragments, and 21,032 imported
   triangles. All ten LOD0 subsets retain the byte-32 part-selector declaration
   and coordinate offsets 24/28/36/40. Main and MainMetal use their verified
-  normal, color, symbol, dirt, detail, and 10x mask routes. The 36-vertex,
-  20-triangle `lod0_Windshields_Glass` surface uses transmissive view-angle
-  opacity and retains its graph after save/reopen.
+  normal, color, symbol, dirt, detail, and mask routes. The mask repeats 10x on
+  Main and 20x on MainMetal; an earlier version of this page gave 10x for both,
+  which the MainMetal shaders contradict. The 36-vertex, 20-triangle
+  `lod0_Windshields_Glass` surface uses transmissive view-angle opacity and
+  retains its graph after save/reopen.
 - PC vehicle declaration and shader survey: all 62 unique cataloged vehicle
   LOD0 MeshData resources parse: 21 type-0, nine type-1, and 32 type-2
   resources, covering 240 subsets/surfaces. Every standard shader layout
@@ -1001,8 +1001,9 @@ blender --background --factory-startup `
 
 The PC MI28 runner checks the distinct byte-32 composite declaration,
 24/28/36/40 UV layers across all ten LOD0 subsets, 24 parts, 44 surface
-fragments, 21,032 imported triangles, Main/MainMetal material routes, and the
-transmissive windshield before and after save/reopen:
+fragments, 21,032 imported triangles, Main/MainMetal material routes and color
+constants, and the transmissive windshield before and after save/reopen. It
+passes in Blender 5.2.2:
 
 ```powershell
 blender --background --factory-startup `

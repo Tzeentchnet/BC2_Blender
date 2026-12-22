@@ -985,13 +985,23 @@ Pixel shader `3` samples:
 | `t5` | `Mi28Havoc_D` | byte-24 `UVMap` |
 | `t6` | `Msk_Generic` | byte-28 `UV1` repeated 10x |
 
-MainMetal pixel shaders `513` and `762` use the same effective routes with
-bindings shifted to `t2` through `t7`. **Implemented from verified shader
-evidence**, the Blender graph blends the base color to Russian symbols by
-symbol alpha, adds dirt red times `0.3` plus `0.045`, then applies
-`Mi28Havoc_D` modulation with factor `0.725`. The generic mask remains at its
-verified coordinate and scale while its outdoor-light interaction remains
-Blender-native.
+MainMetal pixel shaders `513` and `762` read the same UV channels with bindings
+shifted to `t2` through `t7`, but have their own constants:
+
+| Constant | Main `3`/`1454` | MainMetal `513`/`762` |
+|---|---:|---:|
+| `Msk_Generic` repeat | 10 | 20 |
+| Dirt red factor | 0.3 | 0.3 |
+| Dirt bias | 0.045 | 0.040 |
+| `Mi28Havoc_D` modulation | 0.725 | 1.0 (full) |
+
+These values are **verified on PC retail `MP_005`** in the disassembly of all
+four pixel shaders. **Implemented from verified shader evidence**, the Blender
+graph blends the base color to Russian symbols by symbol alpha, adds the dirt
+term, then applies the `Mi28Havoc_D` modulation. The generic mask remains at
+its verified coordinate and scale while its outdoor-light interaction remains
+Blender-native. MainMetal's environment reflection (`t1`) is not
+reconstructed.
 
 MI28 Glass has no material texture binding. Pixel shader `1221` computes a
 cubic view-angle opacity; lit permutations `1346` and `1655` multiply the
