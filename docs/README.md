@@ -75,8 +75,9 @@ skeletons and animations are verified, while Xbox BC2 Granny compatibility
 remains unknown.
 
 The source media is always read-only. Cached ZIP source members, cabinets,
-extracted archives, resources, and converted DDS files are disposable
-derivatives.
+extracted archives, resources, and converted DDS files are derivatives that the
+importer can create again. Saved `.blend` files load their textures from there; see
+[Cache behavior](user-guide.md#cache-behavior).
 
 ## Implementation map
 
@@ -89,7 +90,8 @@ derivatives.
 | MSI mapping | [`core/msi.py`](../bc2_frostbite_importer/core/msi.py) |
 | Installed PC game folder | [`core/installed.py`](../bc2_frostbite_importer/core/installed.py) |
 | Platform source abstraction | [`core/source.py`](../bc2_frostbite_importer/core/source.py) |
-| Cache, archive indexing, and asset reads | [`core/repository.py`](../bc2_frostbite_importer/core/repository.py) |
+| Archive indexing, asset reads, and unpacked archives | [`core/repository.py`](../bc2_frostbite_importer/core/repository.py) |
+| Cache contents and cleanup | [`core/cache.py`](../bc2_frostbite_importer/core/cache.py) |
 | FbRB | [`core/fbrb.py`](../bc2_frostbite_importer/core/fbrb.py) |
 | SQLite catalog | [`core/catalog.py`](../bc2_frostbite_importer/core/catalog.py) |
 | Mesh and water | [`core/mesh.py`](../bc2_frostbite_importer/core/mesh.py) |
@@ -106,8 +108,10 @@ derivatives.
 | Level resolution | [`core/level.py`](../bc2_frostbite_importer/core/level.py) |
 | PC DX11 and BF1943 Xbox shader databases | [`core/shaderdb.py`](../bc2_frostbite_importer/core/shaderdb.py) |
 | Blender conversion | [`blender_addon.py`](../bc2_frostbite_importer/blender_addon.py) |
-| Regression fixtures | [`tests/test_core.py`](../tests/test_core.py), [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), [`tests/test_weather.py`](../tests/test_weather.py) |
-| Blender smoke test | [`tests/blender_smoke.py`](../tests/blender_smoke.py) |
+| Regression fixtures | [`tests/test_core.py`](../tests/test_core.py), [`tests/test_cache.py`](../tests/test_cache.py), [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), [`tests/test_weather.py`](../tests/test_weather.py) |
+| Blender smoke test | [`tests/blender_smoke.py`](../tests/blender_smoke.py), with made-up sources from [`tests/synthetic_sources.py`](../tests/synthetic_sources.py) |
+| Operator access for Blender tests | [`tests/blender_operators.py`](../tests/blender_operators.py) |
+| Automatic checks on GitHub | [`.github/workflows/tests.yml`](../.github/workflows/tests.yml) |
 
 ## General rules for format work
 

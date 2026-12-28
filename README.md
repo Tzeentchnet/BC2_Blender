@@ -101,9 +101,10 @@ options, material modes, and character or vehicle assembly behavior are in the
 ## Good to know
 
 - Source media is always read-only.
-- The cache can become large, especially after **Index All (Slow)** or a map
-  import. Its location is configurable, and generated data can be recreated
-  from the source file.
+- The cache can grow to many gigabytes, especially after **Index All (Slow)** or
+  map imports. **Clean Up Cache** in the add-on preferences shows what uses the
+  space and deletes what you choose.
+- Saved `.blend` files load their textures from the cache unless you pack them.
 - A ZIP source is materialized once into the fingerprinted cache so the
   filesystem readers retain bounded random access. Allow free space for the
   member's full uncompressed size; later imports reuse that cached copy.

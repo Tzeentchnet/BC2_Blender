@@ -11,21 +11,16 @@ import sys
 import time
 import traceback
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
+from unittest.mock import patch
 
 import bpy
+import numpy
 from mathutils import Vector
 
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bc2_frostbite_importer import blender_addon
-from bc2_frostbite_importer.core.level import (
-    LevelResolver,
-    index_level_archives,
-)
-from bc2_frostbite_importer.core.repository import AssetRepository
+from blender_operators import OperatorSession
 from bc2_frostbite_importer.core.source import PC_SOURCE_KINDS
 
 
@@ -45,26 +40,6 @@ def _arguments():
         default="INTACT",
     )
     return parser.parse_args(arguments)
-
-
-def _progress(prefix):
-    last = [-1]
-
-    def report(current, total, label):
-        percentage = int(current / max(1, total) * 100)
-        if percentage != last[0]:
-            print(f"{prefix} {percentage:3d}% {label}", flush=True)
-            last[0] = percentage
-
-    return report
-
-
-def _scene_progress(fraction, label):
-    print(f"CREATE {fraction * 100:5.1f}% {label}", flush=True)
-
-
-def _resolve_progress(fraction, label):
-    print(f"RESOLVE {fraction * 100:5.1f}% {label}", flush=True)
 
 
 def _validate_resolved_model(level_scene):
@@ -169,11 +144,6 @@ def _validate_bf1943_saved_scene(
     terrain_neighbor_p95 = None
     terrain_height_span = None
     if expected["level"] == "CORAL_SEA":
-        numpy_module = blender_addon._np
-        if numpy_module is None:
-            raise AssertionError(
-                "NumPy is required for BF1943 terrain continuity validation"
-            )
         adjacent_differences = []
         height_min = math.inf
         height_max = -math.inf
@@ -184,9 +154,9 @@ def _validate_bf1943_saved_scene(
                 raise AssertionError(
                     "Coral Sea terrain is not a square sample grid"
                 )
-            coordinates = numpy_module.empty(
+            coordinates = numpy.empty(
                 vertex_count * 3,
-                dtype=numpy_module.float32,
+                dtype=numpy.float32,
             )
             obj.data.vertices.foreach_get("co", coordinates)
             heights = coordinates[2::3].reshape(side, side)
@@ -194,18 +164,18 @@ def _validate_bf1943_saved_scene(
             height_max = max(height_max, float(heights.max()))
             adjacent_differences.extend(
                 (
-                    numpy_module.abs(
-                        numpy_module.diff(heights, axis=0)
+                    numpy.abs(
+                        numpy.diff(heights, axis=0)
                     ).reshape(-1),
-                    numpy_module.abs(
-                        numpy_module.diff(heights, axis=1)
+                    numpy.abs(
+                        numpy.diff(heights, axis=1)
                     ).reshape(-1),
                 )
             )
         terrain_height_span = height_max - height_min
         terrain_neighbor_p95 = float(
-            numpy_module.percentile(
-                numpy_module.concatenate(adjacent_differences),
+            numpy.percentile(
+                numpy.concatenate(adjacent_differences),
                 95,
             )
         )
@@ -1572,46 +1542,36 @@ def main():
     level_name = args.level.strip().upper()
     output = Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    settings = SimpleNamespace(
-        axis_conversion=True,
-        unit_scale=1.0,
-        flip_v=True,
-        include_z_only=False,
-        terrain_resolution=args.terrain_resolution,
-        material_mode=("PLACEHOLDER" if args.no_materials else "FULL"),
-        composite_visibility="DEFAULT_STATE",
-        destruction_state=args.destruction_state,
-        create_diagnostics=True,
-    )
-
     started = time.perf_counter()
-    repository = AssetRepository(args.source, args.cache)
+    session = OperatorSession(args.cache)
+    results = []
     try:
-        if repository.needs_scan():
-            failures = repository.scan(_progress("SCAN"))
-            if failures:
-                raise RuntimeError(f"Disc scan had {len(failures)} failure(s)")
-        archives = index_level_archives(
-            repository,
-            level_name,
-            _progress("INDEX"),
+        status = session.open(args.source)
+        if "failed" in status:
+            raise RuntimeError(f"Source scan: {status}")
+        session.options(
+            terrain_resolution=args.terrain_resolution,
+            material_mode="PLACEHOLDER" if args.no_materials else "FULL",
+            destruction_state=args.destruction_state,
+            create_diagnostics=True,
         )
-        print("RESOLVE placement graph", flush=True)
-        is_pc = repository.kind in PC_SOURCE_KINDS
-        level_scene = LevelResolver(
-            repository,
-            level_name,
-            archives,
-        ).resolve(_resolve_progress)
+        is_pc = session.settings.source_kind in PC_SOURCE_KINDS
+
+        # Keep what the operator resolved and created for the checks below.
+        create_level_scene = session.addon._create_level_scene
+
+        def record(context, repository, level_scene, *args):
+            result = create_level_scene(
+                context, repository, level_scene, *args
+            )
+            results.append((level_scene, result))
+            return result
+
+        with patch.object(session.addon, "_create_level_scene", record):
+            imported = session.import_map(level_name)
+        print(imported.status, flush=True)
+        ((level_scene, result),) = results
         _validate_resolved_model(level_scene)
-        result = blender_addon._create_level_scene(
-            bpy.context,
-            repository,
-            level_scene,
-            archives,
-            settings,
-            _scene_progress,
-        )
         summary = result["summary"]
         root_name = result["root"].name
         bpy.context.scene["bc2_level"] = level_name
@@ -1623,7 +1583,7 @@ def main():
             bpy.ops.file.pack_all()
         bpy.ops.wm.save_as_mainfile(filepath=str(output), check_existing=False)
     finally:
-        repository.close()
+        session.close()
 
     bpy.ops.wm.open_mainfile(filepath=str(output), load_ui=False)
     saved = (

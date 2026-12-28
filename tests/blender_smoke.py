@@ -22,7 +22,7 @@ from mathutils import Vector
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 from bc2_frostbite_importer import blender_addon
 from bc2_frostbite_importer.core.assembly import AssemblyPart
@@ -73,6 +73,9 @@ from bc2_frostbite_importer.core.visualterrain import (
 )
 from bc2_frostbite_importer.core.weather import LevelWeather, sun_direction
 from bc2_frostbite_importer.expression_nodes import ExpressionNodes
+
+import synthetic_sources
+from blender_operators import OperatorSession
 
 
 def _assert_vector(actual, expected):
@@ -5102,6 +5105,161 @@ def _test_armature_and_action(context):
         raise AssertionError(f"The scene does not match the clip: {timeline()}")
 
 
+def _cached_names(folder: Path) -> set[str]:
+    return {path.name for path in folder.iterdir() if any(path.glob("*"))}
+
+
+def _test_operator_workflows():
+    """Choose a source, index it and import from it, as a user does."""
+    source = synthetic_sources
+    with tempfile.TemporaryDirectory() as temporary:
+        folder = Path(temporary)
+        session = OperatorSession(folder / "cache")
+        try:
+            game = source.make_installed_game(folder / "game")
+            package = source.make_battlefield_1943_package(folder / "package")
+            _test_installed_game_workflow(session, game)
+            _test_cache_cleanup(session, game, package)
+            _test_battlefield_1943_workflow(session, package)
+        finally:
+            session.remove()
+
+
+def _test_single_imports(session):
+    """Import what both platforms store in the same way."""
+    source = synthetic_sources
+    crate = session.import_asset(f"{source.CRATE_MESH}.res")
+    root = crate.only("root_collections")
+    if (
+        root["bc2_asset_path"] != f"{source.CRATE_MESH}.res"
+        or len(crate.only("mesh_objects").data.polygons) != 1
+        or crate.only("materials")["bc2_surface_name"] != "triangle"
+    ):
+        raise AssertionError(f"Wrong prop import: {crate.status}")
+
+    soldier = session.import_asset(f"{source.SOLDIER_MESH}.res")
+    armature = soldier.only("armature_objects")
+    if (
+        [bone.name for bone in armature.data.bones] != ["root", "child"]
+        or soldier.only("mesh_objects").parent != armature
+        or armature["bc2_asset_path"] != f"{source.SKELETON}.res"
+    ):
+        raise AssertionError(f"Wrong skinned mesh import: {soldier.status}")
+
+    mesh = session.import_asset(f"{source.CRATE_MESH}_lod0_data.res")
+    if len(mesh.only("mesh_objects").data.vertices) != 3:
+        raise AssertionError(f"Wrong mesh data import: {mesh.status}")
+    skeleton = session.import_asset(f"{source.SKELETON}.res")
+    if len(skeleton.only("armature_objects").data.bones) != 2:
+        raise AssertionError(f"Wrong skeleton import: {skeleton.status}")
+    clip = session.import_asset(f"{source.ANIMATION}.res")
+    if clip.only("actions")["bc2_asset_path"] != f"{source.ANIMATION}.res":
+        raise AssertionError(f"Wrong animation import: {clip.status}")
+
+    sound = session.import_asset(source.SOUND)
+    path = Path(sound.status.partition(" to ")[2])
+    if sound.objects or path.read_bytes() != source.SOUND_DATA:
+        raise AssertionError(f"Wrong raw extraction: {sound.status}")
+    path.unlink()
+    if (
+        bpy.ops.bc2.extract_selected() != {"FINISHED"}
+        or path.read_bytes() != source.SOUND_DATA
+    ):
+        raise AssertionError("Extract Raw did not write the asset")
+
+
+def _test_installed_game_workflow(session, game: Path):
+    source = synthetic_sources
+    session.open(game)
+    settings = session.settings
+    if (
+        settings.source_kind != "PC_FOLDER"
+        or [item.name for item in settings.available_maps] != [source.LEVEL]
+        or len(settings.archives) != 3
+        or settings.indexed_asset_count
+    ):
+        raise AssertionError(f"Wrong scan of a game folder: {settings.status}")
+    session.index_archive(source.LEVEL_ARCHIVE)
+    if [item.indexed for item in settings.archives] != [True, False, False]:
+        raise AssertionError("Index Selected Archive indexed something else")
+
+    _test_single_imports(session)
+    text = session.import_asset(f"{source.CRATE}.dbx").only("texts")
+    if 'type="Entity.StaticModelEntityData"' not in text.as_string():
+        raise AssertionError("A DBX asset was not imported as text")
+
+    # The map also needs two archives that nothing has indexed yet.
+    level = session.import_map(source.LEVEL.lower())
+    crate = next(obj for obj in level.mesh_objects if "Crate" in obj.name)
+    x, y, z = source.CRATE_POSITION
+    bpy.context.view_layer.update()
+    if (
+        len(level.mesh_objects) != 2
+        or tuple(crate.matrix_world.translation) != (x, -z, y)
+        or not all(item.indexed for item in _refreshed_archives(session))
+    ):
+        raise AssertionError(f"Wrong map import: {level.status}")
+    terrain = session.import_asset(f"{source.TERRAIN}.Heightfield-0.res")
+    if len(terrain.only("mesh_objects").data.vertices) != 16:
+        raise AssertionError(f"Wrong terrain import: {terrain.status}")
+
+
+def _refreshed_archives(session):
+    if bpy.ops.bc2.refresh_archives() != {"FINISHED"}:
+        raise AssertionError("The archive list was not refreshed")
+    return session.settings.archives
+
+
+def _test_cache_cleanup(session, game: Path, package: Path):
+    source = synthetic_sources
+    cache = session.repository.source_cache
+    leftover = cache / "bc2-cab-left"
+    leftover.mkdir()
+    (leftover / "part.fbrb").write_bytes(b"part")
+    if _cached_names(cache) != {"payloads", "assets", leftover.name}:
+        raise AssertionError(f"Unexpected cache: {_cached_names(cache)}")
+
+    if bpy.ops.bc2.scan_source() != {"RUNNING_MODAL"}:
+        raise AssertionError("The scan did not start")
+    if bpy.ops.bc2.clean_cache() != {"CANCELLED"} or not leftover.exists():
+        raise AssertionError("The cache was cleaned during a scan")
+    session.finish_scan()
+
+    if bpy.ops.bc2.clean_cache() != {"FINISHED"}:
+        raise AssertionError("The cache was not cleaned")
+    if _cached_names(cache) != {"assets"}:
+        raise AssertionError(f"Wrong cleanup: {_cached_names(cache)}")
+    if not session.settings.status.startswith("Deleted "):
+        raise AssertionError(f"Wrong cleanup status: {session.settings.status}")
+    bpy.ops.bc2.clean_cache(assets=True)
+    if _cached_names(cache):
+        raise AssertionError("Extracted assets were not deleted")
+    # The catalog, and with it the asset list, is still good.
+    session.import_asset(f"{source.CRATE_MESH}.res").only("mesh_objects")
+
+    # An unavailable source may be the one that a catalog belongs to.
+    session.preferences.source_path = str(game.with_name("missing"))
+    bpy.ops.bc2.clean_cache(catalogs=True)
+    if not (cache / "catalog.sqlite3").exists():
+        raise AssertionError("A catalog that may be in use was deleted")
+    session.open(package)
+    bpy.ops.bc2.clean_cache(catalogs=True)
+    if (cache / "catalog.sqlite3").exists() or session.repository.needs_scan():
+        raise AssertionError("The wrong catalog was deleted")
+
+
+def _test_battlefield_1943_workflow(session, package: Path):
+    session.open(package)
+    settings = session.settings
+    if (
+        settings.source_kind != "XBOX360_STFS"
+        or not settings.archives[0].indexed
+        or not settings.indexed_asset_count
+    ):
+        raise AssertionError(f"Wrong scan of a package: {settings.status}")
+    _test_single_imports(session)
+
+
 def main():
     if blender_addon._np is None:
         raise AssertionError("Blender NumPy is unavailable")
@@ -5136,9 +5294,10 @@ def main():
     _test_direct_bf1943_shader_discovery()
     _test_degenerate_subset_materials()
     _test_armature_and_action(bpy.context)
+    _test_operator_workflows()
     print(
         "PASS Blender mesh, composite, rig, action, terrain, map, material, "
-        "fallback, and DDS paths",
+        "fallback, DDS, and operator paths",
         flush=True,
     )
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import math
 import os
@@ -14,24 +13,9 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-if "--installed" in sys.argv:
-    package = (
-        "bl_ext.user_default.bc2_frostbite_importer."
-        "bc2_frostbite_importer"
-    )
-    blender_addon = importlib.import_module(package + ".blender_addon")
-    parse_meshdata = importlib.import_module(
-        package + ".core.mesh"
-    ).parse_meshdata
-    AssetRepository = importlib.import_module(
-        package + ".core.repository"
-    ).AssetRepository
-else:
-    sys.path.insert(0, str(ROOT))
-    from bc2_frostbite_importer import blender_addon
-    from bc2_frostbite_importer.core.mesh import parse_meshdata
-    from bc2_frostbite_importer.core.repository import AssetRepository
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession
 
 
 ARCHIVE_PATH = "Dist/win32/levels/sp_01/level-00.fbrb"
@@ -138,25 +122,6 @@ def _arguments():
     return parser.parse_args(values)
 
 
-def _settings():
-    return type(
-        "JapaneseInfantrySettings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "PLACEHOLDER",
-            "composite_visibility": "DEFAULT_STATE",
-            "create_diagnostics": False,
-            "import_related_animations": True,
-            "import_core_gameplay_animations": True,
-            "match_scene_to_animation": False,
-        },
-    )()
-
-
 def _evaluated_positions(objects):
     dependency_graph = bpy.context.evaluated_depsgraph_get()
     positions = {}
@@ -245,40 +210,16 @@ def main():
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache, installed=arguments.installed)
     try:
-        if repository.needs_scan():
-            repository.scan()
-        repository.index_archive_path(ARCHIVE_PATH)
-        mesh_set_asset = repository.catalog.find_asset(
-            MESH_PATH,
-            (ARCHIVE_PATH,),
-        )
-        if mesh_set_asset is None:
-            raise AssertionError(
-                f"Japanese infantry asset is missing: {MESH_PATH}"
-            )
-        mesh_asset, raw = repository.read_asset(
-            int(mesh_set_asset["id"]),
-            max_size=1 << 30,
-            resolve_mesh=True,
-        )
-        parsed = parse_meshdata(
-            raw,
-            mesh_asset["platform"],
-            include_z_only=False,
-        )
+        session.open(arguments.iso, ARCHIVE_PATH)
+        session.options(material_mode="PLACEHOLDER")
         scene = bpy.context.scene
         scene.render.fps = 30
         timeline = scene.frame_start, scene.frame_end, scene.frame_current
-        armature, objects, related = blender_addon._create_character(
-            bpy.context,
-            repository,
-            mesh_set_asset,
-            parsed,
-            mesh_asset,
-            _settings(),
-        )
+        imported = session.import_asset(MESH_PATH, ARCHIVE_PATH)
+        armature = imported.only("armature_objects")
+        objects = imported.mesh_objects
 
         if scene.render.fps != 30 or timeline != (
             scene.frame_start, scene.frame_end, scene.frame_current
@@ -297,7 +238,7 @@ def main():
                 "Japanese infantry imported no skinned mesh objects"
             )
 
-        actions = {action.name: action for action in related.actions}
+        actions = {action.name: action for action in imported.actions}
         if set(actions) != set(EXPECTED_ACTIONS):
             raise AssertionError(
                 f"Japanese infantry actions are {sorted(actions)}, expected "
@@ -555,8 +496,7 @@ def main():
             "walk_backward_final_toe_step_angle": toe_final_step_angle,
             "walk_backward_toe_loop_angle": toe_loop_angle,
             "walk_backward_hips_loop_error": hips_loop_error,
-            "catalog_complete": related.catalog_complete,
-            "issues": list(related.issues),
+            "status": imported.status,
             "output": str(output),
         }
         print(
@@ -564,7 +504,7 @@ def main():
             + json.dumps(metrics, sort_keys=True)
         )
     finally:
-        repository.close()
+        session.close()
 
 
 if __name__ == "__main__":

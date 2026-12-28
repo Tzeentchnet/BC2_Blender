@@ -9,17 +9,16 @@ import os
 import sys
 import traceback
 from pathlib import Path
-from types import SimpleNamespace
 
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession
 
 from bc2_frostbite_importer import blender_addon
 from bc2_frostbite_importer.core.granny import parse_granny_animation
-from bc2_frostbite_importer.core.repository import AssetRepository
 
 
 ANIMATION_PATH = (
@@ -35,12 +34,6 @@ def _arguments():
     parser.add_argument("--cache", required=True)
     parser.add_argument("--output", required=True)
     return parser.parse_args(values)
-
-
-def _settings():
-    return SimpleNamespace(
-        axis_conversion=True, unit_scale=1.0, match_scene_to_animation=True
-    )
 
 
 def _matrix_error(first, second):
@@ -120,14 +113,12 @@ def main():
     output = Path(arguments.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    repository = AssetRepository(arguments.source, arguments.cache)
+    session = OperatorSession(arguments.cache)
     try:
-        if repository.needs_scan():
-            failures = repository.scan()
-            if failures:
-                raise AssertionError(
-                    f"BF1943 scan had {len(failures)} failure(s)"
-                )
+        session.open(arguments.source)
+        session.options(match_scene_to_animation=True)
+        repository = session.repository
+        settings = session.settings
         animation_asset = repository.catalog.find_asset(ANIMATION_PATH)
         if animation_asset is None:
             raise AssertionError(
@@ -147,14 +138,9 @@ def main():
             repository,
             resource,
         )
-        settings = _settings()
-        armature, action = blender_addon._import_granny_animation(
-            bpy.context,
-            repository,
-            resource,
-            raw,
-            settings,
-        )
+        imported = session.import_asset(ANIMATION_PATH)
+        armature = imported.only("armature_objects")
+        action = imported.only("actions")
 
         if len(skeleton.bones) != 9 or len(animation.tracks) != 9:
             raise AssertionError(
@@ -201,7 +187,7 @@ def main():
             check_existing=False,
         )
     finally:
-        repository.close()
+        session.close()
 
     bpy.ops.wm.open_mainfile(filepath=str(output), load_ui=False)
     reopened_armature = next(

@@ -18,7 +18,7 @@ from .installed import (
     installed_files,
     parse_bundle_manifest,
 )
-from .io import RangeReader, safe_cache_name
+from .io import RangeReader, move_into_cache, safe_cache_name
 from .iso9660 import Iso9660Image
 from .msi import read_installer_files
 from .records import ArchiveDescriptor
@@ -248,7 +248,7 @@ class PcIsoSource(DiscSource):
                     f"Extracted FbRB size mismatch: expected {expected_size:,}, "
                     f"found {extracted.stat().st_size:,}"
                 )
-            os.replace(extracted, destination)
+            move_into_cache(extracted, destination)
         return destination
 
     @contextmanager

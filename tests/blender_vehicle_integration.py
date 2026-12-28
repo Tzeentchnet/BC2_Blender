@@ -12,13 +12,9 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bc2_frostbite_importer import blender_addon
-from bc2_frostbite_importer.core.assembly import modular_assembly
-from bc2_frostbite_importer.core.dbx import parse_dbx
-from bc2_frostbite_importer.core.repository import AssetRepository
+from blender_operators import OperatorSession, mesh_objects_in
 
 
 ARCHIVE_PATH = "Dist/win32/levels/mp_common/level-00.fbrb"
@@ -56,22 +52,6 @@ def _arguments():
     parser.add_argument("--cache", required=True)
     parser.add_argument("--output", required=True)
     return parser.parse_args(values)
-
-
-def _settings():
-    return type(
-        "VehicleSettings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "FULL",
-            "composite_visibility": "DEFAULT_STATE",
-            "create_diagnostics": True,
-        },
-    )()
 
 
 def _child(collection, name):
@@ -141,56 +121,23 @@ def main():
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache)
     try:
-        if repository.needs_scan():
-            repository.scan()
-        archive = repository.catalog.archive_by_path(ARCHIVE_PATH)
-        if archive is None:
-            raise AssertionError(f"PC archive is missing: {ARCHIVE_PATH}")
-        if not archive["indexed"]:
-            repository.index_archive(int(archive["id"]))
-
-        assembly_asset = repository.catalog.find_asset(
-            ASSEMBLY_PATH,
-            (ARCHIVE_PATH,),
-        )
-        if assembly_asset is None:
-            raise AssertionError(
-                f"Vehicle assembly is missing: {ASSEMBLY_PATH}"
-            )
-        _, assembly_raw = repository.read_asset(
-            int(assembly_asset["id"]),
-            max_size=256 << 20,
-        )
-        assembly = modular_assembly(
-            parse_dbx(assembly_raw),
-            ASSEMBLY_PATH,
-        )
-        if assembly is None or assembly.kind != "VEHICLE":
-            raise AssertionError("AH60 DBX was not resolved as a vehicle")
-
-        imported = blender_addon._create_modular_assembly(
-            bpy.context,
-            repository,
-            assembly_asset,
-            assembly,
-            _settings(),
-        )
-        if imported.armature is not None:
+        session.open(arguments.iso, ARCHIVE_PATH)
+        session.options(create_diagnostics=True)
+        imported = session.import_asset(ASSEMBLY_PATH, ARCHIVE_PATH)
+        if imported.armature_objects:
             raise AssertionError("Vehicle import invented an armature")
-        if len(imported.components) != 1:
-            raise AssertionError("AH60 did not resolve one composite mesh")
-        component = imported.components[0]
-        objects = list(component.objects)
+        component = imported.only("components")
+        objects = mesh_objects_in(component)
         if not objects:
             raise AssertionError("AH60 composite mesh created no objects")
 
         components_collection = _child(
-            imported.root_collection,
+            imported.only("root_collections"),
             "Components",
         )
-        parts_collection = _child(component.collection, "Parts")
+        parts_collection = _child(component, "Parts")
         if components_collection is None or parts_collection is None:
             raise AssertionError("AH60 modular collection hierarchy is missing")
         part_collections = list(parts_collection.children)
@@ -279,9 +226,9 @@ def main():
         ):
             raise AssertionError("AH60 low-RPM rotors are hidden")
         if (
-            component.collection["bc2_default_visible_part_count"]
+            component["bc2_default_visible_part_count"]
             != EXPECTED_VISIBLE_PARTS
-            or component.collection["bc2_hidden_part_count"]
+            or component["bc2_hidden_part_count"]
             != EXPECTED_HIDDEN_PARTS
         ):
             raise AssertionError("AH60 part visibility summary is incorrect")
@@ -542,7 +489,8 @@ def main():
             filepath=str(output),
             check_existing=False,
         )
-        component_collection_name = component.collection.name
+        component_collection_name = component.name
+        component_count = len(imported.components)
         bpy.ops.wm.open_mainfile(filepath=str(output), load_ui=False)
 
         reopened = [
@@ -696,7 +644,7 @@ def main():
             )
 
         metrics = {
-            "assembly_components": len(imported.components),
+            "assembly_components": component_count,
             "part_collections": len(part_collections),
             "part_objects": len(reopened),
             "visible_parts": len(visible_parts),
@@ -711,7 +659,7 @@ def main():
         }
         print("VEHICLE_INTEGRATION " + json.dumps(metrics, sort_keys=True))
     finally:
-        repository.close()
+        session.close()
 
 
 if __name__ == "__main__":

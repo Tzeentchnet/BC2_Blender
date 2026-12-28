@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import CorruptDataError, ExtractionError, UnsupportedSourceError
-from .io import safe_cache_name
+from .io import move_into_cache, safe_cache_name
 
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -181,7 +181,7 @@ def _materialize_member(
                 raise CorruptDataError(
                     f"ZIP member exceeds its declared size: {entry.filename!r}"
                 )
-        os.replace(temporary_path, destination)
+        move_into_cache(temporary_path, destination)
         temporary_path = None
         return MaterializedZipMember(destination, entry.filename, entry.file_size)
     finally:

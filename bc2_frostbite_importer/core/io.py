@@ -6,6 +6,9 @@ import hashlib
 import io
 import os
 import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -42,6 +45,46 @@ def safe_cache_name(value: str, suffix: str = "") -> str:
     stem = _UNSAFE_NAME.sub("_", value).strip("._")[:96] or "asset"
     digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]
     return f"{stem}-{digest}{suffix}"
+
+
+def move_into_cache(temporary: Path, destination: Path):
+    """Give a finished file its place in the cache.
+
+    Windows does not replace a file that another Blender is reading. A cache
+    name stands for one content, so the file it wrote is as good as this one.
+    """
+    size = temporary.stat().st_size
+    try:
+        os.replace(temporary, destination)
+    except PermissionError:
+        if not destination.is_file() or destination.stat().st_size != size:
+            raise
+
+
+@contextmanager
+def cache_output(
+    destination: str | os.PathLike[str], *, cached: bool = True
+) -> Iterator[BinaryIO]:
+    """Write a file that only appears once it is complete.
+
+    Several Blender windows can write the same cache file at once, so each
+    writes to a temporary file of its own. A file outside the cache, whose name
+    says nothing about its content, is always replaced or an error is raised.
+    """
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(
+        f"{destination.name}.{os.getpid()}-{threading.get_ident()}.partial"
+    )
+    try:
+        with open(temporary, "wb") as target:
+            yield target
+        if cached:
+            move_into_cache(temporary, destination)
+        else:
+            os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def source_fingerprint(path: str | os.PathLike[str]) -> str:

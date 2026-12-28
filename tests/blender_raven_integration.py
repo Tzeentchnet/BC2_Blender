@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import sys
@@ -13,24 +12,9 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-if "--installed" in sys.argv:
-    package = (
-        "bl_ext.user_default.bc2_frostbite_importer."
-        "bc2_frostbite_importer"
-    )
-    blender_addon = importlib.import_module(package + ".blender_addon")
-    parse_meshdata = importlib.import_module(
-        package + ".core.mesh"
-    ).parse_meshdata
-    AssetRepository = importlib.import_module(
-        package + ".core.repository"
-    ).AssetRepository
-else:
-    sys.path.insert(0, str(ROOT))
-    from bc2_frostbite_importer import blender_addon
-    from bc2_frostbite_importer.core.mesh import parse_meshdata
-    from bc2_frostbite_importer.core.repository import AssetRepository
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession
 
 
 ARCHIVE_PATHS = (
@@ -59,25 +43,6 @@ def _arguments():
     return parser.parse_args(values)
 
 
-def _settings():
-    return type(
-        "RavenSettings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "PLACEHOLDER",
-            "composite_visibility": "DEFAULT_STATE",
-            "create_diagnostics": False,
-            "import_related_animations": True,
-            "import_core_gameplay_animations": True,
-            "match_scene_to_animation": True,
-        },
-    )()
-
-
 def main():
     arguments = _arguments()
     output = Path(arguments.output)
@@ -85,37 +50,16 @@ def main():
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache, installed=arguments.installed)
     try:
-        if repository.needs_scan():
-            repository.scan()
-        for archive_path in ARCHIVE_PATHS:
-            repository.index_archive_path(archive_path)
-
-        raven_asset = repository.catalog.find_asset(
-            RAVEN_PATH,
-            ARCHIVE_PATHS,
+        session.open(arguments.iso, *ARCHIVE_PATHS)
+        session.options(
+            material_mode="PLACEHOLDER",
+            match_scene_to_animation=True,
         )
-        if raven_asset is None:
-            raise AssertionError(f"Raven asset is missing: {RAVEN_PATH}")
-        mesh_asset, raw = repository.read_asset(
-            int(raven_asset["id"]),
-            max_size=1 << 30,
-            resolve_mesh=True,
-        )
-        parsed = parse_meshdata(
-            raw,
-            mesh_asset["platform"],
-            include_z_only=False,
-        )
-        armature, objects, related = blender_addon._create_character(
-            bpy.context,
-            repository,
-            raven_asset,
-            parsed,
-            mesh_asset,
-            _settings(),
-        )
+        imported = session.import_asset(RAVEN_PATH)
+        armature = imported.only("armature_objects")
+        objects = imported.mesh_objects
 
         if len(armature.data.bones) != 17:
             raise AssertionError("Raven did not import with 17 bones")
@@ -139,7 +83,7 @@ def main():
         if [layer.name for layer in body.data.uv_layers] != ["UVMap", "UV1"]:
             raise AssertionError("Raven body UV layers are incorrect")
 
-        actions = {action.name: action for action in related.actions}
+        actions = {action.name: action for action in imported.actions}
         if set(actions) != EXPECTED_ACTIONS:
             raise AssertionError(
                 f"Raven actions are {sorted(actions)}, expected "
@@ -191,13 +135,12 @@ def main():
             "bones": len(reopened_armature.data.bones),
             "mesh_objects": len(objects),
             "actions": sorted(reopened_actions),
-            "catalog_complete": related.catalog_complete,
-            "issues": list(related.issues),
+            "status": imported.status,
             "output": str(output),
         }
         print("RAVEN_INTEGRATION " + json.dumps(metrics, sort_keys=True))
     finally:
-        repository.close()
+        session.close()
 
 
 if __name__ == "__main__":

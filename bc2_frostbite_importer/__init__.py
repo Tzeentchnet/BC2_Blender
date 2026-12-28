@@ -10,7 +10,9 @@ bl_info = {
         "Import Frostbite 1 assets and maps from BC2 and BF1943 sources"
     ),
     "category": "Import-Export",
-    "doc_url": "https://github.com/AnirohDev/FBOneTools",
+    "doc_url": (
+        "https://github.com/Tzeentchnet/BC2_Blender/blob/main/docs/user-guide.md"
+    ),
 }
 
 

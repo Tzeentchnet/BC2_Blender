@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import sys
@@ -13,24 +12,9 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-if "--installed" in sys.argv:
-    package = (
-        "bl_ext.user_default.bc2_frostbite_importer."
-        "bc2_frostbite_importer"
-    )
-    blender_addon = importlib.import_module(package + ".blender_addon")
-    parse_meshdata = importlib.import_module(
-        package + ".core.mesh"
-    ).parse_meshdata
-    AssetRepository = importlib.import_module(
-        package + ".core.repository"
-    ).AssetRepository
-else:
-    sys.path.insert(0, str(ROOT))
-    from bc2_frostbite_importer import blender_addon
-    from bc2_frostbite_importer.core.mesh import parse_meshdata
-    from bc2_frostbite_importer.core.repository import AssetRepository
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession
 
 
 ZERO_ARCHIVE_PATH = "Dist/win32/levels/sp_01/level-00.fbrb"
@@ -115,22 +99,6 @@ def _arguments():
     return parser.parse_args(values)
 
 
-def _settings():
-    return type(
-        "VehicleFamilySettings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "FULL",
-            "composite_visibility": "ALL",
-            "create_diagnostics": True,
-        },
-    )()
-
-
 def _degenerate_uv_triangles(obj, layer_name):
     layer = obj.data.uv_layers.get(layer_name)
     if layer is None:
@@ -155,7 +123,9 @@ def _degenerate_uv_triangles(obj, layer_name):
     return count
 
 
-def _assert_declaration_cases(repository):
+def _assert_declaration_cases(session):
+    repository = session.repository
+    parse_meshdata = session.core("mesh").parse_meshdata
     results = {}
     for (
         name,
@@ -165,13 +135,6 @@ def _assert_declaration_cases(repository):
         expected_uv_offsets,
         expected_part_offsets,
     ) in DECLARATION_CASES:
-        archive = repository.catalog.archive_by_path(archive_path)
-        if archive is None:
-            raise AssertionError(
-                f"{name} archive is missing: {archive_path}"
-            )
-        if not archive["indexed"]:
-            repository.index_archive(int(archive["id"]))
         asset = repository.catalog.find_asset(
             mesh_path,
             (archive_path,),
@@ -424,32 +387,11 @@ def _assert_uav_import(objects, root):
             raise AssertionError(f"UAV shader route is incorrect for {name}")
 
 
-def _import_mesh_set(repository, mesh_set_path, archive_path):
-    mesh_set_asset = repository.catalog.find_asset(
-        mesh_set_path,
-        (archive_path,),
-    )
-    if mesh_set_asset is None:
-        raise AssertionError(f"Vehicle mesh set is missing: {mesh_set_path}")
-    mesh_asset, mesh_raw = repository.read_asset(
-        int(mesh_set_asset["id"]),
-        max_size=1 << 30,
-        resolve_mesh=True,
-    )
-    parsed = parse_meshdata(
-        mesh_raw,
-        mesh_asset["platform"],
-        retain_pc_vehicle_uv_candidates=True,
-    )
-    root, objects = blender_addon._create_mesh_set_import(
-        bpy.context,
-        repository,
-        mesh_set_asset,
-        parsed,
-        mesh_asset,
-        _settings(),
-    )
-    return root, objects, str(mesh_asset["path"])
+def _import_mesh_set(session, mesh_set_path, archive_path):
+    imported = session.import_asset(mesh_set_path, archive_path)
+    objects = imported.mesh_objects
+    (mesh_data_path,) = {obj["bc2_asset_path"] for obj in objects}
+    return imported.only("root_collections"), objects, mesh_data_path
 
 
 def main():
@@ -459,21 +401,32 @@ def main():
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache, installed=arguments.installed)
     try:
-        declaration_results = _assert_declaration_cases(repository)
+        session.open(
+            arguments.iso,
+            *(case[1] for case in DECLARATION_CASES),
+            ZERO_ARCHIVE_PATH,
+            CORSAIR_ARCHIVE_PATH,
+            UAV_ARCHIVE_PATH,
+        )
+        session.options(
+            create_diagnostics=True,
+            import_vehicle_assemblies=False,
+        )
+        declaration_results = _assert_declaration_cases(session)
         zero_root, zero_objects, zero_mesh_data = _import_mesh_set(
-            repository,
+            session,
             ZERO_MESH_SET_PATH,
             ZERO_ARCHIVE_PATH,
         )
         corsair_root, corsair_objects, corsair_mesh_data = _import_mesh_set(
-            repository,
+            session,
             CORSAIR_MESH_SET_PATH,
             CORSAIR_ARCHIVE_PATH,
         )
         uav_root, uav_objects, uav_mesh_data = _import_mesh_set(
-            repository,
+            session,
             UAV_MESH_SET_PATH,
             UAV_ARCHIVE_PATH,
         )
@@ -542,7 +495,7 @@ def main():
             )
         )
     finally:
-        repository.close()
+        session.close()
 
 
 if __name__ == "__main__":

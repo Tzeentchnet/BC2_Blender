@@ -3,37 +3,18 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import sys
 import traceback
 from pathlib import Path
-from types import SimpleNamespace
 
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-if "--installed" in sys.argv:
-    package = (
-        "bl_ext.user_default.bc2_frostbite_importer."
-        "bc2_frostbite_importer"
-    )
-    blender_addon = importlib.import_module(package + ".blender_addon")
-    modular_assembly = importlib.import_module(
-        package + ".core.assembly"
-    ).modular_assembly
-    parse_dbx = importlib.import_module(package + ".core.dbx").parse_dbx
-    AssetRepository = importlib.import_module(
-        package + ".core.repository"
-    ).AssetRepository
-else:
-    sys.path.insert(0, str(ROOT))
-    from bc2_frostbite_importer import blender_addon
-    from bc2_frostbite_importer.core.assembly import modular_assembly
-    from bc2_frostbite_importer.core.dbx import parse_dbx
-    from bc2_frostbite_importer.core.repository import AssetRepository
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession, mesh_objects_in
 
 
 ARCHIVE_PATH = "Dist/win32/levels/mp_common/level-00.fbrb"
@@ -96,23 +77,6 @@ def _arguments():
     return parser.parse_args(values)
 
 
-def _settings():
-    return type(
-        "VehicleTrackSettings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "PLACEHOLDER",
-            "composite_visibility": "DEFAULT_STATE",
-            "import_vehicle_assemblies": True,
-            "create_diagnostics": True,
-        },
-    )()
-
-
 def _blender_translation(source):
     return source[0], -source[2], source[1]
 
@@ -127,50 +91,15 @@ def _assert_near(actual, expected, label):
         )
 
 
-def _track_components(imported):
-    return {
-        component.definition.name: component
-        for component in imported.components
-        if component.definition.role == "TRACK"
-    }
-
-
-def _import_selected_mesh(repository, mesh_asset, import_assembly):
-    settings = _settings()
-    settings.assets = (
-        SimpleNamespace(
-            asset_id=int(mesh_asset["id"]),
-            path=str(mesh_asset["path"]),
-            asset_type=str(mesh_asset["asset_type"]),
-        ),
-    )
-    settings.active_asset_index = 0
-    settings.import_vehicle_assemblies = import_assembly
-    settings.diagnostic_count = 0
-    settings.status = ""
-    reports = []
-
-    class RecordingOperator:
-        def report(self, level, message):
-            reports.append((set(level), message))
-
-    original_get_repository = blender_addon._get_repository
-    original_get_settings = blender_addon._settings
-    blender_addon._get_repository = lambda context: repository
-    blender_addon._settings = lambda context: settings
-    try:
-        result = blender_addon.BC2_OT_import_selected.execute(
-            RecordingOperator(),
-            bpy.context,
-        )
-    finally:
-        blender_addon._get_repository = original_get_repository
-        blender_addon._settings = original_get_settings
-    if result != {"FINISHED"}:
-        raise AssertionError(
-            f"Selected mesh import failed: {reports}"
-        )
-    return settings, reports
+def _instances(imported, component):
+    """Return the rig and the mesh objects of one component instance."""
+    guid = component["bc2_component_source_guid"]
+    (armature,) = [
+        obj
+        for obj in imported.armature_objects
+        if obj.get("bc2_component_source_guid") == guid
+    ]
+    return armature, mesh_objects_in(component)
 
 
 def main():
@@ -180,17 +109,13 @@ def main():
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache, installed=arguments.installed)
     try:
-        if repository.needs_scan():
-            repository.scan()
-        archive = repository.catalog.archive_by_path(ARCHIVE_PATH)
-        if archive is None:
-            raise AssertionError(
-                f"PC archive is missing: {ARCHIVE_PATH}"
-            )
-        if not archive["indexed"]:
-            repository.index_archive(int(archive["id"]))
+        session.open(arguments.iso, ARCHIVE_PATH)
+        session.options(material_mode="PLACEHOLDER", create_diagnostics=True)
+        repository = session.repository
+        modular_assembly = session.core("assembly").modular_assembly
+        parse_dbx = session.core("dbx").parse_dbx
 
         for sample_path, expected_x in TRACK_SAMPLE_X.items():
             sample_asset = repository.catalog.find_asset(
@@ -292,37 +217,33 @@ def main():
                 f"{name} source",
             )
 
-        imported = blender_addon._create_modular_assembly(
-            bpy.context,
-            repository,
-            assembly_asset,
-            assembly,
-            _settings(),
-        )
-        if imported.armature is not None:
-            raise AssertionError(
-                "BMD3 import assigned a fabricated global vehicle armature"
-            )
+        imported = session.import_asset(ASSEMBLY_PATH, ARCHIVE_PATH)
+        root_collection = imported.only("root_collections")
         if (
             len(imported.components) != 3
-            or imported.root_collection["bc2_component_count"] != 3
-            or imported.root_collection["bc2_track_component_count"] != 2
+            or root_collection["bc2_component_count"] != 3
+            or root_collection["bc2_track_component_count"] != 2
         ):
             raise AssertionError(
                 "BMD3 did not resolve one body and two track instances"
             )
-        tracks = _track_components(imported)
-        if set(tracks) != set(EXPECTED_SOURCE_TRANSLATIONS):
-            raise AssertionError("Imported BMD3 track instances are missing")
+        if len(imported.armature_objects) != 2:
+            raise AssertionError(
+                "BMD3 import assigned a fabricated global vehicle armature"
+            )
+        assembly_component_count = len(imported.components)
+        tracks = {
+            component["bc2_component_source_guid"]: component
+            for component in imported.components
+            if component["bc2_component_role"] == "TRACK"
+        }
 
         source_guids = set()
         for name, source_translation in (
             EXPECTED_SOURCE_TRANSLATIONS.items()
         ):
-            component = tracks[name]
-            armature = component.armature
-            if armature is None or armature.type != "ARMATURE":
-                raise AssertionError(f"{name} has no source-backed track rig")
+            component = tracks[track_definitions[name].source_guid]
+            armature, objects = _instances(imported, component)
             if (
                 armature.get("bc2_bone_count") != 8
                 or str(
@@ -336,11 +257,11 @@ def main():
                 _blender_translation(source_translation),
                 name,
             )
-            if len(component.objects) != 1:
+            if len(objects) != 1:
                 raise AssertionError(
-                    f"{name} imported {len(component.objects)} mesh objects"
+                    f"{name} imported {len(objects)} mesh objects"
                 )
-            obj = component.objects[0]
+            obj = objects[0]
             if (
                 len(obj.data.vertices) != 1138
                 or len(obj.data.polygons) != 1096
@@ -357,21 +278,19 @@ def main():
                 raise AssertionError(
                     f"{name} track geometry or rig binding is incomplete"
                 )
-            source_guid = component.collection.get(
-                "bc2_component_source_guid"
-            )
+            source_guid = component.get("bc2_component_source_guid")
             if (
                 not source_guid
-                or component.collection.get("bc2_component_role") != "TRACK"
+                or component.get("bc2_component_role") != "TRACK"
                 or str(
-                    component.collection.get(
+                    component.get(
                         "bc2_component_skeleton_path",
                         "",
                     )
                 ).casefold()
                 != TRACK_SKELETON_PATH
                 or len(
-                    component.collection.get(
+                    component.get(
                         "bc2_component_transform",
                         (),
                     )
@@ -445,7 +364,7 @@ def main():
                 f"T90 main mesh is missing: {T90_MESH_PATH}"
             )
         linked_vehicle = (
-            blender_addon._vehicle_assembly_for_mesh_resource(
+            session.addon._vehicle_assembly_for_mesh_resource(
                 repository,
                 t90_mesh_asset,
             )
@@ -479,7 +398,7 @@ def main():
                 f"T90 track mesh is missing: {T90_TRACK_MESH_PATH}"
             )
         if (
-            blender_addon._vehicle_assembly_for_mesh_resource(
+            session.addon._vehicle_assembly_for_mesh_resource(
                 repository,
                 t90_track_asset,
             )
@@ -489,11 +408,8 @@ def main():
                 "Direct T90Tracks_Mesh.res must remain a focused import"
             )
 
-        _import_selected_mesh(
-            repository,
-            t90_mesh_asset,
-            import_assembly=False,
-        )
+        session.options(import_vehicle_assemblies=False)
+        session.import_asset(T90_MESH_PATH, ARCHIVE_PATH)
         if (
             not any(obj.type == "MESH" for obj in bpy.data.objects)
             or any(
@@ -507,11 +423,8 @@ def main():
         bpy.ops.object.select_all(action="SELECT")
         bpy.ops.object.delete(use_global=False)
 
-        operator_settings, reports = _import_selected_mesh(
-            repository,
-            t90_mesh_asset,
-            import_assembly=True,
-        )
+        session.options(import_vehicle_assemblies=True)
+        promoted = session.import_asset(T90_MESH_PATH, ARCHIVE_PATH)
         t90_roots = [
             collection
             for collection in bpy.data.collections
@@ -525,11 +438,8 @@ def main():
             len(t90_roots) != 1
             or t90_roots[0]["bc2_component_count"] != 3
             or t90_roots[0]["bc2_track_component_count"] != 2
-            or operator_settings.diagnostic_count != 0
-            or not any(
-                "Imported vehicle assembly" in message
-                for _, message in reports
-            )
+            or session.settings.diagnostic_count != 0
+            or not promoted.status.startswith("Imported vehicle assembly")
         ):
             raise AssertionError(
                 "Selected T90 mesh did not import one body and two tracks"
@@ -651,7 +561,7 @@ def main():
             )
 
         metrics = {
-            "assembly_components": len(imported.components),
+            "assembly_components": assembly_component_count,
             "track_instances": bmd3_track_count,
             "track_armatures": len(reopened_armatures),
             "track_bones_each": 8,
@@ -670,7 +580,7 @@ def main():
             + json.dumps(metrics, sort_keys=True)
         )
     finally:
-        repository.close()
+        session.close()
 
 
 if __name__ == "__main__":

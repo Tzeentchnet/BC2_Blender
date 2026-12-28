@@ -54,10 +54,11 @@ asset_file_offset = payload_offset + entry.offset
 ```
 
 For a compressed payload, `entry.offset` is relative to the decompressed gzip
-stream. The current reader opens the stream and discards exactly that many
-bytes before copying `entry.size` bytes. This is intentionally bounded but is
-not random access; repeated extraction from a large compressed payload can be
-expensive.
+stream. The reader opens the stream and discards exactly that many bytes before
+copying `entry.size` bytes. This is bounded but is not random access, so the
+importer unpacks an archive into its cache once repeated reads have cost as much
+as unpacking it. If that fails, it keeps reading from the compressed stream. See
+[Repository and map caches](../import-performance.md#repository-and-map-caches).
 
 One real archive declared a payload 64 bytes shorter than the end of its last
 valid active entry. The importer accepts a discrepancy no larger than:

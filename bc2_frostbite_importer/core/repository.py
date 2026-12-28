@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Callable
 
+from .cache import CATALOG_NAME, remove_leftovers, source_cache_directory
 from .catalog import AssetCatalog, delete_catalog
 from .errors import (
     BC2Error,
@@ -25,13 +26,28 @@ from .fbrb import (
     read_fbrb,
 )
 from .installed import find_installed_root, folder_fingerprint
-from .io import copy_exact, read_exact, safe_cache_name, source_fingerprint
+from .io import (
+    cache_output,
+    copy_exact,
+    read_exact,
+    safe_cache_name,
+    source_fingerprint,
+)
 from .shaderdb import ShaderDatabase, parse_shader_database
 from .source import DiscSource, detect_source
 
 
 ProgressCallback = Callable[[int, int, str], None]
 CancelCallback = Callable[[], bool]
+
+
+def source_identity(image_path: str | os.PathLike[str]) -> tuple[str, str]:
+    """Return the full path of a source and the fingerprint of its content."""
+    path = Path(image_path).resolve()
+    if path.is_dir():
+        root = find_installed_root(path)
+        return str(root), folder_fingerprint(root)
+    return str(path), source_fingerprint(path)
 
 
 class AssetRepository:
@@ -44,33 +60,33 @@ class AssetRepository:
         cancelled: CancelCallback | None = None,
         rebuild_catalog: bool = False,
     ):
-        self.image_path = str(Path(image_path).resolve())
+        self.image_path, self.fingerprint = source_identity(image_path)
         self.cache_root = Path(cache_root).resolve()
-        if Path(self.image_path).is_dir():
-            root = find_installed_root(self.image_path)
-            if self.cache_root.is_relative_to(root):
-                raise UnsupportedSourceError(
-                    "The asset cache is inside the game folder. Choose a "
-                    f"cache directory outside {root}"
-                )
-            self.image_path = str(root)
-            self.fingerprint = folder_fingerprint(root)
-        else:
-            self.fingerprint = source_fingerprint(self.image_path)
-        self.source_cache = self.cache_root / self.fingerprint[:20]
+        if Path(self.image_path).is_dir() and self.cache_root.is_relative_to(
+            self.image_path
+        ):
+            raise UnsupportedSourceError(
+                "The asset cache is inside the game folder. Choose a "
+                f"cache directory outside {self.image_path}"
+            )
+        self.source_cache = source_cache_directory(
+            self.cache_root, self.fingerprint
+        )
         self.source_cache.mkdir(parents=True, exist_ok=True)
+        remove_leftovers(self.source_cache)
         self.source: DiscSource = detect_source(
             self.image_path,
             self.source_cache,
             progress=source_progress,
             cancelled=cancelled,
         )
-        catalog_path = self.source_cache / "catalog.sqlite3"
+        catalog_path = self.source_cache / CATALOG_NAME
         if rebuild_catalog:
             delete_catalog(catalog_path)
         self.catalog = AssetCatalog(catalog_path)
         self._archive_info_cache = {}
         self._payload_path_cache = {}
+        self._inflated_bytes: dict[int, int] = {}
         self._shader_database_cache: dict[
             tuple[
                 int,
@@ -105,6 +121,7 @@ class AssetRepository:
         archives = self.source.list_archives()
         self._archive_info_cache.clear()
         self._payload_path_cache.clear()
+        self._inflated_bytes.clear()
         self._shader_database_cache.clear()
         self.catalog.reset(self.image_path, self.kind)
         archive_ids: list[int] = []
@@ -372,22 +389,14 @@ class AssetRepository:
             / "payloads"
             / safe_cache_name(archive_path, ".payload")
         )
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(
-            destination.name + f".{os.getpid()}.partial"
-        )
         stream.seek(info.payload_offset)
         payload = GzipPayloadReader(stream)
         try:
-            with open(temporary, "wb") as target:
+            with cache_output(destination) as target:
                 copy_exact(payload, target, info.payload_size)
-            payload.verify_end()
-            os.replace(temporary, destination)
+                payload.verify_end()
         except CorruptDataError as exc:
             raise CorruptDataError(f"{archive_path}: {exc}") from exc
-        finally:
-            if temporary.exists():
-                temporary.unlink()
         self._payload_path_cache[archive_id] = destination
         return destination
 
@@ -410,6 +419,46 @@ class AssetRepository:
                 stream,
             )
 
+    def _payload_for_entry(
+        self,
+        archive_id: int,
+        archive_path: str,
+        stream,
+        info,
+        entry: FbrbEntry,
+    ) -> Path | None:
+        """Return the unpacked payload to read from, or None to stream.
+
+        A gzip stream can only be read from its start, so each asset costs
+        everything stored before it. An archive is unpacked once its reads
+        would have cost as much as unpacking it. That never costs more than
+        twice the best choice, and keeps archives with a single small read out
+        of the cache.
+        """
+        if not info.payload_compressed:
+            return None
+        cached = self._cached_payload_path(archive_id, archive_path, info)
+        if cached is not None:
+            return cached
+        inflated = (
+            self._inflated_bytes.get(archive_id, 0) + entry.offset + entry.size
+        )
+        self._inflated_bytes[archive_id] = inflated
+        if inflated < info.payload_size:
+            return None
+        try:
+            return self._materialize_payload(
+                archive_id,
+                archive_path,
+                info,
+                stream,
+            )
+        except (CorruptDataError, OSError):
+            # A full disk or damage elsewhere in the archive does not affect
+            # this asset, so stream it. Wait as long again before a retry.
+            self._inflated_bytes[archive_id] = 0
+            return None
+
     def _read_entry(
         self,
         archive_id: int,
@@ -419,22 +468,24 @@ class AssetRepository:
         entry: FbrbEntry,
         max_size: int | None,
     ) -> bytes:
-        payload_path = self._cached_payload_path(
+        if max_size is not None and entry.size > max_size:
+            raise CorruptDataError(
+                "Asset is too large to load in memory "
+                f"({entry.size:,} > {max_size:,})"
+            )
+        payload_path = self._payload_for_entry(
             archive_id,
             archive_path,
+            stream,
             info,
+            entry,
         )
-        if not info.payload_compressed or payload_path is None:
+        if payload_path is None:
             return read_entry_bytes(
                 stream,
                 info,
                 entry,
                 max_size=max_size,
-            )
-        if max_size is not None and entry.size > max_size:
-            raise CorruptDataError(
-                "Asset is too large to load in memory "
-                f"({entry.size:,} > {max_size:,})"
             )
         with open(payload_path, "rb") as payload:
             payload.seek(entry.offset)
@@ -519,9 +570,7 @@ class AssetRepository:
                 return asset, destination_path
         else:
             destination_path = Path(destination)
-        destination_path.parent.mkdir(parents=True, exist_ok=True)
         locator = json.loads(asset["locator"])
-        temporary = destination_path.with_name(destination_path.name + ".partial")
         with self.source.open_archive(locator) as stream:
             info = self._archive_info(int(asset["archive_id"]), stream)
             entry = find_entry(
@@ -530,17 +579,20 @@ class AssetRepository:
                 int(asset["payload_offset"]),
                 int(asset["size"]),
             )
-            with open(temporary, "wb") as target:
-                payload_path = self._cached_payload_path(
-                    int(asset["archive_id"]),
-                    str(asset["archive_path"]),
-                    info,
-                )
-                if info.payload_compressed and payload_path is not None:
+            payload_path = self._payload_for_entry(
+                int(asset["archive_id"]),
+                str(asset["archive_path"]),
+                stream,
+                info,
+                entry,
+            )
+            with cache_output(
+                destination_path, cached=destination is None
+            ) as target:
+                if payload_path is not None:
                     with open(payload_path, "rb") as payload:
                         payload.seek(entry.offset)
                         copy_exact(payload, target, entry.size)
                 else:
                     copy_entry(stream, info, entry, target)
-        os.replace(temporary, destination_path)
         return asset, destination_path

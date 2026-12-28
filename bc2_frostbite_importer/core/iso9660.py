@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 from .errors import CorruptDataError, UnsupportedSourceError
-from .io import RangeReader, copy_exact, read_exact
+from .io import RangeReader, cache_output, copy_exact, read_exact
 from .records import DiscFile
 
 
@@ -133,9 +133,5 @@ class Iso9660Image:
         return RangeReader(self.path, entry.offset, entry.size)
 
     def extract(self, entry: DiscFile, destination: str | os.PathLike[str]):
-        destination = Path(destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(destination.name + ".partial")
-        with self.open_file(entry) as source, open(temporary, "wb") as target:
+        with self.open_file(entry) as source, cache_output(destination) as target:
             copy_exact(source, target, entry.size)
-        os.replace(temporary, destination)

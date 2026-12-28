@@ -770,7 +770,7 @@ python -m compileall -q bc2_frostbite_importer
 python -m unittest discover -s tests -v
 ```
 
-The 2026-12-27 run of both commands succeeded; `unittest` reported 154 passing
+The 2026-12-27 run of both commands succeeded; `unittest` reported 171 passing
 tests.
 
 Current tests cover:
@@ -875,7 +875,12 @@ Current tests cover:
   collapsing, and LOD-variant hiding before pagination;
 - full and targeted archive indexing, per-archive failure recording, and
   cancellation between archives;
-- one-time materialization and direct reuse of compressed FbRB payloads;
+- one-time materialization and direct reuse of compressed FbRB payloads, the
+  repeated reads that trigger it, and the return to streaming when an archive
+  cannot be unpacked;
+- cache listing and cleanup: which names count as cached files, links and other
+  files that stay untouched, files in use, and old temporary files;
+- cached files that another program is reading or has already written;
 - synthetic direct and deflated-ZIP XDVDFS -> FbRB -> MeshData end-to-end
   import, including reuse of the materialized ZIP member;
 - synthetic direct and deflated-ZIP extensionless STFS -> FbRB -> MeshData
@@ -895,6 +900,7 @@ Current tests cover:
 - weather state choice, sun direction, light, sky, and fog values.
 
 See [`tests/test_core.py`](../tests/test_core.py),
+[`tests/test_cache.py`](../tests/test_cache.py),
 [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), and
 [`tests/test_weather.py`](../tests/test_weather.py).
 
@@ -948,10 +954,21 @@ BF1943 STFS material discovery reaches its version-117 shader catalog, BF1943
 characters and props resolve their skeletons and materials, and
 direct `MeshData` does not guess an owner.
 
+Operator coverage opens a synthetic installed game and a synthetic BF1943
+package with the add-on's own operators. From each it imports a prop, a skinned
+mesh, a skeleton, a clip, and a map, and it cleans the cache. Putting back an
+earlier BF1943 bug, where the operator treated its meshes as geometry-only,
+makes this test fail.
+
 Related-animation smoke coverage verifies exact-folder discovery, explicit
 animation-tree clip lists, additive-base composition metadata, deduplication,
 the separate shared-gameplay option, and warnings when unindexed archives make
 discovery incomplete.
+
+The real-media import runners below also choose the source, index, and import
+through the operators. Several Blender processes can share one cache: three
+BF1943 maps imported at the same time (`CORAL_SEA`, `WAKE_ISLAND_S`, and
+`IWO_JIMA_S`) all give their expected counts.
 
 An optional real-media integration runner performs a complete import, saves the
 blend, reopens it, and checks placement count, linked mesh count, exact child

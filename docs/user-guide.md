@@ -127,7 +127,8 @@ Add-on Preferences store machine-wide configuration:
 
 - the last selected PC/Xbox 360 ISO, Xbox LIVE package, source ZIP, or installed
   game folder;
-- the asset cache directory and an **Open Cache Folder** action;
+- the asset cache directory, with **Open Cache Folder** and
+  [**Clean Up Cache**](#cache-behavior);
 - default axis conversion, UV flip, scale, Z-only, terrain-resolution,
   material, composite-visibility, destruction-state, sun-and-sky,
   linked-vehicle, and related-animation options;
@@ -533,40 +534,50 @@ preview heuristics, not exporter-safe format specifications.
 
 ## Cache behavior
 
-The cache location is configurable in Add-on Preferences, where **Open Cache
-Folder** opens it without deleting or rebuilding any data. It contains:
+The cache location is set in Add-on Preferences. Each source gets its own
+folder there. Game files are never changed.
 
-- the persistent SQLite asset catalog;
-- source files materialized from ZIP members for bounded random access;
-- persistent shader-database material-key indexes used to narrow full-material
-  imports;
-- the extracted PC installer database;
-- PC cabinets staged on demand;
-- extracted `.fbrb` archives;
-- decompressed map-archive payloads used for direct asset seeking;
-- raw resources and converted DDS textures.
+**Clean Up Cache**, next to **Open Cache Folder**, shows how much space each
+kind of cached file uses and deletes the kinds you tick:
+
+| Kind | Contents | Ticked at first | After deleting it |
+|---|---|---|---|
+| Temporary files | Left behind by an interrupted run | Yes | Nothing changes |
+| Unpacked archives | Copies that make repeated imports from an archive faster | Yes | Made again when an import needs them |
+| Installer cabinets | Cabinets and the installer database from the PC disc image | Yes | Copied again when needed |
+| Extracted archives | `.fbrb` archives from the PC disc image | No | Extracted again, which takes longer |
+| Sources from ZIP files | The disc image or package inside a ZIP | No | Extracted again; scan the source again |
+| Catalogs of other sources | Archive and asset lists of every source except the selected one | No | Scan and index those sources again |
+| Textures and raw files | Converted textures and raw resources | No | See the warning below |
+
+> **Saved `.blend` files load their textures from the cache.** Before you delete
+> **Textures and raw files**, or the cache folder itself, open the files you want
+> to keep and use **File > External Data > Pack Resources**. Otherwise their
+> textures are missing until you import the same assets again.
+
+The cleanup only deletes files that the add-on created. Files in use by another
+Blender window are kept and reported. It does not run during a scan. Temporary
+files older than a day are also deleted when you next open their source.
+
+Several Blender windows can import from the same cache at the same time.
+
+An import unpacks a compressed archive when it reads a lot from it, usually one
+or two for a single asset. In the tested installed game, the largest unpacked
+archive takes 592 MB, and unpacking the whole game would take about 19 GB. The
+three archives of `MP_001` take about 730 MB.
 
 The names of raw resources and textures include the archive or a hash of the
-content. The same path in two archives therefore gives two files. Files from
-older versions stay in the cache unused; delete them while Blender is closed if
-you need the space. Saved `.blend` files may still point to the old textures.
+content. The same path in two archives therefore gives two files. Unused files
+from older versions are counted under **Textures and raw files**.
 
-Cached ZIP members, cabinets, and extracted archives can be large. ZIP source
-preparation requires the member's complete uncompressed size and reports
-byte progress; cancellation takes effect between 4 MiB copy chunks and
-removes the partial temporary file. **Index All (Slow)** may stage substantial
-data while all PC archives are inspected. Archive indexing runs in a
+ZIP source preparation requires the member's complete uncompressed size and
+reports byte progress; cancellation takes effect between 4 MiB copy chunks and
+removes the partial temporary file. With a PC disc image, **Index All (Slow)**
+stores a copy of every cabinet and archive. Archive indexing runs in a
 background worker so Blender UI events continue to be processed. A damaged archive is
 reported and skipped, also when only its checksum is wrong. Cancellation
 takes effect between archives; an active `expand.exe` cabinet extraction is
 allowed to finish before the worker stops.
-Cached cabinets may be deleted when Blender is closed; the add-on recreates
-them from the ISO when needed.
-Cached ZIP source members may likewise be deleted while Blender is closed;
-the add-on recreates them from the read-only ZIP.
-Complete-map payload caches are also substantial: the three verified
-`MP_001` payloads total about 730 MB. They are reusable, source-fingerprint
-scoped derivatives and may likewise be deleted when Blender is closed.
 
 ## Current limitations
 
@@ -690,9 +701,9 @@ If Blender is not on `PATH`, provide its executable explicitly:
 ```
 
 The script reads the package name and version from
-`blender_manifest.toml`. Existing versions remain in `dist\`; the directory is
-excluded from extension package contents and generated ZIP files are not
-committed.
+`blender_manifest.toml`. Existing versions remain in `dist\`, and generated ZIP
+files are not committed. The package holds the add-on, the documentation, and the
+license, without `dist\`, `scripts\`, `tests\`, and `AGENTS.md`.
 
 Run the dependency-free core tests from the repository root:
 
@@ -705,6 +716,17 @@ Run the Blender-facing smoke test with Blender 5.2:
 ```powershell
 blender --background --factory-startup --python tests\blender_smoke.py
 ```
+
+It also uses the add-on the way you do: it opens a made-up installed game and a
+made-up BF1943 package, then indexes, imports, and cleans the cache through the
+buttons' operators. New tests should do the same with `OperatorSession` from
+[`tests/blender_operators.py`](../tests/blender_operators.py). Calling internal
+functions skips the checks that an operator makes first.
+
+GitHub runs these checks for every pull request and every push to `main`: the
+core tests on Windows and Linux, and the smoke test and package build with
+Blender on Windows. It has no game files, so the checks below only run on your
+computer.
 
 An optional reproducible performance benchmark is also available:
 

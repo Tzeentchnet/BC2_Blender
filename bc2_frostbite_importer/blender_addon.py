@@ -48,6 +48,13 @@ from .core.assembly import (
     vehicle_entity_path_for_mesh_set,
     vehicle_part_state,
 )
+from .core.cache import (
+    CATALOGS,
+    SOURCES,
+    cache_items,
+    remove_cache_items,
+    source_cache_directory,
+)
 from .core.dbx import dbx_to_xml, parse_dbx
 from .core.errors import BC2Error, CorruptDataError
 from .core.granny import (
@@ -57,7 +64,7 @@ from .core.granny import (
     parse_granny_animation,
     parse_granny_model,
 )
-from .core.io import safe_cache_name
+from .core.io import cache_output, safe_cache_name
 from .core.level import (
     LevelResolver,
     MeshDefinition,
@@ -82,7 +89,7 @@ from .core.mesh import (
     split_mesh_subset_by_parts,
     subset_vertex_values,
 )
-from .core.repository import AssetRepository
+from .core.repository import AssetRepository, source_identity
 from .core.source import PC_SOURCE_KINDS
 from .core.shaderdb import (
     ShaderDatabase,
@@ -465,7 +472,9 @@ class BC2AddonPreferences(AddonPreferences):
         source.label(text="Source and Cache", icon="DISK_DRIVE")
         source.prop(self, "source_path")
         source.prop(self, "cache_directory")
-        source.operator("bc2.open_cache_directory", icon="FILE_FOLDER")
+        cache = source.row()
+        cache.operator("bc2.open_cache_directory", icon="FILE_FOLDER")
+        cache.operator("bc2.clean_cache", icon="TRASH")
 
         defaults = self.layout.box()
         defaults.label(text="Import Defaults", icon="PREFERENCES")
@@ -3798,13 +3807,11 @@ def _cached_image_path(
     image can not change under Blender.
     """
     directory = repository.source_cache / "textures"
-    directory.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(data).hexdigest()
     path = directory / safe_cache_name(f"{key}|{digest}", extension)
     if not path.exists() or path.stat().st_size != len(data):
-        temporary = path.with_name(path.name + ".partial")
-        temporary.write_bytes(data)
-        os.replace(temporary, path)
+        with cache_output(path) as target:
+            target.write(data)
     return path
 
 
@@ -9196,6 +9203,13 @@ class BC2_OT_choose_folder(Operator):
         return _select_source(self, context, self.directory)
 
 
+def _cache_directory(context) -> Path:
+    raw_path = bpy.path.abspath(_preferences(context).cache_directory)
+    if not raw_path:
+        raise BC2Error("Configure an asset cache directory first")
+    return Path(raw_path).resolve()
+
+
 class BC2_OT_open_cache_directory(Operator):
     bl_idname = "bc2.open_cache_directory"
     bl_label = "Open Cache Folder"
@@ -9203,10 +9217,7 @@ class BC2_OT_open_cache_directory(Operator):
 
     def execute(self, context):
         try:
-            raw_path = bpy.path.abspath(_preferences(context).cache_directory)
-            if not raw_path:
-                raise BC2Error("Configure an asset cache directory first")
-            path = Path(raw_path).resolve()
+            path = _cache_directory(context)
             path.mkdir(parents=True, exist_ok=True)
             result = bpy.ops.wm.path_open(filepath=str(path))
             if "FINISHED" not in result:
@@ -9215,6 +9226,173 @@ class BC2_OT_open_cache_directory(Operator):
         except (BC2Error, OSError, RuntimeError) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+
+
+def _format_size(size: int) -> str:
+    if size >= 1 << 30:
+        return f"{size / (1 << 30):.1f} GiB"
+    return f"{size / (1 << 20):,.1f} MiB"
+
+
+def _removable_cache_items(context):
+    """List the cached files, and the cache folder of the selected source."""
+    cache_root = _cache_directory(context)
+    source_path = bpy.path.abspath(_preferences(context).source_path)
+    if not source_path:
+        return cache_items(cache_root), None
+    try:
+        _, fingerprint = source_identity(source_path)
+    except (BC2Error, OSError):
+        # The source is not available, so its catalog can not be told apart.
+        return tuple(
+            item for item in cache_items(cache_root) if item.kind != CATALOGS
+        ), None
+    current = source_cache_directory(cache_root, fingerprint)
+    return cache_items(cache_root, current), current
+
+
+class BC2_OT_clean_cache(Operator):
+    bl_idname = "bc2.clean_cache"
+    bl_label = "Clean Up Cache"
+    bl_description = (
+        "Choose which cached files to delete. The add-on creates them again "
+        "when it needs them. Game files are never changed"
+    )
+
+    # One property for each kind of cached file, named after it. A choice to
+    # delete more than the defaults is not kept for the next time.
+    temporary: BoolProperty(
+        name="Temporary files",
+        description="Files that an interrupted run left behind",
+        default=True,
+        options={"SKIP_SAVE"},
+    )
+    payloads: BoolProperty(
+        name="Unpacked archives",
+        description="Copies that make repeated imports from an archive faster",
+        default=True,
+        options={"SKIP_SAVE"},
+    )
+    cabinets: BoolProperty(
+        name="Installer cabinets",
+        description=(
+            "Copied from the PC disc image, and only needed to extract more "
+            "archives"
+        ),
+        default=True,
+        options={"SKIP_SAVE"},
+    )
+    archives: BoolProperty(
+        name="Extracted archives",
+        description=(
+            "Archives from the PC disc image. Extracting them again takes "
+            "longer than unpacking"
+        ),
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    sources: BoolProperty(
+        name="Sources from ZIP files",
+        description="Disc images and packages that were extracted from a ZIP",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    catalogs: BoolProperty(
+        name="Catalogs of other sources",
+        description="Those sources must be scanned and indexed again",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    assets: BoolProperty(
+        name="Textures and raw files",
+        description=(
+            "Converted textures and extracted assets. Blender files load "
+            "their images from here unless the images are packed"
+        ),
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    _KINDS = (
+        "temporary",
+        "payloads",
+        "cabinets",
+        "archives",
+        "sources",
+        "catalogs",
+        "assets",
+    )
+    _sizes = {}
+
+    def invoke(self, context, event):
+        if not self._is_possible():
+            return {"CANCELLED"}
+        try:
+            items, _ = _removable_cache_items(context)
+        except BC2Error as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self._sizes = dict.fromkeys(self._KINDS, 0)
+        for item in items:
+            self._sizes[item.kind.casefold()] += item.size
+        return context.window_manager.invoke_props_dialog(
+            self, width=400, confirm_text="Delete"
+        )
+
+    def draw(self, _context):
+        layout = self.layout
+        for name in self._KINDS:
+            row = layout.row()
+            row.active = self._sizes[name] > 0
+            row.prop(self, name)
+            size = row.row()
+            size.alignment = "RIGHT"
+            size.label(text=_format_size(self._sizes[name]))
+        if self.assets:
+            warning = layout.column(align=True)
+            warning.alert = True
+            warning.label(
+                text="Blender files with unpacked images lose their textures",
+                icon="ERROR",
+            )
+            warning.label(
+                text="until the same assets are imported again.", icon="BLANK1"
+            )
+
+    def execute(self, context):
+        if not self._is_possible():
+            return {"CANCELLED"}
+        try:
+            items, current = _removable_cache_items(context)
+        except BC2Error as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        # An open catalog can not be deleted, not even an unused one.
+        _close_repository()
+        selected = [
+            item for item in items if getattr(self, item.kind.casefold())
+        ]
+        result = remove_cache_items(selected)
+        settings = _settings(context)
+        settings.status = f"Deleted {_format_size(result.removed_size)} of cache"
+        if result.kept:
+            settings.status += f"; {len(result.kept)} file(s) in use were kept"
+        if current is not None and any(
+            item.kind == SOURCES and current in item.path.parents
+            for item in selected
+        ):
+            # Opening the source extracts it again, which the background scan
+            # does without blocking Blender.
+            _clear_source_lists(settings)
+            settings.status += "; scan the source again to use it"
+        self.report({"WARNING"} if result.kept else {"INFO"}, settings.status)
+        return {"FINISHED"}
+
+    def _is_possible(self) -> bool:
+        if _active_scan is None:
+            return True
+        self.report({"WARNING"}, "Wait for the source scan or cancel it first")
+        return False
 
 
 class BC2_OT_reset_import_options(Operator):
@@ -10208,6 +10386,7 @@ CLASSES = (
     BC2_OT_choose_source,
     BC2_OT_choose_folder,
     BC2_OT_open_cache_directory,
+    BC2_OT_clean_cache,
     BC2_OT_reset_import_options,
     BC2_OT_scan_source,
     BC2_OT_cancel_scan,

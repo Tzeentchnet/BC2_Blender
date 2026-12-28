@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import sys
@@ -13,24 +12,9 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-if "--installed" in sys.argv:
-    package = (
-        "bl_ext.user_default.bc2_frostbite_importer."
-        "bc2_frostbite_importer"
-    )
-    blender_addon = importlib.import_module(package + ".blender_addon")
-    parse_meshdata = importlib.import_module(
-        package + ".core.mesh"
-    ).parse_meshdata
-    AssetRepository = importlib.import_module(
-        package + ".core.repository"
-    ).AssetRepository
-else:
-    sys.path.insert(0, str(ROOT))
-    from bc2_frostbite_importer import blender_addon
-    from bc2_frostbite_importer.core.mesh import parse_meshdata
-    from bc2_frostbite_importer.core.repository import AssetRepository
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession
 
 
 SAMPLES = (
@@ -179,22 +163,6 @@ def _arguments():
     return parser.parse_args(values)
 
 
-def _settings():
-    return type(
-        "PropMaterialSettings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "FULL",
-            "composite_visibility": "ALL",
-            "create_diagnostics": True,
-        },
-    )()
-
-
 def _diagnostic_counts(root):
     text_name = str(root.get("bc2_material_diagnostics_text", ""))
     text = bpy.data.texts.get(text_name)
@@ -294,46 +262,18 @@ def _assert_import(sample, root, objects):
         )
 
 
-def _import_sample(repository, sample):
-    mesh_set_asset = repository.catalog.find_asset(
-        sample["path"],
-        (sample["archive"],),
-    )
-    if mesh_set_asset is None:
-        raise AssertionError(
-            f"Prop sample is not indexed: {sample['path']}"
-        )
-    if str(mesh_set_asset["asset_type"]) != sample["asset_type"]:
+def _import_sample(session, sample):
+    row = session.select(sample["path"], sample["archive"])
+    if row.asset_type != sample["asset_type"]:
         raise AssertionError(
             f"{sample['name']} has unexpected resource type"
         )
-    descriptor = blender_addon._mesh_set_descriptor_asset(
-        repository,
-        mesh_set_asset,
-    )
-    if descriptor is None:
-        raise AssertionError(
-            f"{sample['name']} has no deterministic descriptor"
-        )
-    mesh_asset, mesh_raw = repository.read_asset(
-        int(mesh_set_asset["id"]),
-        max_size=1 << 30,
-        resolve_mesh=True,
-    )
-    parsed = parse_meshdata(
-        mesh_raw,
-        mesh_asset["platform"],
-    )
-    root, objects = blender_addon._create_mesh_set_import(
-        bpy.context,
-        repository,
-        mesh_set_asset,
-        parsed,
-        mesh_asset,
-        _settings(),
-    )
+    imported = session.import_asset(sample["path"], sample["archive"])
+    root = imported.only("root_collections")
+    objects = imported.mesh_objects
     _assert_import(sample, root, objects)
-    return root.name, str(mesh_asset["path"])
+    (mesh_data_path,) = {obj["bc2_asset_path"] for obj in objects}
+    return root.name, mesh_data_path
 
 
 def main():
@@ -343,16 +283,17 @@ def main():
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache, installed=arguments.installed)
     imported = {}
     try:
+        session.open(
+            arguments.iso, *(sample["archive"] for sample in SAMPLES)
+        )
+        session.options(create_diagnostics=True)
         for sample in SAMPLES:
-            imported[sample["name"]] = _import_sample(
-                repository,
-                sample,
-            )
+            imported[sample["name"]] = _import_sample(session, sample)
     finally:
-        repository.close()
+        session.close()
 
     bpy.ops.wm.save_as_mainfile(filepath=str(output))
     bpy.ops.wm.open_mainfile(filepath=str(output))

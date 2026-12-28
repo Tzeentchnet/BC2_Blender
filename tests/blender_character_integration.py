@@ -13,16 +13,12 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession, mesh_objects_in
 
 from bc2_frostbite_importer import blender_addon
-from bc2_frostbite_importer.core.assembly import modular_assembly
-from bc2_frostbite_importer.core.dbx import parse_dbx
-from bc2_frostbite_importer.core.granny import (
-    parse_granny_animation,
-)
-from bc2_frostbite_importer.core.repository import AssetRepository
+from bc2_frostbite_importer.core.granny import parse_granny_animation
 
 
 ARCHIVE_PATH = "Dist/win32/levels/mp_common/level-00.fbrb"
@@ -42,25 +38,6 @@ def _arguments():
     parser.add_argument("--cache", required=True)
     parser.add_argument("--output", required=True)
     return parser.parse_args(values)
-
-
-def _settings():
-    return type(
-        "CharacterSettings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "FULL",
-            "composite_visibility": "DEFAULT_STATE",
-            "create_diagnostics": True,
-            "import_related_animations": False,
-            "import_core_gameplay_animations": False,
-            "match_scene_to_animation": True,
-        },
-    )()
 
 
 def _matrix_error(first, second):
@@ -154,15 +131,16 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache)
     try:
-        if repository.needs_scan():
-            repository.scan()
-        archive = repository.catalog.archive_by_path(ARCHIVE_PATH)
-        if archive is None:
-            raise AssertionError(f"PC archive is missing: {ARCHIVE_PATH}")
-        if not archive["indexed"]:
-            repository.index_archive(int(archive["id"]))
+        session.open(arguments.iso, ARCHIVE_PATH)
+        session.options(
+            create_diagnostics=True,
+            import_related_animations=False,
+            match_scene_to_animation=True,
+        )
+        repository = session.repository
+        settings = session.settings
 
         body_asset = repository.catalog.find_asset(
             BODY_PATH, (ARCHIVE_PATH,)
@@ -174,59 +152,30 @@ def main():
             max_size=1 << 30,
             resolve_mesh=True,
         )
-        assembly_asset = repository.catalog.find_asset(
-            ASSEMBLY_PATH,
-            (ARCHIVE_PATH,),
-        )
-        if assembly_asset is None:
-            raise AssertionError(
-                f"Character assembly is missing: {ASSEMBLY_PATH}"
-            )
-        _, assembly_raw = repository.read_asset(
-            int(assembly_asset["id"]),
-            max_size=256 << 20,
-        )
-        assembly = modular_assembly(
-            parse_dbx(assembly_raw),
-            ASSEMBLY_PATH,
-        )
-        if assembly is None:
-            raise AssertionError("US Assault DBX was not resolved as an assembly")
-        settings = _settings()
         skeleton_asset, skeleton = blender_addon._read_referenced_skeleton(
             repository, body_asset
         )
-        imported = blender_addon._create_modular_assembly(
-            bpy.context,
-            repository,
-            assembly_asset,
-            assembly,
-            settings,
-        )
-        armature = imported.armature
-        if armature is None:
-            raise AssertionError("US Assault assembly has no shared armature")
+        imported = session.import_asset(ASSEMBLY_PATH, ARCHIVE_PATH)
+        armature = imported.only("armature_objects")
         components_by_role = {
-            component.definition.role: component
+            component["bc2_component_role"]: mesh_objects_in(component)
             for component in imported.components
         }
         if set(components_by_role) != {"BODY", "HEAD", "HEADGEAR"}:
             raise AssertionError(
                 "US Assault did not resolve body, head, and headgear modules"
             )
-        mesh_objects = list(components_by_role["BODY"].objects)
-        all_mesh_objects = [
-            obj
-            for component in imported.components
-            for obj in component.objects
-        ]
+        mesh_objects = components_by_role["BODY"]
+        all_mesh_objects = imported.mesh_objects
         if any(
-            component.collection.hide_viewport
-            or component.collection.hide_render
+            component.hide_viewport or component.hide_render
             for component in imported.components
         ):
             raise AssertionError("A character component is hidden by default")
-        if imported.root_collection.get("bc2_assembly_kind") != "CHARACTER":
+        if (
+            imported.only("root_collections").get("bc2_assembly_kind")
+            != "CHARACTER"
+        ):
             raise AssertionError("Character assembly metadata is missing")
         armature.show_in_front = True
         armature.data.display_type = "OCTAHEDRAL"
@@ -243,10 +192,7 @@ def main():
             raise AssertionError(
                 f"US_01 topology is {(vertex_count, triangle_count)}"
             )
-        if any(
-            not component.objects
-            for component in imported.components
-        ):
+        if not all(components_by_role.values()):
             raise AssertionError("A linked character component has no meshes")
         for obj in mesh_objects:
             if [layer.name for layer in obj.data.uv_layers] != [
@@ -471,18 +417,14 @@ def main():
                 Path(asset["path"]).stem,
                 asset["asset_type"],
             )
-            imported_armature, action = (
-                blender_addon._import_granny_animation(
-                    bpy.context,
-                    repository,
-                    asset,
-                    raw,
-                    settings,
-                )
-            )
-            if imported_armature != armature:
+            clip = session.import_asset(animation_path, ARCHIVE_PATH)
+            action = clip.only("actions")
+            if (
+                clip.armature_objects
+                or armature.animation_data.action != action
+            ):
                 raise AssertionError(
-                    f"{animation.name} created a duplicate armature"
+                    f"{animation.name} did not use the imported armature"
                 )
             expected_frames = (
                 round(animation.duration / animation.time_step) + 1
@@ -584,8 +526,8 @@ def main():
         metrics = {
             "armature_bones": len(reopened_armature.data.bones),
             "assembly_components": {
-                role: len(component.objects)
-                for role, component in sorted(components_by_role.items())
+                role: len(objects)
+                for role, objects in sorted(components_by_role.items())
             },
             "mesh_subsets": len(reopened_all_meshes),
             "body_mesh_subsets": len(reopened_meshes),
@@ -611,7 +553,7 @@ def main():
         }
         print("CHARACTER_INTEGRATION " + json.dumps(metrics, sort_keys=True))
     finally:
-        repository.close()
+        session.close()
 
 
 if __name__ == "__main__":

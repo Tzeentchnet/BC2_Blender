@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import gzip
 import os
 import shutil
@@ -649,29 +650,48 @@ def make_fbrb(
     *,
     compress_payload: bool = False,
 ) -> bytes:
-    strings = path.encode() + b"\0" + asset_type.encode() + b"\0"
-    type_offset = len(path.encode()) + 1
+    return make_fbrb_entries(
+        ((path, asset_type, payload),),
+        compress_payload=compress_payload,
+    )
+
+
+def make_fbrb_entries(
+    entries: tuple[tuple[str, str, bytes], ...],
+    *,
+    compress_payload: bool = False,
+) -> bytes:
+    strings = bytearray()
+    records = bytearray()
+    payload = bytearray()
+    for path, asset_type, data in entries:
+        path_offset = len(strings)
+        strings.extend(path.encode() + b"\0")
+        type_offset = len(strings)
+        strings.extend(asset_type.encode() + b"\0")
+        records.extend(
+            struct.pack(
+                ">6I",
+                path_offset,
+                0x10000,
+                len(payload),
+                len(data),
+                len(data),
+                type_offset,
+            )
+        )
+        payload.extend(data)
     metadata = bytearray(struct.pack(">II", 2, len(strings)))
     metadata.extend(strings)
-    metadata.extend(struct.pack(">I", 1))
-    metadata.extend(
-        struct.pack(
-            ">6I",
-            0,
-            0x10000,
-            0,
-            len(payload),
-            len(payload),
-            type_offset,
-        )
-    )
+    metadata.extend(struct.pack(">I", len(entries)))
+    metadata.extend(records)
     metadata.extend(b"\1" if compress_payload else b"\0")
     metadata.extend(struct.pack(">I", len(payload)))
     compressed = gzip.compress(bytes(metadata), mtime=0)
     stored_payload = (
-        gzip.compress(payload, mtime=0)
+        gzip.compress(bytes(payload), mtime=0)
         if compress_payload
-        else payload
+        else bytes(payload)
     )
     return (
         b"FbRB"
@@ -1119,6 +1139,49 @@ def element(
         attributes=tuple(attributes.items()),
         value=value,
         children=tuple(children),
+    )
+
+
+def make_dbx(root: DbxElement) -> bytes:
+    """Encode a tree. Numeric arrays and booleans are written as text."""
+    # Element name 0 closes an element, so no real name can have that index.
+    strings = {"": 0}
+    body = bytearray()
+
+    def add_string(value: str):
+        index = strings.setdefault(value, len(strings))
+        while index >= 0x80:
+            body.append(index & 0x7F | 0x80)
+            index >>= 7
+        body.append(index)
+
+    def add(item: DbxElement):
+        add_string(item.tag)
+        container = item.value is None
+        body.append((0xA0 if container else 0x20) | len(item.attributes))
+        for name, value in item.attributes:
+            add_string(name)
+            add_string(value)
+        if not container:
+            add_string(item.value)
+            return
+        body.append(0)
+        for child in item.children:
+            add(child)
+        body.append(0)
+
+    add(root)
+    table = bytearray()
+    offsets = bytearray()
+    for value in strings:
+        offsets.extend(struct.pack(">I", len(table)))
+        table.extend(value.encode() + b"\0")
+    return (
+        b"{binary}"
+        + struct.pack(
+            ">IIII", 0, 0, len(offsets) + len(table), len(strings)
+        )
+        + bytes(offsets + table + body)
     )
 
 
@@ -3019,6 +3082,31 @@ class TerrainTests(unittest.TestCase):
 
 
 class DbxTests(unittest.TestCase):
+    def test_encoded_fixture_reads_back(self):
+        document = parse_dbx(
+            make_dbx(
+                element(
+                    "partition",
+                    element(
+                        "instance",
+                        element("field", name="Name", value="Crate"),
+                        *(
+                            element("item", ref=f"Objects/{index}/GUID")
+                            for index in range(200)
+                        ),
+                        guid="ROOT",
+                    ),
+                    primaryInstance="ROOT",
+                )
+            )
+        )
+        instance = document.primary_instance
+        self.assertEqual(instance.child("field", "Name").value, "Crate")
+        self.assertEqual(
+            [item.attribute("ref") for item in instance.children_named("item")],
+            [f"Objects/{index}/GUID" for index in range(200)],
+        )
+
     def test_character_animation_links_separate_shared_tree(self):
         mesh = element(
             "complex",
@@ -6249,6 +6337,101 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(raw, meshdata)
                 self.assertEqual(extracted_asset["id"], asset["id"])
                 self.assertEqual(extracted.read_bytes(), meshdata)
+            finally:
+                repository.close()
+
+    def _repeated_read_repository(self, root):
+        game = root / "game"
+        target = game / "Dist/win32/levels/mp_001/level-00.fbrb"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(
+            make_fbrb_entries(
+                (
+                    ("Objects/First.dbx", "<non-resource>", b"a" * 100),
+                    ("Objects/Second.dbx", "<non-resource>", b"b" * 200),
+                    ("Objects/Last.dbx", "<non-resource>", b"c" * 700),
+                ),
+                compress_payload=True,
+            )
+        )
+        repository = AssetRepository(str(game), root / "cache")
+        repository.scan()
+        self.assertEqual(repository.index_all_archives(), [])
+        return repository
+
+    def test_repeated_reads_unpack_an_archive_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self._repeated_read_repository(Path(temporary))
+            payloads = repository.source_cache / "payloads"
+            try:
+                # Three early reads stream 100 + 300 + 300 of 1,000 bytes.
+                for name, expected in (
+                    ("First", b"a" * 100),
+                    ("Second", b"b" * 200),
+                    ("Second", b"b" * 200),
+                ):
+                    _, raw = repository.read_asset_path(f"Objects/{name}.dbx")
+                    self.assertEqual(raw, expected)
+                    self.assertFalse(payloads.exists())
+                # One more would pass the cost of unpacking everything.
+                asset, raw = repository.read_asset_path("Objects/Second.dbx")
+                self.assertEqual(raw, b"b" * 200)
+                (payload,) = payloads.iterdir()
+                self.assertEqual(payload.stat().st_size, 1000)
+                with mock.patch(
+                    "bc2_frostbite_importer.core.fbrb.gzip.GzipFile",
+                    side_effect=AssertionError("the archive was inflated"),
+                ):
+                    _, raw = repository.read_asset_path("Objects/Last.dbx")
+                    _, path = repository.extract_asset(int(asset["id"]))
+                self.assertEqual(raw, b"c" * 700)
+                self.assertEqual(path.read_bytes(), b"b" * 200)
+            finally:
+                repository.close()
+
+    def test_extracting_the_end_of_an_archive_unpacks_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self._repeated_read_repository(Path(temporary))
+            try:
+                asset = repository.catalog.find_asset("Objects/Last.dbx")
+                _, path = repository.extract_asset(int(asset["id"]))
+                self.assertEqual(path.read_bytes(), b"c" * 700)
+                (payload,) = (repository.source_cache / "payloads").iterdir()
+                self.assertEqual(payload.stat().st_size, 1000)
+            finally:
+                repository.close()
+
+    def test_an_asset_is_streamed_when_its_archive_cannot_be_unpacked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = self._repeated_read_repository(Path(temporary))
+            try:
+                for error in (
+                    OSError(errno.ENOSPC, "No space left on device"),
+                    CorruptDataError("Invalid FbRB payload gzip stream"),
+                ):
+                    with (
+                        self.subTest(error=error),
+                        mock.patch.object(
+                            repository,
+                            "_materialize_payload",
+                            side_effect=error,
+                        ) as unpack,
+                    ):
+                        asset, raw = repository.read_asset_path(
+                            "Objects/Last.dbx"
+                        )
+                        self.assertEqual(raw, b"c" * 700)
+                        _, path = repository.extract_asset(
+                            int(asset["id"]), Path(temporary) / "last.dbx"
+                        )
+                        self.assertEqual(path.read_bytes(), b"c" * 700)
+                        self.assertEqual(unpack.call_count, 2)
+                # A size limit is checked before anything is unpacked.
+                with self.assertRaisesRegex(CorruptDataError, "too large"):
+                    repository.read_asset_path("Objects/Last.dbx", max_size=10)
+                self.assertFalse(
+                    (repository.source_cache / "payloads").exists()
+                )
             finally:
                 repository.close()
 

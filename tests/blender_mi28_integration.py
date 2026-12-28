@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import sys
@@ -13,30 +12,9 @@ from pathlib import Path
 import bpy
 
 
-ROOT = Path(__file__).resolve().parents[1]
-if "--installed" in sys.argv:
-    package = (
-        "bl_ext.user_default.bc2_frostbite_importer."
-        "bc2_frostbite_importer"
-    )
-    blender_addon = importlib.import_module(package + ".blender_addon")
-    modular_assembly = importlib.import_module(
-        package + ".core.assembly"
-    ).modular_assembly
-    parse_dbx = importlib.import_module(package + ".core.dbx").parse_dbx
-    parse_meshdata = importlib.import_module(
-        package + ".core.mesh"
-    ).parse_meshdata
-    AssetRepository = importlib.import_module(
-        package + ".core.repository"
-    ).AssetRepository
-else:
-    sys.path.insert(0, str(ROOT))
-    from bc2_frostbite_importer import blender_addon
-    from bc2_frostbite_importer.core.assembly import modular_assembly
-    from bc2_frostbite_importer.core.dbx import parse_dbx
-    from bc2_frostbite_importer.core.mesh import parse_meshdata
-    from bc2_frostbite_importer.core.repository import AssetRepository
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from blender_operators import OperatorSession, mesh_objects_in
 
 
 ARCHIVE_PATH = "Dist/win32/levels/mp_005/level-00.fbrb"
@@ -59,22 +37,6 @@ def _arguments():
     parser.add_argument("--output", required=True)
     parser.add_argument("--installed", action="store_true")
     return parser.parse_args(values)
-
-
-def _settings():
-    return type(
-        "Mi28Settings",
-        (),
-        {
-            "axis_conversion": True,
-            "unit_scale": 1.0,
-            "flip_v": True,
-            "include_z_only": False,
-            "material_mode": "FULL",
-            "composite_visibility": "DEFAULT_STATE",
-            "create_diagnostics": True,
-        },
-    )()
 
 
 def _degenerate_uv_triangles(obj, layer_name):
@@ -131,17 +93,11 @@ def main():
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
-    repository = AssetRepository(arguments.iso, arguments.cache)
+    session = OperatorSession(arguments.cache, installed=arguments.installed)
     try:
-        if repository.needs_scan():
-            repository.scan()
-        archive = repository.catalog.archive_by_path(ARCHIVE_PATH)
-        if archive is None:
-            raise AssertionError(
-                f"PC archive is missing: {ARCHIVE_PATH}"
-            )
-        if not archive["indexed"]:
-            repository.index_archive(int(archive["id"]))
+        session.open(arguments.iso, ARCHIVE_PATH)
+        session.options(create_diagnostics=True)
+        repository = session.repository
 
         mesh_asset = repository.catalog.find_asset(
             MESH_DATA_PATH,
@@ -155,7 +111,7 @@ def main():
             int(mesh_asset["id"]),
             max_size=1 << 30,
         )
-        parsed = parse_meshdata(mesh_raw, mesh_asset["platform"])
+        parsed = session.core("mesh").parse_meshdata(mesh_raw, mesh_asset["platform"])
         if parsed.mesh_type != 2 or len(parsed.subsets) != 10:
             raise AssertionError("MI28 composite LOD0 structure changed")
         if any(
@@ -187,8 +143,8 @@ def main():
             int(assembly_asset["id"]),
             max_size=256 << 20,
         )
-        assembly = modular_assembly(
-            parse_dbx(assembly_raw),
+        assembly = session.core("assembly").modular_assembly(
+            session.core("dbx").parse_dbx(assembly_raw),
             ASSEMBLY_PATH,
         )
         if (
@@ -198,18 +154,10 @@ def main():
         ):
             raise AssertionError("MI28 modular assembly was not resolved")
 
-        imported = blender_addon._create_modular_assembly(
-            bpy.context,
-            repository,
-            assembly_asset,
-            assembly,
-            _settings(),
-        )
-        if imported.armature is not None:
+        imported = session.import_asset(ASSEMBLY_PATH, ARCHIVE_PATH)
+        if imported.armature_objects:
             raise AssertionError("MI28 import invented an armature")
-        if len(imported.components) != 1:
-            raise AssertionError("MI28 did not resolve one composite mesh")
-        objects = list(imported.components[0].objects)
+        objects = mesh_objects_in(imported.only("components"))
         if (
             len(objects) != EXPECTED_OBJECTS
             or sum(len(obj.data.polygons) for obj in objects)
@@ -219,7 +167,7 @@ def main():
                 "MI28 imported topology does not match retail LOD0"
             )
         # The light decal's color and opacity depend on the running game.
-        if imported.root_collection["bc2_diagnostic_count"] != 2:
+        if imported.only("root_collections")["bc2_diagnostic_count"] != 2:
             raise AssertionError("MI28 import produced material diagnostics")
 
         windshield = next(
@@ -338,7 +286,7 @@ def main():
         }
         print("MI28_INTEGRATION " + json.dumps(metrics, sort_keys=True))
     finally:
-        repository.close()
+        session.close()
 
 
 if __name__ == "__main__":
