@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import hashlib
 import json
 import math
 import os
@@ -2236,6 +2237,15 @@ def _create_mesh_set_import(
     return root_collection, objects
 
 
+def _supports_source_links(repository) -> bool:
+    """Whether skeletons, materials and textures resolve for this source.
+
+    True for the PC game and Battlefield 1943. Xbox 360 Bad Company 2 and
+    PlayStation 3 sources are geometry-only.
+    """
+    return repository.kind in SUPPORTED_MAP_SOURCE_KINDS
+
+
 def _create_modular_assembly(
     context,
     repository,
@@ -2245,11 +2255,11 @@ def _create_modular_assembly(
 ) -> _ImportedAssembly:
     if (
         assembly.kind == "CHARACTER"
-        and str(assembly_asset["platform"]) != "pc"
+        and not _supports_source_links(repository)
     ):
         raise BC2Error(
-            "Native modular character import currently supports PC retail "
-            "assets only"
+            "Native modular character import supports the PC game and "
+            "Battlefield 1943 only"
         )
 
     preferred = (str(assembly_asset["archive_path"]),)
@@ -3318,6 +3328,7 @@ def _create_animation_action_from_resource(
         raw,
         resource_asset["platform"],
         Path(resource_asset["path"]).stem,
+        resource_asset["asset_type"],
     )
     return _create_animation_action_for_resource(
         context,
@@ -3390,6 +3401,7 @@ def _import_related_animations(
                     raw,
                     resource["platform"],
                     Path(resource["path"]).stem,
+                    resource["asset_type"],
                 ),
             )
         except (BC2Error, OSError, ValueError) as exc:
@@ -3528,12 +3540,24 @@ def _create_terrain_object(
     return obj
 
 
-def _cached_image_matches(path: Path, data: bytes) -> bool:
-    """Compare size and header, so files from older converters are replaced."""
+def _cached_image_path(
+    repository, key: str, data: bytes, extension: str
+) -> Path:
+    """Store image data in the cache and return its file.
+
+    The name covers the content. Different data under one asset path, from
+    another archive or an older converter, never shares a file, so a loaded
+    image can not change under Blender.
+    """
+    directory = repository.source_cache / "textures"
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(data).hexdigest()
+    path = directory / safe_cache_name(f"{key}|{digest}", extension)
     if not path.exists() or path.stat().st_size != len(data):
-        return False
-    with open(path, "rb") as stream:
-        return stream.read(128) == data[:128]
+        temporary = path.with_name(path.name + ".partial")
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    return path
 
 
 def _load_texture_image(
@@ -3546,20 +3570,17 @@ def _load_texture_image(
 ):
     """Load a source texture as an image.
 
-    ``source_values`` gives the exact samples a shader reads: the header's own
-    color space, and alpha that does not affect the color channels.
+    Alpha often holds gloss, a mask or a normal component, so it never affects
+    the color channels. ``source_values`` also uses the color space from the
+    texture header, which gives the exact samples a shader reads.
     """
     converted = convert_texture(raw, asset["platform"])
-    texture_directory = repository.source_cache / "textures"
-    texture_directory.mkdir(parents=True, exist_ok=True)
-    image_path = texture_directory / safe_cache_name(
+    image_path = _cached_image_path(
+        repository,
         asset["path"],
+        converted.image_data,
         converted.image_extension,
     )
-    if not _cached_image_matches(image_path, converted.image_data):
-        temporary = image_path.with_name(image_path.name + ".partial")
-        temporary.write_bytes(converted.image_data)
-        os.replace(temporary, image_path)
     image = bpy.data.images.load(
         str(image_path), check_existing=not source_values
     )
@@ -3567,8 +3588,8 @@ def _load_texture_image(
     image["bc2_asset_path"] = asset["path"]
     image["bc2_archive_path"] = asset["archive_path"]
     image["bc2_texture_format"] = converted.format_name
+    image.alpha_mode = "CHANNEL_PACKED"
     if source_values:
-        image.alpha_mode = "CHANNEL_PACKED"
         non_color = converted.srgb is False
     if non_color:
         image.colorspace_settings.name = "Non-Color"
@@ -3577,13 +3598,7 @@ def _load_texture_image(
 
 def _load_generated_image(repository, key: str, dds: bytes, name: str):
     """Load data the importer built itself as a non-color image."""
-    texture_directory = repository.source_cache / "textures"
-    texture_directory.mkdir(parents=True, exist_ok=True)
-    dds_path = texture_directory / safe_cache_name(key, ".dds")
-    if not dds_path.exists() or dds_path.read_bytes() != dds:
-        temporary = dds_path.with_name(dds_path.name + ".partial")
-        temporary.write_bytes(dds)
-        os.replace(temporary, dds_path)
+    dds_path = _cached_image_path(repository, key, dds, ".dds")
     image = bpy.data.images.load(str(dds_path), check_existing=True)
     image.name = name
     image.alpha_mode = "CHANNEL_PACKED"
@@ -3601,16 +3616,9 @@ def _load_terrain_material_map_image(
         material_map.side,
         material_map.indices,
     )
-    texture_directory = repository.source_cache / "textures"
-    texture_directory.mkdir(parents=True, exist_ok=True)
-    dds_path = texture_directory / safe_cache_name(
-        asset["path"] + "|material-indices",
-        ".dds",
+    dds_path = _cached_image_path(
+        repository, asset["path"] + "|material-indices", dds, ".dds"
     )
-    if not dds_path.exists() or dds_path.stat().st_size != len(dds):
-        temporary = dds_path.with_name(dds_path.name + ".partial")
-        temporary.write_bytes(dds)
-        os.replace(temporary, dds_path)
     image = bpy.data.images.load(str(dds_path), check_existing=True)
     image.name = Path(asset["path"]).stem + " Material Indices"
     image.colorspace_settings.name = "Non-Color"
@@ -4503,27 +4511,12 @@ def _character_binding_uv_map(
         "pouches",
     )
     if role == "OCCLUSION":
-        return "UV3"
-    if role == "CAMO":
-        return (
-            "UV2"
-            if any(
-                value in name
-                for value in ("armstandard", "legstandard")
-            )
-            else "UV1"
-        )
-    if role == "DIRT_MASK":
         return "UV2"
+    if role in {"CAMO", "DIRT_MASK"}:
+        return "UV1"
     if role in {"DETAIL_COLOR", "DETAIL_NORMAL"} and any(
         value in name
         for value in collapsed_coordinate_surfaces
-    ):
-        return "UV2"
-    if (
-        role in {"BASE_COLOR", "DIRT_COLOR"}
-        and name.endswith("meshberetta")
-        and "holster" not in name
     ):
         return "UV1"
     return "UVMap"
@@ -4766,6 +4759,17 @@ def _signed_channel(nodes, links, source, name: str, location):
     return subtract.outputs[0]
 
 
+def _use_sampled_uv_layer(normal_map, image_node):
+    """Take the tangent frame from the UV layer that samples the texture.
+
+    An empty layer name means the active layer, which gives the wrong light
+    direction for a normal texture on any other layer.
+    """
+    uv_map = image_node.get("bc2_uv_map")
+    if uv_map:
+        normal_map.uv_map = uv_map
+
+
 def _packed_normal_output(
     nodes,
     links,
@@ -4859,6 +4863,8 @@ def _packed_normal_output(
     normal_map = nodes.new("ShaderNodeNormalMap")
     normal_map.location = (1340, 40)
     normal_map.space = "TANGENT"
+    if uv_scale == 1.0:
+        _use_sampled_uv_layer(normal_map, image_node)
     normal_map.inputs["Strength"].default_value = 1.0
     links.new(encode_add.outputs["Vector"], normal_map.inputs["Color"])
     if detail_weight is None:
@@ -4918,6 +4924,7 @@ def _standard_normal_output(nodes, links, image_node):
     normal_map = nodes.new("ShaderNodeNormalMap")
     normal_map.location = (300, -260)
     normal_map.space = "TANGENT"
+    _use_sampled_uv_layer(normal_map, image_node)
     normal_map.inputs["Strength"].default_value = 1.0
     links.new(image_node.outputs["Color"], normal_map.inputs["Color"])
     return normal_map.outputs["Normal"]
@@ -7932,6 +7939,17 @@ def _create_diagnostics_text(context, settings, name: str, payload):
     return text
 
 
+def _set_material_slot(mesh, index: int, material):
+    """Fill a material slot, reusing the one a copied mesh already has.
+
+    Clearing the slots instead would move every face to the first material.
+    """
+    if index < len(mesh.materials):
+        mesh.materials[index] = material
+    else:
+        mesh.materials.append(material)
+
+
 def _create_level_scene(
     context,
     repository,
@@ -8086,7 +8104,6 @@ def _create_level_scene(
             mesh.name = (
                 f"BC2_{index:03d}_{PurePosixPath(definition.name).name}"
             )
-            mesh.materials.clear()
             if "bc2_shader_set_reference" in mesh:
                 del mesh["bc2_shader_set_reference"]
 
@@ -8146,7 +8163,7 @@ def _create_level_scene(
                     uv_offsets=subset.uv_offsets,
                 )
                 shader_key = surface.database_key
-            mesh.materials.append(material)
+            _set_material_slot(mesh, subset_index, material)
             assignment_records.append(
                 {
                     "subset": subset.name,
@@ -8731,9 +8748,15 @@ class BC2_OT_scan_source(Operator):
         "Catalog Frostbite archives, or run an explicitly requested indexing job"
     )
 
-    target_level: StringProperty(default="", options={"HIDDEN"})
-    target_archive: StringProperty(default="", options={"HIDDEN"})
-    index_all: BoolProperty(default=False, options={"HIDDEN"})
+    # Without SKIP_SAVE, a button that sets none of these would repeat the
+    # previous job.
+    target_level: StringProperty(
+        default="", options={"HIDDEN", "SKIP_SAVE"}
+    )
+    target_archive: StringProperty(
+        default="", options={"HIDDEN", "SKIP_SAVE"}
+    )
+    index_all: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
     def _start(self, context):
         global _active_scan_cancel, _active_scan_thread
@@ -9175,6 +9198,7 @@ class BC2_OT_import_selected(Operator):
         "Create Blender data for supported assets; unsupported resources are extracted "
         "to the cache"
     )
+    bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         settings = _settings(context)
@@ -9198,7 +9222,7 @@ class BC2_OT_import_selected(Operator):
                     if (
                         asset_type
                         in {"RigidMeshSet", "TreeMeshSet"}
-                        and source_asset["platform"] == "pc"
+                        and _supports_source_links(repository)
                     )
                     else None
                 )
@@ -9241,7 +9265,7 @@ class BC2_OT_import_selected(Operator):
                     )
                     if (
                         asset_type == "SkinnedMeshSet"
-                        and source_asset["platform"] == "pc"
+                        and _supports_source_links(repository)
                     ):
                         (
                             armature,
@@ -9321,14 +9345,14 @@ class BC2_OT_import_selected(Operator):
                             f"Imported {len(objects)} mesh object(s)",
                             warning=(
                                 (
-                                    "source material resolution is currently "
-                                    "implemented for PC mesh sets only"
+                                    "source material resolution supports "
+                                    "the PC game and Battlefield 1943 only"
                                 )
                                 if (
                                     asset_type
                                     in {"RigidMeshSet", "TreeMeshSet"}
                                     and _uses_source_materials(settings)
-                                    and source_asset["platform"] != "pc"
+                                    and not _supports_source_links(repository)
                                 )
                                 else (
                                     "no same-name source descriptor is "
@@ -9401,7 +9425,11 @@ class BC2_OT_import_selected(Operator):
                 asset, raw = repository.read_asset(
                     selected.asset_id, max_size=1 << 30
                 )
-                parsed = parse_heightfield(raw, settings.terrain_resolution)
+                parsed = parse_heightfield(
+                    raw,
+                    settings.terrain_resolution,
+                    platform=asset["platform"],
+                )
                 _create_terrain_object(context, parsed, asset, settings)
                 _report_import_result(
                     self,

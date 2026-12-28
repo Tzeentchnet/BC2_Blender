@@ -166,13 +166,19 @@ maps to physical block index:
 
 ```text
 p = b + floor((b + 0xAA) / 0xAA)
-if b > 0xAA:
+if b >= 0xAA:
     p += floor((b + 0x70E4) / 0x70E4)
-if b > 0x70E4:
+if b >= 0x70E4:
     p += floor((b + 0x4AF768) / 0x4AF768)
 
 absolute_offset = align_up(header_size, 0x1000) + p * 0x1000
 ```
+
+**Verified on the BF1943 package:** all 142,321 allocated blocks match the
+SHA-1 values in the package's own hash tables. The two boundary blocks,
+`0xAA` and `0x70E4`, already lie behind the next-level table. An earlier
+version compared with `>` and read the wrong 4 KiB for exactly those two
+blocks.
 
 The first hash block is at the aligned data base; logical block zero follows
 it. The importer applies this mapping on every bounded read, including reads
@@ -238,7 +244,7 @@ Package-wide resource validation produced:
 | MeshData | 1,209 of 1,209 parsed |
 | Decoded mesh vertices | 2,492,266 |
 | Nondegenerate mesh triangles | 1,851,115 |
-| XenonTexture | 1,505 of 1,510 converted |
+| XenonTexture | 1,499 of 1,510 converted |
 | TerrainHeightfield | 5 of 5 sampled map resources parsed |
 | TerrainMaterialMap | 5 of 5 parsed |
 | WaterMesh | 5 of 5 parsed |
@@ -246,9 +252,11 @@ Package-wide resource validation produced:
 | Complete level graphs | 5 of 5 resolved |
 | GrannyModel | 31 of 31 parsed |
 | GrannyAnimation | 787 of 787 parsed |
+| DeltaAnimation, distinct clips | 82 of 90 parsed |
 
-The five texture exceptions use format code `5` and remain explicit raw-only
-resources. These observations are verified on one BF1943 Xbox LIVE package;
+Eleven textures stay raw: five use format code `5`, and six use code `13`,
+which is only verified on PC. The eight delta clips use a curve codec that is
+[not implemented](../formats/granny-animation.md#rejected-clips). These observations are verified on one BF1943 Xbox LIVE package;
 PIRS parsing is implemented but has no game-package sample in this project.
 
 ### BF1943 complete maps
@@ -301,9 +309,11 @@ b5 95 11 0e 4b b5 a5 6a 50 28 28 eb 04 b3 78 25
 Observed files have eight uncompressed sections and 32-bit big-endian
 relocations. Skeleton bone count/pointer fields are at section-0 offsets
 168/172, followed by the same 152-byte records used by the PC implementation.
-Animation wrapper records contain a bone index, a component count, then
-component-count lower values and component-count upper values. Counts 1, 2,
-and 6 are observed; the runtime meaning of the retained ranges is unknown.
+Animation wrappers have the same fields as on PC. `GrannyAnimation` and
+`DeltaAnimation` start differently, so the parser needs the resource type; see
+[Animation wrappers](../formats/granny-animation.md#animation-wrappers).
+Record component counts 1, 2, and 6 are observed; the runtime meaning of the
+retained ranges is unknown.
 
 All 31 GrannyModel and 787 GrannyAnimation catalog records parse. This includes
 uniformly sampled `DaKeyframes32f` rotation, translation, and scale/shear
@@ -329,10 +339,12 @@ Observed BC2 conventions, with BF1943 differences called out:
 - Xenon texture headers are big-endian.
 - Texture payloads use Xbox 360 tiled addressing.
 - BC/DXT blocks require a 16-bit byte swap after untile.
+- BF1943 format code `3` is one-channel BC4, not DXT1.
 - Some resources declare many mips but store one padded allocation in the
   first size entry; see [Textures](../formats/textures.md).
 - The tested BF1943 2048 x 2048 terrain header and its `uint16` height samples
-  beginning at byte `0x31` are both big-endian. Little-endian interpretation
+  beginning at byte `0x31` are both big-endian. This applies to direct and
+  complete-map imports. Little-endian interpretation
   produces severe adjacent-height discontinuities. Xbox BC2 height-sample
   order remains unverified.
 - BF1943 Granny wrappers, container headers, section descriptors, relocation

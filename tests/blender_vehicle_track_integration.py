@@ -352,7 +352,7 @@ def main():
                 )
                 or len(obj.vertex_groups) == 0
                 or json.loads(obj.data["bc2_uv_offsets"])
-                != [40, 44, 32, 36]
+                != [32, 36, 40, 44]
             ):
                 raise AssertionError(
                     f"{name} track geometry or rig binding is incomplete"

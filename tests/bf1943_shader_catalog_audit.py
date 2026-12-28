@@ -38,13 +38,13 @@ EXPECTED_MAPS = {
     },
     "GUADAL_CANAL": {
         "placements": 5265,
-        "meshes": 102,
+        "meshes": 103,
         "surfaces": 257,
         "matches": {"exact": 253, "missing": 4},
     },
     "IWO_JIMA_S": {
         "placements": 3672,
-        "meshes": 110,
+        "meshes": 111,
         "surfaces": 288,
         "matches": {
             "exact": 277,
@@ -54,7 +54,7 @@ EXPECTED_MAPS = {
     },
     "WAKE_ISLAND_S": {
         "placements": 4328,
-        "meshes": 97,
+        "meshes": 98,
         "surfaces": 237,
         "matches": {
             "exact": 228,
@@ -64,7 +64,7 @@ EXPECTED_MAPS = {
     },
     "WAKE_ISLAND_TUTORIAL": {
         "placements": 4419,
-        "meshes": 100,
+        "meshes": 101,
         "surfaces": 241,
         "matches": {
             "exact": 232,

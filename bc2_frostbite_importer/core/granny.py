@@ -23,6 +23,7 @@ _MAX_SECTIONS = 64
 _MAX_BONES = 4_096
 _MAX_TRACKS = 100_000
 _MAX_CURVE_SAMPLES = 1_000_000
+_ANIMATION_TYPES = frozenset({"GrannyAnimation", "DeltaAnimation"})
 
 
 @dataclass(frozen=True)
@@ -260,18 +261,91 @@ def _platform_layout(
     )
 
 
+def _parse_wrapper_records(
+    reader: _Reader,
+    position: int,
+) -> tuple[tuple[GrannyAnimationWrapperRecord, ...], int]:
+    record_count = reader.unpack("<I", position, "wrapper record count")[0]
+    position += 4
+    if record_count > _MAX_BONES:
+        raise CorruptDataError(
+            f"Unsafe Granny wrapper record count: {record_count:,}"
+        )
+    records = []
+    indices = set()
+    for index in range(record_count):
+        bone_index, component_count = reader.unpack(
+            "<II",
+            position,
+            f"wrapper record {index} header",
+        )
+        position += 8
+        if not 1 <= component_count <= 16:
+            raise CorruptDataError(
+                "Granny wrapper component count is invalid"
+            )
+        values = reader.unpack(
+            "<" + "f" * (component_count * 2),
+            position,
+            f"wrapper record {index} bounds",
+        )
+        position += component_count * 8
+        lower_bounds = values[:component_count]
+        upper_bounds = values[component_count:]
+        if bone_index >= _MAX_BONES or bone_index in indices:
+            raise CorruptDataError("Granny wrapper bone indices are invalid")
+        if any(not math.isfinite(value) for value in values) or any(
+            minimum > maximum
+            for minimum, maximum in zip(lower_bounds, upper_bounds)
+        ):
+            raise CorruptDataError("Granny wrapper bounds are invalid")
+        records.append(
+            GrannyAnimationWrapperRecord(
+                bone_index=bone_index,
+                ranges=tuple(zip(lower_bounds, upper_bounds)),
+            )
+        )
+        indices.add(bone_index)
+    return tuple(records), position
+
+
+def _parse_additive_bones(
+    reader: _Reader,
+    position: int,
+) -> tuple[tuple[int, ...], int]:
+    count = reader.unpack("<I", position, "additive bone count")[0]
+    position += 4
+    if count > _MAX_BONES:
+        raise CorruptDataError(
+            f"Unsafe Granny additive bone count: {count:,}"
+        )
+    indices = reader.unpack(
+        "<" + "I" * count, position, "additive bone indices"
+    )
+    if len(set(indices)) != count or any(
+        index >= _MAX_BONES for index in indices
+    ):
+        raise CorruptDataError("Granny additive bone indices are invalid")
+    return indices, position + count * 4
+
+
 def _parse_strings(
     data: bytes,
     *,
-    animation: bool,
     endian: str,
-    xbox360: bool,
+    animation_type: str | None = None,
 ) -> tuple[
     tuple[str, ...],
     int,
     tuple[int, ...],
     tuple[GrannyAnimationWrapperRecord, ...],
 ]:
+    """Read the wrapper up to the Granny container.
+
+    ``animation_type`` is the resource type of an animation, or None for a
+    model. The type selects the layout; nothing in the bytes does. Only a
+    ``DeltaAnimation`` starts with the bones it adds to a base pose.
+    """
     reader = _Reader(data, "Frostbite Granny wrapper", endian)
     version = reader.unpack("<I", 0, "version")[0]
     if version != 10:
@@ -281,84 +355,12 @@ def _parse_strings(
     position = 4
     additive_bone_indices = ()
     wrapper_records = ()
-    if animation:
-        record_count = reader.unpack("<I", position, "wrapper record count")[0]
-        position += 4
-        if record_count > _MAX_BONES:
-            raise CorruptDataError(
-                "Unsafe Granny wrapper record count: "
-                f"{record_count:,}"
+    if animation_type is not None:
+        if animation_type == "DeltaAnimation":
+            additive_bone_indices, position = _parse_additive_bones(
+                reader, position
             )
-        if record_count and xbox360:
-            records = []
-            indices = set()
-            for index in range(record_count):
-                bone_index, component_count = reader.unpack(
-                    "<II",
-                    position,
-                    f"wrapper record {index} header",
-                )
-                position += 8
-                if not 1 <= component_count <= 16:
-                    raise CorruptDataError(
-                        "Xbox Granny wrapper component count is invalid"
-                    )
-                values = reader.unpack(
-                    "<" + "f" * (component_count * 2),
-                    position,
-                    f"wrapper record {index} bounds",
-                )
-                position += component_count * 8
-                lower_bounds = values[:component_count]
-                upper_bounds = values[component_count:]
-                if bone_index >= _MAX_BONES or bone_index in indices:
-                    raise CorruptDataError(
-                        "Xbox Granny wrapper bone indices are invalid"
-                    )
-                if (
-                    any(not math.isfinite(value) for value in values)
-                    or any(
-                        minimum > maximum
-                        for minimum, maximum in zip(
-                            lower_bounds,
-                            upper_bounds,
-                        )
-                    )
-                ):
-                    raise CorruptDataError("Xbox Granny wrapper bounds are invalid")
-                records.append(
-                    GrannyAnimationWrapperRecord(
-                        bone_index=bone_index,
-                        ranges=tuple(
-                            zip(lower_bounds, upper_bounds)
-                        ),
-                    )
-                )
-                indices.add(bone_index)
-            wrapper_records = tuple(records)
-        elif record_count:
-            additive_bone_indices = reader.unpack(
-                "<" + "I" * record_count,
-                position,
-                "additive bone indices",
-            )
-            position += record_count * 4
-            if (
-                len(set(additive_bone_indices)) != record_count
-                or any(index >= _MAX_BONES for index in additive_bone_indices)
-            ):
-                raise CorruptDataError(
-                    "Granny additive bone indices are invalid"
-                )
-            reserved = reader.unpack(
-                "<I", position, "additive reserved field"
-            )[0]
-            position += 4
-            if reserved != 0:
-                raise UnsupportedFormatError(
-                    "Unsupported Granny additive wrapper marker: "
-                    f"{reserved}"
-                )
+        wrapper_records, position = _parse_wrapper_records(reader, position)
     string_count = reader.unpack("<I", position, "string count")[0]
     position += 4
     if string_count > _MAX_STRINGS:
@@ -514,12 +516,7 @@ def parse_granny_model(
     endian, magic, bone_count_offset, bone_pointer_offset = _platform_layout(
         platform
     )
-    strings, strings_end, _, _ = _parse_strings(
-        data,
-        animation=False,
-        endian=endian,
-        xbox360=endian == ">",
-    )
+    strings, strings_end, _, _ = _parse_strings(data, endian=endian)
     sections = _parse_container(
         data,
         strings_end,
@@ -1119,7 +1116,13 @@ def parse_granny_animation(
     data: bytes,
     platform: str | None = "pc",
     name: str = "Animation",
+    asset_type: str = "GrannyAnimation",
 ) -> GrannyAnimation:
+    """Parse a ``GrannyAnimation`` or ``DeltaAnimation`` resource."""
+    if asset_type not in _ANIMATION_TYPES:
+        raise UnsupportedFormatError(
+            f"Not a native Granny animation resource: {asset_type}"
+        )
     endian, magic, _, _ = _platform_layout(platform)
     (
         strings,
@@ -1128,9 +1131,8 @@ def parse_granny_animation(
         wrapper_records,
     ) = _parse_strings(
         data,
-        animation=True,
         endian=endian,
-        xbox360=endian == ">",
+        animation_type=asset_type,
     )
     sections = _parse_container(
         data,

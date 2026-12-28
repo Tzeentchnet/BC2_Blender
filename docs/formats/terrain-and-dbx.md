@@ -39,6 +39,9 @@ z = min_z + row    * (max_z - min_z) / resolution
 y = min_y + raw_u16 * (max_y - min_y) / 65535
 ```
 
+On PC, the last column and the last row are placed on `max_x` and `max_z`
+instead; see [Tile edges](#tile-edges).
+
 The core parser returns positions as `(x, z, height)`. Blender's default axis
 conversion creates `(x, -z, height)`. Each grid quad is split along its
 top-left to bottom-right diagonal, matching the retail terrain query.
@@ -46,9 +49,7 @@ top-left to bottom-right diagonal, matching the retail terrain query.
 The Blender setting limits the number of vertices per edge to 1024 and now
 defaults to 1024. If downsampling is requested, the parser distributes exactly
 the requested number of sample indices evenly across the source edge and
-always includes its first and final serialized rows and columns. Because the
-bounds describe the complete grid domain, the last serialized sample lies one
-source cell short of the maximum bound. NumPy-backed position and topology
+always includes its first and final serialized rows and columns. NumPy-backed position and topology
 generation keeps a full 1024 x 1024 tile practical; a pure-Python fallback
 remains available.
 
@@ -58,6 +59,26 @@ preview mesh is not a reversible terrain representation.
 The PC `MP_001.Heightfield-000` resource has 129,818 bytes after its samples.
 The suffix begins with a table of little-endian offsets `0, 2, 4, ...` and is
 probably LOD data; it remains undecoded.
+
+### Tile edges
+
+Samples are one cell apart, so the last one would lie one cell short of the
+maximum bound. What it holds differs by platform.
+
+**Verified (PC):** the last row and column repeat the first row and column of
+the next tile. Across 318 tiles of 30 maps, this is exact for all 288 pairs of
+equally large neighbors; 245 of those edges are not flat. The importer
+therefore places the last samples on the maximum bound, which closes the gaps.
+On `MP_009CQ`, all 18 tile seams are then 0.0 m wide. The game's own
+coordinate for these samples was not checked.
+
+**Verified (BF1943):** the last samples do not repeat the neighbor. On
+Guadalcanal they differ by about one ordinary step: 0.01 to 0.42 m on average
+and up to 6.6 m. Iwo Jima's outer edges are flat, so they show nothing. The
+importer keeps the plain spacing there, and gaps one cell wide remain: 8 m
+between outer tiles and 1 m next to the central tile.
+
+Xbox BC2 terrain has not been checked and keeps the plain spacing.
 
 ### `MP_001` terrain composition
 
@@ -188,7 +209,8 @@ name, and an enable flag. The runtime archive does not contain those PNGs.
 Instead it contains `MP_001.MaskTileAtlas.res` and `MP_001.Visual.res`.
 
 The Xbox atlas header identifies a 2048 x 1024, one-mip texture with format
-code `3` and a 1,048,576-byte BC1 block payload. Format-code-3 BC1 storage is
+code `3` and a 1,048,576-byte block payload. In BF1943 this code is
+[one-channel BC4](textures.md#format-code-3), which fits a mask atlas and is
 implemented by the texture decoder. The Xbox `VisualTerrain` has not been
 checked against the PC layout below and is not read.
 

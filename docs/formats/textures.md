@@ -52,9 +52,10 @@ bit. Other object materials still choose a color space by texture role.
 
 | Codes | Output | Block dimensions | Bytes per block/pixel |
 |---|---|---:|---:|
-| `0`, `3`, `18` | DXT1 / BC1 | 4 x 4 | 8 |
+| `0`, `18` | DXT1 / BC1 | 4 x 4 | 8 |
 | `1` | DXT3 / BC2 | 4 x 4 | 16 |
 | `2`, `19`, `20` | DXT5 / BC3 | 4 x 4 | 16 |
+| `3` | BC4, one channel (BF1943 evidence) | 4 x 4 | 8 |
 | `9` | ARGB8888 | 1 x 1 | 4 |
 | `10` | L8 | 1 x 1 | 1 |
 | `13` | RGBA16F (PC only) | 1 x 1 | 8 |
@@ -80,11 +81,21 @@ independently verified. Blender loads these files as a vertical strip six
 faces high. Cube flags in `RES`-wrapped and big-endian resources are not
 interpreted.
 
-Format code `3` is an **implemented BC1 storage alias**. In the verified
-BF1943 package, all 160 code-3 resources have the same logical block size,
-Xbox allocation padding, and mip geometry as code `0`; this includes the
-2048 x 1024 terrain mask atlases. Decoding the BC1 blocks does not establish
-the atlas's terrain-layer semantics. PC atlases are L8 and are decoded; see
+### Format code `3`
+
+**Verified on BF1943:** code `3` is one-channel BC4. All 160 such textures are
+masks, among them the 2048 x 1024 terrain mask atlases. BC4 and BC1 blocks have
+the same size, so an earlier version read them as BC1 and got block-shaped
+noise without an error.
+
+The DDS uses FourCC `ATI1`. Blender 5.2.2 loads it as gray RGB with alpha 1. Its
+pixels were within 0.71 of 255 levels of a separate BC4 decoder.
+
+**Unknown on PC:** none of 546 randomly chosen PC textures, out of 4,021, uses
+code `3`. The importer would read it as BC4 there too.
+
+Decoding the blocks does not establish what the atlas means for the terrain
+layers. PC atlases are L8 and are decoded; see
 [Mask atlas](terrain-and-dbx.md#mask-atlas).
 
 Format code `5` remains **unknown**. Five BF1943 resources use 512 x 512,
@@ -180,6 +191,15 @@ Images are not packed by default. Deleting the cache therefore requires
 reimporting the source texture unless the user has packed the image into a
 saved `.blend`.
 
+The file name contains a hash of the converted data. Two archives can hold
+different textures under one path, and each then gets its own file. A changed
+converter also writes a new file instead of replacing one that a saved
+`.blend` still uses.
+
+Every source texture is loaded with **Channel Packed** alpha. Alpha often
+holds gloss, a mask, or a normal component. With Blender's default setting,
+color would be darkened wherever alpha is low.
+
 ## Validation boundary
 
 Locating an already converted PNG or DDS by filename does not validate
@@ -187,9 +207,10 @@ Frostbite texture storage. Header fields, mip allocations, BC formats, Xbox
 tiling, console block byte order, channel packing, and color space require
 binary fixtures or decoded retail evidence.
 
-The BF1943 package-wide bounded pass converted 1,505 of 1,510 XenonTexture
-resources: 986 DXT1, 425 DXT5, 48 ARGB8888, and 46 L8. The five explicit
-format-code-5 exceptions are the only failures in that sample.
+The BF1943 package-wide bounded pass converts 1,499 of 1,510 XenonTexture
+resources: 826 DXT1, 160 BC4, 419 DXT5, 48 ARGB8888, and 46 L8. The other 11
+are rejected: five use format code `5`, and six use code `13`. Older totals
+counted the code-13 textures as DXT5 and the BC4 ones as DXT1.
 
 ## Writer requirements
 

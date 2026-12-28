@@ -19,7 +19,7 @@ the browser is not necessarily decoded.
 | `WaterMesh` | Mesh | Native positions and triangle geometry |
 | `ITexture` | Texture | PC resource-to-DDS conversion |
 | `XenonTexture` | Texture | Xbox untile, byte correction, and DDS conversion |
-| `TerrainHeightfield` | Terrain | Downsampled native preview mesh |
+| `TerrainHeightfield` | Terrain | Native preview mesh, PC and BF1943, optionally downsampled |
 | soldier entity `.dbx` with `Meshes3p` | Level / DBX | PC: imports every linked LOD0 body/head/headgear module on one shared armature with source materials and modular collections |
 | vehicle entity `.dbx` with a composite `Mesh` | Level / DBX | Imports the linked LOD0 composite into named source-part collections with source materials; PC `TrackComponentData` records additionally instantiate their shared skinned mesh and explicit skeleton at each exact source transform |
 | other non-resource path ending `.dbx` | Level / DBX | Implemented binary DBX subset converted to an XML Text datablock for inspection; unrecognized fields are not native Blender behavior and XML-to-DBX writing is unsupported |
@@ -28,6 +28,7 @@ the browser is not necessarily decoded.
 | BF1943 `Dx9ShaderDatabase` | Other | Big-endian version-117 section graph, material keys, source binding values, and texture paths parsed for complete-map and direct mesh-set materials; compiled Xbox bytecode and exact UV routing remain unsupported |
 | `GrannyModel` | Animation | PC little-endian or verified BF1943 big-endian skeleton converted to a native armature |
 | `GrannyAnimation` | Animation | PC or verified BF1943 transform tracks converted to a Blender 5.2 Action on the matching armature |
+| `DeltaAnimation` | Animation | Read only as part of a character import, where a tree names its base pose, and baked into a complete Action. A direct selection is extracted raw |
 
 Several parsers contain PS3-oriented recognition paths: big-endian MeshData,
 composite-part, WaterMesh, TerrainHeightfield, TerrainMaterialMap, and texture
@@ -75,7 +76,7 @@ remain XML-only or ignored.
 |---|---|
 | Mesh-like | `OccluderMesh`, `SootMesh` |
 | Terrain/environment | `Terrain`, `VisualTerrain`, `VisualWater`, `IrradianceVolume`, `TerrainMaterialMap`, `WeatherSystem` |
-| Animation/model | `AimAnimation`, `AnimTreeInfo`, `DeltaAnimation`, `RagdollResource` |
+| Animation/model | `AimAnimation`, `AnimTreeInfo`, `RagdollResource` |
 | Audio | `Wave`, `ImpulseResponse` |
 | UI/video | `SwfMovie`, `BinkMemory` |
 | Physics/other | `HavokPhysicsData` |

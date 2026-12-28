@@ -677,6 +677,7 @@ def _test_direct_mesh_set_dispatch(context):
         blender_addon._create_mesh_set_import
     )
     original_create_mesh_objects = blender_addon._create_mesh_objects
+    original_create_character = blender_addon._create_character
     original_report_import_result = (
         blender_addon._report_import_result
     )
@@ -697,7 +698,8 @@ def _test_direct_mesh_set_dispatch(context):
             return {"id": 99} if self.has_descriptor else None
 
     class SyntheticRepository:
-        def __init__(self, source_asset, has_descriptor):
+        def __init__(self, source_asset, has_descriptor, kind):
+            self.kind = kind
             self.catalog = SyntheticCatalog(
                 source_asset,
                 has_descriptor,
@@ -736,6 +738,18 @@ def _test_direct_mesh_set_dispatch(context):
         blender_addon._create_mesh_objects = (
             lambda *_args, **_kwargs: ("plain",)
         )
+        blender_addon._create_character = (
+            lambda *_args, **_kwargs: calls.append(
+                ("character", "SkinnedMeshSet")
+            )
+            or (
+                bpy.data.objects.new(
+                    "Rig", bpy.data.armatures.new("Rig")
+                ),
+                ("character",),
+                blender_addon._RelatedAnimationImport(enabled=False),
+            )
+        )
         blender_addon._report_import_result = (
             lambda _operator,
             _settings,
@@ -746,27 +760,28 @@ def _test_direct_mesh_set_dispatch(context):
             )
         )
 
+        pc = ("PC_ISO", "pc")
+        installed = ("PC_FOLDER", "pc")
+        bf1943 = ("XBOX360_STFS", "xbox360")
+        xbox_bc2 = ("XBOX360_ISO", "xbox360")
+        no_descriptor = "no same-name source descriptor"
+        unsupported = "supports the PC game and Battlefield 1943 only"
         cases = (
-            ("RigidMeshSet", "pc", True, "source", ""),
-            ("TreeMeshSet", "pc", True, "source", ""),
-            ("CompositeMeshSet", "pc", False, "source", ""),
-            (
-                "RigidMeshSet",
-                "pc",
-                False,
-                "plain",
-                "no same-name source descriptor",
-            ),
-            (
-                "RigidMeshSet",
-                "xbox360",
-                True,
-                "plain",
-                "implemented for PC mesh sets only",
-            ),
-            ("MeshData", "pc", False, "plain", ""),
+            ("RigidMeshSet", pc, True, "source", ""),
+            ("TreeMeshSet", installed, True, "source", ""),
+            ("CompositeMeshSet", pc, False, "source", ""),
+            ("SkinnedMeshSet", pc, False, "character", ""),
+            ("RigidMeshSet", pc, False, "plain", no_descriptor),
+            ("RigidMeshSet", bf1943, True, "source", ""),
+            ("TreeMeshSet", bf1943, True, "source", ""),
+            ("SkinnedMeshSet", bf1943, False, "character", ""),
+            ("RigidMeshSet", bf1943, False, "plain", no_descriptor),
+            ("RigidMeshSet", xbox_bc2, True, "plain", unsupported),
+            ("SkinnedMeshSet", xbox_bc2, False, "plain", ""),
+            ("MeshData", pc, False, "plain", ""),
         )
-        for asset_type, platform, has_descriptor, expected, warning in cases:
+        for asset_type, source, has_descriptor, expected, warning in cases:
+            kind, platform = source
             source_asset = {
                 "id": 7,
                 "path": "Objects/Test/Test_Mesh.res",
@@ -776,6 +791,7 @@ def _test_direct_mesh_set_dispatch(context):
             repository = SyntheticRepository(
                 source_asset,
                 has_descriptor,
+                kind,
             )
             blender_addon._selected_asset = (
                 lambda _settings, value=asset_type: SimpleNamespace(
@@ -854,9 +870,59 @@ def _test_direct_mesh_set_dispatch(context):
         blender_addon._create_mesh_objects = (
             original_create_mesh_objects
         )
+        blender_addon._create_character = original_create_character
         blender_addon._report_import_result = (
             original_report_import_result
         )
+
+
+def _test_direct_heightfield_byte_order(context):
+    """A BF1943 heightfield imports with its own byte order."""
+    raw = bytearray(49 + 4 * 4 * 2)
+    struct.pack_into(
+        ">6f6IB", raw, 0, -2, 0, -2, 2, 65535, 2, 4, 0, 0, 1024, 0, 1, 0
+    )
+    struct.pack_into(">16H", raw, 49, *range(16))
+    asset = {
+        "path": "Terrains/Test/Test.Heightfield-000.res",
+        "archive_path": "dist/xenon/test.fbrb",
+        "platform": "xbox360",
+    }
+    settings = SimpleNamespace(
+        axis_conversion=True, unit_scale=1.0, flip_v=True, terrain_resolution=4
+    )
+    names = ("_settings", "_selected_asset", "_get_repository")
+    originals = {name: getattr(blender_addon, name) for name in names}
+    try:
+        blender_addon._settings = lambda _context: settings
+        blender_addon._selected_asset = lambda _settings: SimpleNamespace(
+            asset_type="TerrainHeightfield", asset_id=1
+        )
+        blender_addon._get_repository = lambda _context: SimpleNamespace(
+            read_asset=lambda *_args, **_kwargs: (asset, bytes(raw))
+        )
+        result = blender_addon.BC2_OT_import_selected.execute(
+            SimpleNamespace(report=lambda *_args: None), context
+        )
+    finally:
+        for name, value in originals.items():
+            setattr(blender_addon, name, value)
+    heights = [vertex.co.z for vertex in context.object.data.vertices]
+    if result != {"FINISHED"} or max(heights) - min(heights) > 15.5:
+        raise AssertionError("BF1943 heightfield used the PC byte order")
+
+
+def _test_operator_options():
+    if "UNDO" not in blender_addon.BC2_OT_import_selected.bl_options:
+        raise AssertionError("Import Selected has no undo step")
+    blender_addon.register()
+    try:
+        properties = bpy.ops.bc2.scan_source.get_rna_type().properties
+        for name in ("target_level", "target_archive", "index_all"):
+            if not properties[name].is_skip_save:
+                raise AssertionError(f"Scan option {name} is remembered")
+    finally:
+        blender_addon.unregister()
 
 
 def _test_mesh(context):
@@ -1799,7 +1865,9 @@ def _test_native_image(context):
                 "Native image is not backed by the DDS cache"
             )
 
-        # One stale same-size file must be replaced, not reused.
+        if image.alpha_mode != "CHANNEL_PACKED":
+            raise AssertionError("Texture alpha would darken its colors")
+
         def texture(format_code, size, payload, flag):
             header = bytearray(92)
             struct.pack_into("<I", header, 4, flag)
@@ -1820,20 +1888,64 @@ def _test_native_image(context):
             b"".join(struct.pack("<HHI", c, c, 0) for c in colors),
             1,
         )
-        cached = (
-            Path(temporary)
-            / "textures"
-            / blender_addon.safe_cache_name(cube_asset["path"], ".dds")
-        )
-        current = blender_addon.convert_texture(cube_raw, "pc").dds
-        cached.write_bytes(b"\0" * len(current))
         cube, _ = blender_addon._load_texture_image(
             repository, cube_asset, cube_raw
         )
-        if cached.read_bytes() != current or tuple(cube.size) != (4, 24):
+        if tuple(cube.size) != (4, 24):
             raise AssertionError("Cube map did not load as a six-face strip")
         if [round(v) for v in cube.pixels[-4:]] != [1, 0, 0, 1]:
             raise AssertionError("Cube map does not start with its +X face")
+
+        # Archives can hold different data under one path. Each keeps its own
+        # image, and equal data shares one.
+        path_asset = {**asset, "path": "Textures/Test/Shared.res"}
+        red, blue = (
+            texture(0, 4, struct.pack("<HHI", color, color, 0), 0)
+            for color in (0xF800, 0x001F)
+        )
+        first, second, again = (
+            blender_addon._load_texture_image(repository, path_asset, raw)[0]
+            for raw in (red, blue, red)
+        )
+        if first == second or first != again:
+            raise AssertionError("Texture cache confused two contents")
+        first.reload()
+        for loaded, expected in ((first, [1, 0, 0]), (second, [0, 0, 1])):
+            if [round(value) for value in loaded.pixels[:3]] != expected:
+                raise AssertionError("Texture cache returned another texture")
+
+        # A transparent texel keeps its color.
+        packed, _ = blender_addon._load_texture_image(
+            repository,
+            {**asset, "path": "Textures/Test/Packed.res"},
+            texture(9, 1, bytes((0, 0, 255, 0)), 0),
+        )
+        if packed.alpha_mode != "CHANNEL_PACKED" or [
+            round(value) for value in packed.pixels[:4]
+        ] != [1, 0, 0, 0]:
+            raise AssertionError("Zero alpha changed the stored color")
+
+        # Single-channel BC4: the value reaches every color channel.
+        header = bytearray(92)
+        struct.pack_into(">I", header, 8, 3)
+        struct.pack_into(">II", header, 16, 4, 4)
+        struct.pack_into(">II", header, 28, 1, 8192)
+        block = bytes((128, 0, 0, 0, 0, 0, 0, 0))
+        stored = b"".join(block[i : i + 2][::-1] for i in range(0, 8, 2))
+        mask, converted = blender_addon._load_texture_image(
+            repository,
+            {
+                **asset,
+                "path": "Textures/Test/Mask.res",
+                "platform": "xbox360",
+            },
+            bytes(header) + stored.ljust(8192, b"\0"),
+            non_color=True,
+        )
+        if converted.format_name != "BC4" or any(
+            abs(value - 128 / 255) > 0.01 for value in mask.pixels[:3]
+        ):
+            raise AssertionError("BC4 mask did not load as a gray image")
 
         pixels = (
             (0.25, 0.5, 2.0, 1.0),
@@ -2148,6 +2260,21 @@ def _test_linked_map_geometry(context):
         raise AssertionError("Combined map material indices are incorrect")
     if [layer.name for layer in mesh.uv_layers] != ["UVMap", "UV1"]:
         raise AssertionError("Primary and secondary UV layers were not created")
+    first, second = (
+        [bpy.data.materials.new(f"{look} {part}") for part in range(2)]
+        for look in ("Summer", "Winter")
+    )
+    for index, material in enumerate(first):
+        blender_addon._set_material_slot(mesh, index, material)
+    variant = mesh.copy()
+    for index, material in enumerate(second):
+        blender_addon._set_material_slot(variant, index, material)
+    for candidate, materials in ((mesh, first), (variant, second)):
+        if list(candidate.materials) != materials or [
+            polygon.material_index for polygon in candidate.polygons
+        ] != [0, 1]:
+            raise AssertionError("A mesh variant lost its material slots")
+    bpy.data.meshes.remove(variant)
     collection = bpy.data.collections.new("Linked Map Instances")
     context.scene.collection.children.link(collection)
     placements = (
@@ -2417,6 +2544,26 @@ def _test_verified_normal_graph():
         for node in nodes
     ):
         raise AssertionError("DXT5nm graph does not apply detail weight 0.4")
+
+    for build in (
+        blender_addon._dxt5nm_output,
+        blender_addon._rg_normal_output,
+        blender_addon._standard_normal_output,
+    ):
+        for uv_map in ("UV3", None):
+            material = bpy.data.materials.new("BC2 Tangent Layer")
+            nodes, links, _ = blender_addon._material_nodes(material)
+            image = nodes.new("ShaderNodeTexImage")
+            if uv_map:
+                image["bc2_uv_map"] = uv_map
+            build(nodes, links, image)
+            normal_map = next(
+                node for node in nodes if node.type == "NORMAL_MAP"
+            )
+            if normal_map.uv_map != (uv_map or ""):
+                raise AssertionError(
+                    f"{build.__name__} ignores the texture's UV layer"
+                )
 
 
 def _test_shader_key_alias():
@@ -3784,11 +3931,11 @@ def _test_character_material_graph():
     ):
         raise AssertionError(f"Character binding roles are incorrect: {roles}")
     if (
-        blender_addon._character_binding_uv_map(surface, "CAMO") != "UV2"
+        blender_addon._character_binding_uv_map(surface, "CAMO") != "UV1"
         or blender_addon._character_binding_uv_map(
             surface, "OCCLUSION"
         )
-        != "UV3"
+        != "UV2"
         or blender_addon._character_binding_uv_scale(
             surface, "DETAIL_NORMAL"
         )
@@ -3905,7 +4052,7 @@ def _test_character_material_graph():
                 affected_surface,
                 role,
             )
-            != "UV2"
+            != "UV1"
             for role in roles_to_check
         ):
             raise AssertionError(
@@ -4275,6 +4422,7 @@ def _test_armature_and_action(context):
         "path": "Animations/Test/Idle.res",
         "archive_path": "Dist/Test.fbrb",
         "platform": "pc",
+        "asset_type": "GrannyAnimation",
     }
     wrong_asset = {
         "id": 11,
@@ -4287,6 +4435,7 @@ def _test_armature_and_action(context):
         "path": "Characters/Test/MeshPose.res",
         "archive_path": "Dist/Test.fbrb",
         "platform": "pc",
+        "asset_type": "GrannyAnimation",
     }
     entity_asset = {
         "id": 15,
@@ -4305,6 +4454,7 @@ def _test_armature_and_action(context):
         "path": "Characters/Animations/GraphDelta.res",
         "archive_path": "Dist/Test.fbrb",
         "platform": "pc",
+        "asset_type": "DeltaAnimation",
     }
 
     class RelatedCatalog:
@@ -4369,6 +4519,7 @@ def _test_armature_and_action(context):
                 return graph_asset, b"synthetic"
             raise AssertionError("Unrelated animation was read")
 
+    parsed_types = []
     original_skeleton_path = blender_addon._skeleton_path_for_resource
     original_document_skeleton_path = (
         blender_addon._skeleton_path_for_document
@@ -4399,7 +4550,9 @@ def _test_armature_and_action(context):
             lambda _document, _path: "Animations/Test/skel_Test.res"
         )
         blender_addon.parse_granny_animation = (
-            lambda _raw, _platform, _name: animation
+            lambda _raw, _platform, _name, asset_type: (
+                parsed_types.append(asset_type) or animation
+            )
         )
         blender_addon.parse_dbx = lambda raw: raw
         blender_addon.character_animation_links = (
@@ -4445,6 +4598,12 @@ def _test_armature_and_action(context):
         )
     if len(related.actions) != 3:
         raise AssertionError("Related animations were not deduplicated")
+    if sorted(parsed_types) != [
+        "DeltaAnimation",
+        "GrannyAnimation",
+        "GrannyAnimation",
+    ]:
+        raise AssertionError("Animations were parsed without their type")
     if armature["bc2_related_animation_count"] != 3:
         raise AssertionError("Related animation metadata is incorrect")
     warning = blender_addon._related_animation_warning(related)
@@ -4457,7 +4616,9 @@ def main():
         raise AssertionError("Blender NumPy is unavailable")
     _test_settings_registration(bpy.context)
     _test_import_policies(bpy.context)
+    _test_operator_options()
     _test_direct_mesh_set_dispatch(bpy.context)
+    _test_direct_heightfield_byte_order(bpy.context)
     _test_mesh(bpy.context)
     _test_composite_parts(bpy.context)
     _test_terrain(bpy.context)

@@ -381,6 +381,14 @@ def _tangent_frame_offset(
     return None
 
 
+def _uv_block_offset(normal_offset: int) -> int:
+    """First byte after the normal, the tangent and a stored binormal.
+
+    Frames that start 4 bytes past an 8-byte boundary store a binormal too.
+    """
+    return normal_offset + (24 if normal_offset % 8 == 4 else 16)
+
+
 def _first_frame_offset(
     header: _SubsetHeader,
     mesh_type: int,
@@ -455,6 +463,7 @@ def _detect_uv_offset(
     endian: str,
     faces: tuple[tuple[int, int, int], ...] = (),
     first_offset: int = 16,
+    skip_vectors: bool = False,
 ) -> int | None:
     preferred_by_stride = {
         20: 16,
@@ -475,7 +484,7 @@ def _detect_uv_offset(
     best: tuple[float, int] | None = None
     step = 4 if faces else 2
     vector_bytes = set()
-    if first_offset > 16:
+    if skip_vectors:
         # Skinned layouts with two skin blocks put half4 normals and tangents
         # next to the UVs, and curved surfaces give those UV-like area too.
         for offset in range(first_offset, stride - 7, 4):
@@ -598,6 +607,81 @@ def _subset_faces(
     return tuple(faces)
 
 
+def _has_uv_area(
+    values: tuple[tuple[float, float], ...],
+    faces: tuple[tuple[int, int, int], ...],
+) -> bool:
+    """Whether at least 5% of sampled triangles cover some UV area."""
+    sampled = faces[:: max(1, len(faces) // 256)][:256]
+    covered = 0
+    for a, b, c in sampled:
+        (u, v), (u1, v1), (u2, v2) = values[a], values[b], values[c]
+        covered += abs((u1 - u) * (v2 - v) - (v1 - v) * (u2 - u)) > 1e-10
+    return covered > 0 and covered >= 0.05 * len(sampled)
+
+
+def _pc_uv_block_channels(
+    data: bytes,
+    start: int,
+    count: int,
+    stride: int,
+    first_offset: int,
+    part_index_offset: int | None,
+    faces: tuple[tuple[int, int, int], ...],
+    mesh_type: int,
+    vehicle: bool,
+) -> tuple[tuple[int, tuple[tuple[float, float], ...]], ...]:
+    """Read the UV fields that follow the tangent frame, main UV first.
+
+    The game stores up to four in a row and leaves unused ones flat. Shaders
+    use the positions in a fixed way: with four fields, the second is the
+    object UV and the fourth the detail UV. With fewer, the first is the main
+    UV. Tree meshes texture with the first field only, and other data can
+    follow it.
+    """
+    is_tree = mesh_type == 4
+    field_limit = 2 if is_tree else 4
+    channels = []
+    covered = []
+    for offset in range(first_offset, stride - 3, 4):
+        if offset == part_index_offset:
+            continue
+        values = _decode_uv_channel(
+            data,
+            start,
+            count,
+            stride,
+            offset,
+            "<",
+            require_variation=False,
+            max_magnitude=64.0 if is_tree and channels else None,
+        )
+        if values is None:
+            break
+        channels.append((offset, values))
+        covered.append(_has_uv_area(values, faces))
+        if len(channels) == field_limit:
+            break
+    while (
+        channels
+        and part_index_offset is not None
+        and channels[-1][0] > part_index_offset
+        and not any(u or v for u, v in channels[-1][1])
+    ):
+        # Zero bytes after the part selector are padding.
+        channels.pop()
+    order = range(len(channels))
+    if len(channels) == 4 and covered[3]:
+        if mesh_type != 1:
+            order = (1, 3, 2, 0)
+        elif vehicle and stride == 48:
+            order = (2, 3, 0, 1)
+    if channels and not covered[order[0]]:
+        # Never lead with a flat field while another one maps the surface.
+        order = sorted(order, key=lambda index: not covered[index])
+    return tuple(channels[index] for index in order)
+
+
 def _pc_skinned_uv_offsets(
     mesh_type: int,
     stride: int,
@@ -612,9 +696,7 @@ def _pc_skinned_uv_offsets(
                 else (40, 44)
             )
         if stride == 64:
-            # Retail PC character declarations expose v6.xy, v3.xy,
-            # v6.zw, and v7.xy from these four byte offsets.
-            return 40, 16, 44, 48
+            return 40, 44, 48
     return ()
 
 
@@ -1113,6 +1195,7 @@ def parse_meshdata(
         )
         declaration_part_offset = declaration_part_offsets.get(header)
         explicit_uv_offsets = ()
+        decoded_channels = ()
         uv_source = "none"
         # The declared skinned offsets only hold for one 4-byte skin block.
         # With two, bytes 16-23 are weights, so UVs are searched after them.
@@ -1122,7 +1205,41 @@ def parse_meshdata(
             and header.bones_per_vertex > 4
         )
         require_uv_topology = endian == ">" or extended_skin
-        if endian == "<" and not extended_skin:
+        normal_offset = (
+            _tangent_frame_offset(
+                data,
+                subset_vertex_start,
+                header.vertex_count,
+                header.stride,
+                _first_frame_offset(header, mesh_type, encoding),
+                endian,
+                detached_tangent=extended_skin,
+            )
+            if endian == "<"
+            else None
+        )
+        if normal_offset is not None and normal_offset > 8:
+            # Skin bytes, float positions or extra fields moved the tangent
+            # frame, so the offsets known for the common layouts do not hold.
+            block_channels = _pc_uv_block_channels(
+                data,
+                subset_vertex_start,
+                header.vertex_count,
+                header.stride,
+                _uv_block_offset(normal_offset),
+                declaration_part_offset,
+                faces,
+                mesh_type,
+                retain_pc_vehicle_uv_candidates,
+            )
+            if block_channels:
+                explicit_uv_offsets, decoded_channels = zip(*block_channels)
+                uv_source = "pc_tangent_frame"
+        if (
+            not explicit_uv_offsets
+            and endian == "<"
+            and not extended_skin
+        ):
             explicit_uv_offsets = _pc_skinned_uv_offsets(
                 mesh_type,
                 header.stride,
@@ -1162,8 +1279,7 @@ def parse_meshdata(
             )
             if explicit_uv_offsets:
                 uv_source = "topology_fallback"
-        decoded_channels = ()
-        if explicit_uv_offsets:
+        if explicit_uv_offsets and not decoded_channels:
             decoded_channels = tuple(
                 _decode_uv_channel(
                     data,
@@ -1227,10 +1343,13 @@ def parse_meshdata(
                 endian,
                 faces if require_uv_topology else (),
                 first_offset=(
-                    (12 if encoding == "FLOAT" else 8) + 16
+                    _uv_block_offset(normal_offset)
+                    if normal_offset is not None
+                    else (12 if encoding == "FLOAT" else 8) + 16
                     if extended_skin
                     else 16
                 ),
+                skip_vectors=extended_skin and normal_offset is None,
             )
         if not explicit_uv_offsets and uv_offset is None:
             uvs = tuple((0.0, 0.0) for _ in range(header.vertex_count))
@@ -1331,19 +1450,6 @@ def parse_meshdata(
                 if uv_source == "none"
                 else uv_source + "+shader_layout_candidates"
             )
-        normal_offset = (
-            _tangent_frame_offset(
-                data,
-                subset_vertex_start,
-                header.vertex_count,
-                header.stride,
-                _first_frame_offset(header, mesh_type, encoding),
-                endian,
-                detached_tangent=extended_skin,
-            )
-            if endian == "<"
-            else None
-        )
         influences = _read_influences(
             data,
             subset_vertex_start,

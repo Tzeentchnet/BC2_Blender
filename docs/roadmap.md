@@ -23,15 +23,14 @@ alone and must be verified here before the docs call it **verified**.
   runtime constants or vertex fields the importer does not decode.
 - **Object colors against the game:** compare decoded rocks, fences, and
   buildings with in-game images.
-- **Terrain tile gaps:** join outer terrain tiles, which stop one sample short
-  of their bounds.
+- **BF1943 terrain tile gaps:** join outer terrain tiles, which stop one sample
+  short of their bounds. The PC rule does not fit, because BF1943 tiles do not
+  repeat their neighbor's first row.
 - **Texture color spaces:** use the PC sRGB flag for object materials whose
   shader is not decoded. Decoded ones already use it.
 - **`SP_01` cliff grass:** one terrain shader reads an unknown constant.
 - **Xbox normals:** PC normals are decoded, but Xbox 360 and BF1943 layouts
   need their own evidence.
-- **Rejected character meshes:** ten PC MeshData resources, including the
-  `US_03` and `US_04` LOD0 bodies, fail on a declared UV channel.
 - **Combined opacity:** glass and other blended surfaces that multiply several
   texture channels stay opaque with a diagnostic.
 - **Xbox render state:** decode the flags in version-117 databases, so BF1943
@@ -39,9 +38,8 @@ alone and must be verified here before the docs call it **verified**.
 - **Installed game check:** test the folder source with a real installed and
   patched copy, including the `Package` load order. Then consider finding EA
   and Steam installs automatically.
-- **BF1943 map recheck:** run the destroyed-part rule, the transform fix, the
-  map panel, and the map test on the five BF1943 maps. This needs the BF1943
-  package.
+- **BF1943 map recheck:** the map test passes on all five BF1943 maps. Still
+  check the destroyed-part rule, the transform fix, and the map panel there.
 - **One-piece props:** rigid and skinned props have health states but no parts,
   so **Destroyed** leaves them whole. Find out whether a prop with one
   component can be left out safely.
@@ -52,9 +50,11 @@ alone and must be verified here before the docs call it **verified**.
   to break today.
 - **Selectable LODs:** only LOD0 is imported.
 - **Collision meshes, ragdolls, and soot meshes:** optional extras.
-- **More Granny curve types:** extend coverage as real clips need them.
-- **BF1943 code-5 textures:** five textures stay raw until their channels are
-  verified.
+- **More Granny curve types:** 36 PC clips and eight BF1943 clips still fail,
+  mostly delta clips with `DaConstant32f` rotation or translation. See
+  [Rejected clips](formats/granny-animation.md#rejected-clips).
+- **BF1943 raw textures:** five code-5 and six code-13 textures stay raw until
+  their channels are verified.
 
 ## Not planned
 

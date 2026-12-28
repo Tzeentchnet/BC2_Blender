@@ -53,7 +53,7 @@ DECLARATION_CASES = (
         "Dist/win32/levels/mp_common/level-00.fbrb",
         "Objects/Vehicles/Air/AH60/AH60_Mesh_lod0_data.res",
         11,
-        (24, 28, 32, 40),
+        {(24, 28, 32, 40)},
         {36},
     ),
     (
@@ -61,7 +61,7 @@ DECLARATION_CASES = (
         "Dist/win32/levels/mp_005/level-00.fbrb",
         "Objects/Vehicles/Air/AH64/AH64_Mesh_lod0_data.res",
         7,
-        (28, 24, 32, 36, 40),
+        {(28, 24, 32, 36, 40)},
         {44},
     ),
     (
@@ -69,7 +69,7 @@ DECLARATION_CASES = (
         "Dist/win32/levels/mp_005/level-00.fbrb",
         "Objects/Vehicles/Air/Mi28/Mi28_Mesh_lod0_data.res",
         10,
-        (24, 28, 36, 40),
+        {(24, 28, 36, 40)},
         {32},
     ),
     (
@@ -80,7 +80,7 @@ DECLARATION_CASES = (
             "Zero_Fighter_Mesh_lod0_data.res"
         ),
         4,
-        (36, 40, 44),
+        {(36, 40, 44)},
         {48},
     ),
     (
@@ -88,7 +88,7 @@ DECLARATION_CASES = (
         "Dist/win32/levels/mp_common/level-00.fbrb",
         "Objects/Vehicles/Land/M1A2/M1A2_Mesh_lod0_data.res",
         5,
-        (28, 24, 32, 36),
+        {(28, 24, 32, 36)},
         {40},
     ),
     (
@@ -96,7 +96,9 @@ DECLARATION_CASES = (
         "Dist/win32/levels/mp_common/level-00.fbrb",
         "Objects/Vehicles/Land/T90/T90_Mesh_lod0_data.res",
         4,
-        (36, 32, 40, 44),
+        # Glass and wreck subsets leave the fourth field empty, and their
+        # shaders read color from the first one.
+        {(36, 44, 40, 32), (32, 36, 40, 44)},
         {48},
     ),
 )
@@ -194,7 +196,7 @@ def _assert_declaration_cases(repository):
         actual_offsets = {
             subset.uv_offsets for subset in mesh.subsets
         }
-        if actual_offsets != {expected_uv_offsets}:
+        if actual_offsets != expected_uv_offsets:
             raise AssertionError(
                 f"{name} UV declarations are {actual_offsets}, "
                 f"expected {expected_uv_offsets}"
@@ -211,7 +213,7 @@ def _assert_declaration_cases(repository):
             )
         results[name] = {
             "subsets": len(mesh.subsets),
-            "uv_offsets": list(expected_uv_offsets),
+            "uv_offsets": sorted(map(list, expected_uv_offsets)),
             "part_offsets": sorted(expected_part_offsets),
         }
     return results

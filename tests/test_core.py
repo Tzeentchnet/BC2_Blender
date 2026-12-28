@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
+from bc2_frostbite_importer.core import terrain as terrain_module
 from bc2_frostbite_importer.core import texture
 from bc2_frostbite_importer.core.assembly import (
     animation_tree_base_set_references,
@@ -34,9 +35,14 @@ from bc2_frostbite_importer.core.dbx import (
 from bc2_frostbite_importer.core.errors import (
     CorruptDataError,
     ExtractionError,
+    UnsupportedFormatError,
     UnsupportedSourceError,
 )
-from bc2_frostbite_importer.core.fbrb import FbrbEntry
+from bc2_frostbite_importer.core.fbrb import (
+    FbrbEntry,
+    copy_entry,
+    read_fbrb,
+)
 from bc2_frostbite_importer.core.granny import (
     GrannyCurve,
     parse_granny_animation,
@@ -87,7 +93,10 @@ from bc2_frostbite_importer.core.shaderdb import (
     _vertex_layout,
     parse_shader_database,
 )
-from bc2_frostbite_importer.core.stfs import StfsPackage
+from bc2_frostbite_importer.core.stfs import (
+    StfsPackage,
+    _data_block_offset,
+)
 from bc2_frostbite_importer.core.terrain import (
     parse_heightfield,
     parse_material_map,
@@ -275,47 +284,32 @@ def granny_wrapper(
     granny: bytes,
     *,
     animation: bool,
-    additive_bone_indices: tuple[int, ...] = (),
-    xbox_wrapper_records: tuple[
-        tuple[int | float, ...],
-        ...,
-    ] = (),
+    additive_bone_indices: tuple[int, ...] | None = None,
+    wrapper_records: tuple[tuple[int | float, ...], ...] = (),
     endian: str = "<",
 ) -> bytes:
+    """Wrap a Granny file; an additive bone list makes a DeltaAnimation."""
     if animation:
-        if additive_bone_indices and xbox_wrapper_records:
-            raise ValueError("Synthetic Granny wrapper modes are exclusive")
-        record_count = (
-            len(xbox_wrapper_records)
-            if xbox_wrapper_records
-            else len(additive_bone_indices)
-        )
-        header = bytearray(
-            struct.pack(endian + "II", 10, record_count)
-        )
-        if xbox_wrapper_records:
-            for record in xbox_wrapper_records:
-                bone_index, component_count, *values = record
-                if len(values) != int(component_count) * 2:
-                    raise ValueError(
-                        "Synthetic Xbox wrapper bounds are incomplete"
-                    )
-                header.extend(
-                    struct.pack(
-                        endian + "II" + "f" * len(values),
-                        int(bone_index),
-                        int(component_count),
-                        *values,
-                    )
-                )
-        elif additive_bone_indices:
+        header = bytearray(struct.pack(endian + "I", 10))
+        if additive_bone_indices is not None:
+            count = len(additive_bone_indices)
             header.extend(
                 struct.pack(
-                    endian + "I" * len(additive_bone_indices),
-                    *additive_bone_indices,
+                    f"{endian}{count + 1}I", count, *additive_bone_indices
                 )
             )
-            header.extend(struct.pack(endian + "I", 0))
+        header.extend(struct.pack(endian + "I", len(wrapper_records)))
+        for bone_index, component_count, *values in wrapper_records:
+            if len(values) != int(component_count) * 2:
+                raise ValueError("Synthetic wrapper bounds are incomplete")
+            header.extend(
+                struct.pack(
+                    endian + "II" + "f" * len(values),
+                    int(bone_index),
+                    int(component_count),
+                    *values,
+                )
+            )
         header.extend(struct.pack(endian + "I", len(strings)))
     else:
         header = bytearray(struct.pack(endian + "II", 10, len(strings)))
@@ -387,13 +381,10 @@ def make_granny_model(*, endian: str = "<") -> bytes:
 
 
 def make_granny_animation(
-    additive_bone_indices: tuple[int, ...] = (),
+    additive_bone_indices: tuple[int, ...] | None = None,
     *,
     endian: str = "<",
-    xbox_wrapper_records: tuple[
-        tuple[int | float, ...],
-        ...,
-    ] = (),
+    wrapper_records: tuple[tuple[int | float, ...], ...] = (),
 ) -> bytes:
     strings = [
         "<file>",
@@ -465,7 +456,7 @@ def make_granny_animation(
         make_granny_container(sections, relocations, endian=endian),
         animation=True,
         additive_bone_indices=additive_bone_indices,
-        xbox_wrapper_records=xbox_wrapper_records,
+        wrapper_records=wrapper_records,
         endian=endian,
     )
 
@@ -706,6 +697,19 @@ def make_xdvdfs_image(path: Path, archive: bytes):
     path.write_bytes(image)
 
 
+def stfs_physical_block(block: int) -> int:
+    """Walk the package and count the hash tables stored before a block."""
+    tables = 0
+    for index in range(block + 1):
+        if index % 0xAA == 0:
+            tables += 1
+        if index == 0xAA or (index and index % 0x70E4 == 0):
+            tables += 1
+        if index == 0x70E4:
+            tables += 1
+    return block + tables
+
+
 def make_stfs_package(
     path: Path,
     archive: bytes,
@@ -719,12 +723,7 @@ def make_stfs_package(
     total_allocated_blocks = archive_start_block + archive_block_count
 
     def block_offset(block: int) -> int:
-        physical_block = block + (block + 0xAA) // 0xAA
-        if block > 0xAA:
-            physical_block += (block + 0x70E4) // 0x70E4
-            if block > 0x70E4:
-                physical_block += (block + 0x4AF768) // 0x4AF768
-        return data_offset + physical_block * block_size
+        return data_offset + stfs_physical_block(block) * block_size
 
     image_size = block_offset(total_allocated_blocks - 1) + block_size
     image = bytearray(image_size)
@@ -1135,10 +1134,22 @@ class MeshTests(unittest.TestCase):
         scale=1.0,
         palette=(),
         bones=0,
+        binormal=False,
+        uv_scales=(1.0, 1.0),
     ):
-        """One quad facing +Y with a half4 normal and tangent."""
+        """One quad facing +Y with a half4 normal and tangent.
+
+        Each UV field maps the quad at its own scale; scale 0 is a flat field.
+        A bytes value is stored as it is, for example as a part selector.
+        """
         width = 8 if encoding == "e" else 12
-        stride = width + len(skin) + padding + 24
+        stride = (
+            width
+            + len(skin)
+            + padding
+            + (24 if binormal else 16)
+            + 4 * len(uv_scales)
+        )
         raw = bytearray(struct.pack(endian + "IHB", mesh_type, 0, 1))
         raw.extend(b"quad\0")
         raw.extend(
@@ -1159,7 +1170,15 @@ class MeshTests(unittest.TestCase):
             vertices.extend(
                 struct.pack(endian + "4e", 1.0 if tangent else 3.0, 0, 0, 1)
             )
-            vertices.extend(struct.pack(endian + "4e", x, z, x, z))
+            if binormal:
+                vertices.extend(struct.pack(endian + "4e", 0, 0, 1, 1))
+            for uv_scale in uv_scales:
+                if isinstance(uv_scale, bytes):
+                    vertices.extend(uv_scale)
+                    continue
+                vertices.extend(
+                    struct.pack(endian + "2e", x * uv_scale, z * uv_scale)
+                )
         raw.extend(struct.pack(endian + "III", len(vertices), 12, 0))
         raw.extend(vertices)
         raw.extend(struct.pack(endian + "6H", 0, 1, 2, 0, 2, 3))
@@ -1194,6 +1213,70 @@ class MeshTests(unittest.TestCase):
                     c[2] - a[2]
                 )
                 self.assertGreater(facing, 0.0)
+
+    def test_pc_uvs_follow_a_moved_tangent_frame(self):
+        nan = float("nan")
+        skinned = {
+            "mesh_type": 1,
+            "skin": bytes((0, 0, 0, 0, 255, 0, 0, 0)),
+            "palette": (0,),
+            "bones": 1,
+        }
+        character = {**skinned, "padding": 8}
+        part = {"mesh_type": 2, "padding": 8, "palette": (5, 6)}
+        selector = bytes((5,) * 4)
+        cases = (
+            # Fewer than four used fields: the first is the main UV.
+            ("one used", {"padding": 8}, (1, 0, 0, 0), (32, 36, 40, 44)),
+            ("two used", {"padding": 8}, (1, 2, 0, 0), (32, 36, 40, 44)),
+            # Four: object UV, detail UV, decal UV, then the first field.
+            ("four used", {"padding": 8}, (1, 2, 3, 4), (36, 44, 40, 32)),
+            ("flat first", {"padding": 8}, (0, 2, 0, 0), (36, 32, 40, 44)),
+            (
+                "binormal",
+                {"encoding": "f", "binormal": True},
+                (1, 2, 3, 4),
+                (40, 48, 44, 36),
+            ),
+            ("skinned", skinned, (1, 2, 3, 4), (32, 36, 40, 44)),
+            # Real soldier meshes use coordinates of up to 100.
+            ("character", character, (100, 2, 3, 4), (40, 44, 48, 52)),
+            # Zero bytes after the part selector are padding.
+            ("parts", part, (1, 2, selector, 0), (32, 36)),
+            ("part between", part, (1, selector, 2, 0), (32, 40)),
+            # Bytes after a tree's UV can hold anything.
+            (
+                "tree",
+                {"mesh_type": 4, "padding": 8},
+                (1, nan, 5, 6),
+                (32,),
+            ),
+        )
+        for name, options, scales, offsets in cases:
+            with self.subTest(name=name):
+                subset = parse_meshdata(
+                    self._framed_mesh("<", uv_scales=scales, **options), "pc"
+                ).subsets[0]
+                self.assertEqual(subset.uv_offsets, offsets)
+                self.assertEqual(subset.uv_source, "pc_tangent_frame")
+                first = subset.normal_offset + (
+                    24 if options.get("binormal") else 16
+                )
+                channels = (
+                    subset.uvs,
+                    subset.secondary_uvs,
+                    *subset.additional_uvs,
+                )
+                for offset, channel in zip(offsets, channels):
+                    scale = scales[(offset - first) // 4]
+                    self.assertEqual(channel[2], (scale, scale))
+
+        vehicle = parse_meshdata(
+            self._framed_mesh("<", uv_scales=(1, 2, 3, 4), **skinned),
+            "pc",
+            retain_pc_vehicle_uv_candidates=True,
+        ).subsets[0]
+        self.assertEqual(vehicle.uv_offsets, (40, 44, 32, 36))
 
     def test_normals_need_a_verified_tangent_frame(self):
         no_tangent = parse_meshdata(
@@ -2257,16 +2340,15 @@ class MeshTests(unittest.TestCase):
         )
         raw = bytes(metadata + vertices + indices)
         subset = parse_meshdata(raw, "pc").subsets[0]
-        self.assertEqual(subset.uv_offsets, (40, 16, 44, 48))
+        # Byte 16 is not a UV in any declared layout, even if it looks like one.
+        self.assertEqual(subset.uv_offsets, (40, 44, 48))
         self.assertAlmostEqual(subset.uvs[1][0], 0.9, places=3)
         self.assertAlmostEqual(
-            subset.secondary_uvs[2][1], 0.6, places=3
+            subset.secondary_uvs[0][0], 0.5, places=3
         )
+        self.assertEqual(len(subset.additional_uvs), 1)
         self.assertAlmostEqual(
-            subset.additional_uvs[0][0][0], 0.5, places=3
-        )
-        self.assertAlmostEqual(
-            subset.additional_uvs[1][2][1], 0.8, places=3
+            subset.additional_uvs[0][2][1], 0.8, places=3
         )
 
     def test_pc_skinned_stride_48_uses_declared_uv_channels(self):
@@ -2439,7 +2521,7 @@ class GrannyTests(unittest.TestCase):
         animation = parse_granny_animation(
             make_granny_animation(
                 endian=">",
-                xbox_wrapper_records=(
+                wrapper_records=(
                     (1, 1, -1.0, 2.0),
                     (2, 2, -0.5, 0.0, 0.5, 1.0),
                     (
@@ -2530,16 +2612,82 @@ class GrannyTests(unittest.TestCase):
             ),
         )
 
-    def test_parses_additive_animation_bone_indices(self):
+    def test_delta_animation_stores_additive_bones_before_records(self):
+        records = ((0, 2, -1.0, 0.0, 1.0, 0.5),)
+        for platform, endian in (("pc", "<"), ("xbox360", ">")):
+            for bones in ((), (0,), (3, 1, 2)):
+                for wrapper_records in ((), records):
+                    with self.subTest(
+                        platform=platform,
+                        bones=bones,
+                        records=len(wrapper_records),
+                    ):
+                        animation = parse_granny_animation(
+                            make_granny_animation(
+                                bones,
+                                endian=endian,
+                                wrapper_records=wrapper_records,
+                            ),
+                            platform,
+                            "Additive",
+                            "DeltaAnimation",
+                        )
+                        self.assertEqual(
+                            animation.additive_bone_indices, bones
+                        )
+                        self.assertEqual(
+                            [
+                                (record.bone_index, record.ranges)
+                                for record in animation.wrapper_records
+                            ],
+                            [(0, ((-1.0, 1.0), (0.0, 0.5)))]
+                            if wrapper_records
+                            else [],
+                        )
+                        self.assertEqual(
+                            [track.name for track in animation.tracks],
+                            ["root"],
+                        )
+
+    def test_pc_animation_reads_wrapper_records_not_additive_bones(self):
+        # Two records once read as two additive bones and a bad marker.
         animation = parse_granny_animation(
-            make_granny_animation((0,)), "pc", "Additive"
+            make_granny_animation(
+                wrapper_records=((58, 1, 0.0, 1.0), (59, 1, -2.0, 0.0))
+            ),
+            "pc",
+            "Reload",
+        )
+        self.assertEqual(animation.additive_bone_indices, ())
+        self.assertEqual(
+            [
+                (record.bone_index, record.ranges)
+                for record in animation.wrapper_records
+            ],
+            [(58, ((0.0, 1.0),)), (59, ((-2.0, 0.0),))],
         )
 
-        self.assertEqual(animation.additive_bone_indices, (0,))
-        self.assertEqual(
-            tuple(track.name for track in animation.tracks),
-            ("root",),
+    def test_rejects_invalid_granny_wrapper_tables(self):
+        cases = (
+            ("component count", None, ((1, 17, *([0.0] * 34)),)),
+            ("bone indices", None, ((1, 1, 0.0, 1.0), (1, 1, 0.0, 1.0))),
+            ("bounds", None, ((1, 1, 1.0, 0.0),)),
+            ("additive bone indices", (4, 4), ()),
         )
+        for message, bones, records in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(CorruptDataError, message):
+                    parse_granny_animation(
+                        make_granny_animation(bones, wrapper_records=records),
+                        "pc",
+                        "Broken",
+                        "GrannyAnimation" if bones is None
+                        else "DeltaAnimation",
+                    )
+        with self.assertRaisesRegex(UnsupportedFormatError, "AimAnimation"):
+            parse_granny_animation(
+                make_granny_animation(), "pc", "Aim", "AimAnimation"
+            )
 
     def test_parses_and_evaluates_cubic_animation_curve(self):
         animation = parse_granny_animation(
@@ -2570,19 +2718,22 @@ class GrannyTests(unittest.TestCase):
 
 
 class TextureTests(unittest.TestCase):
-    def test_xbox_format_three_uses_dxt1_storage(self):
+    def test_xbox_format_three_is_bc4(self):
         header = bytearray(92)
         struct.pack_into(">I", header, 8, 3)
         struct.pack_into(">II", header, 16, 4, 4)
         struct.pack_into(">I", header, 28, 1)
         struct.pack_into(">I", header, 32, 8192)
+        # One BC4 block, stored as big-endian 16-bit words.
+        block = bytes((200, 10, 1, 2, 3, 4, 5, 6))
+        stored = b"".join(block[i : i + 2][::-1] for i in range(0, 8, 2))
         converted = convert_texture(
-            bytes(header) + b"\0" * 8192,
+            bytes(header) + stored.ljust(8192, b"\0"),
             "xbox360",
         )
-        self.assertEqual(converted.format_name, "DXT1")
-        self.assertEqual(converted.dds[84:88], b"DXT1")
-        self.assertEqual(converted.dds[128:], b"\0" * 8)
+        self.assertEqual(converted.format_name, "BC4")
+        self.assertEqual(converted.dds[84:88], b"ATI1")
+        self.assertEqual(converted.dds[128:], block)
 
     def test_pc_luminance_texture_to_dds(self):
         header = bytearray(92)
@@ -2766,7 +2917,28 @@ class TerrainTests(unittest.TestCase):
         )
         self.assertEqual(len(terrain.positions), 9)
         self.assertEqual(len(terrain.faces), 8)
-        self.assertEqual(tuple(terrain.positions[-1][:2]), (1.0, 1.0))
+        self.assertEqual(tuple(terrain.positions[-1][:2]), (2.0, 2.0))
+
+    def test_pc_heightfield_reaches_the_neighbor_tile(self):
+        cases = (
+            ("pc", "<", [-2.0, -1.0, 0.0, 2.0]),
+            ("xbox360", ">", [-2.0, -1.0, 0.0, 1.0]),
+        )
+        for platform, endian, expected in cases:
+            for numpy in (terrain_module._np, None):
+                with self.subTest(platform=platform, numpy=bool(numpy)):
+                    with mock.patch.object(terrain_module, "_np", numpy):
+                        positions = parse_heightfield(
+                            make_heightfield(endian, endian),
+                            target_resolution=4,
+                            platform=platform,
+                        ).positions
+                    self.assertEqual(
+                        [float(value[0]) for value in positions[:4]], expected
+                    )
+                    self.assertEqual(
+                        [float(value[1]) for value in positions[::4]], expected
+                    )
 
     def test_parses_terrain_material_map_byte_orders(self):
         for endian, platform in (("<", "pc"), (">", "xbox360")):
@@ -5501,6 +5673,124 @@ class RepositoryTests(unittest.TestCase):
             ):
                 AssetRepository(str(zip_path), root / "cache")
 
+    def test_stfs_counts_hash_tables_at_group_boundaries(self):
+        # Block 0xAA is the first to follow a level-1 table, and block 0x70E4
+        # the first to follow a level-2 table.
+        for block, physical in (
+            (0, 1),
+            (0xA9, 0xAA),
+            (0xAA, 0xAD),
+            (0xAB, 0xAE),
+            (0x70E3, 0x718E),
+            (0x70E4, 0x7192),
+            (0x70E5, 0x7193),
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(stfs_physical_block(block), physical)
+                self.assertEqual(
+                    _data_block_offset(0xB000, block),
+                    0xB000 + physical * 0x1000,
+                )
+
+    def test_extracted_assets_do_not_share_files_between_archives(self):
+        path = "Terrains/Test/Test.Visual.res"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "game"
+            contents = {
+                "Dist/win32/levels/mp_001/level-00.fbrb": b"first archive ",
+                "Dist/win32/levels/mp_002/level-00.fbrb": b"second archive",
+            }
+            for archive, payload in contents.items():
+                target = root / archive
+                target.parent.mkdir(parents=True)
+                target.write_bytes(make_fbrb(path, "VisualTerrain", payload))
+            repository = AssetRepository(str(root), Path(temporary) / "cache")
+            try:
+                repository.scan()
+                self.assertEqual(repository.index_all_archives(), [])
+                files = {}
+                for archive, payload in contents.items():
+                    asset = repository.catalog.find_asset(path, (archive,))
+                    self.assertEqual(asset["archive_path"], archive)
+                    _, extracted = repository.extract_asset(int(asset["id"]))
+                    files[archive] = extracted
+                    self.assertEqual(extracted.read_bytes(), payload)
+                self.assertEqual(len(set(files.values())), 2)
+                for archive, extracted in files.items():
+                    self.assertEqual(
+                        extracted.read_bytes(), contents[archive]
+                    )
+                # A chosen destination is written even when a file of the
+                # same size is already there.
+                chosen = Path(temporary) / "chosen.res"
+                chosen.write_bytes(b"x" * len(payload))
+                repository.extract_asset(int(asset["id"]), chosen)
+                self.assertEqual(chosen.read_bytes(), payload)
+            finally:
+                repository.close()
+
+    def test_damaged_gzip_data_does_not_stop_other_archives(self):
+        path = "Objects/Test/Test_Mesh_lod0_data.res"
+        mesh = make_meshdata("<")
+
+        def damage(archive, start):
+            # An invalid deflate block type right after the gzip header.
+            return archive[: start + 10] + b"\xff" * 8 + archive[start + 18 :]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "game"
+            good = make_fbrb(path, "MeshData", mesh, compress_payload=True)
+            payload_start = 8 + struct.unpack_from(">I", good, 4)[0]
+            archives = {
+                "mp_001": damage(good, 8),
+                "mp_002": damage(good, payload_start),
+                "mp_003": good,
+            }
+            for name, data in archives.items():
+                target = root / f"Dist/win32/levels/{name}/level-00.fbrb"
+                target.parent.mkdir(parents=True)
+                target.write_bytes(data)
+            repository = AssetRepository(str(root), Path(temporary) / "cache")
+            try:
+                repository.scan()
+                failures = repository.index_all_archives()
+                self.assertEqual(len(failures), 1)
+                self.assertIn("mp_001", failures[0][0])
+                self.assertIn("gzip", failures[0][1])
+                broken = "Dist/win32/levels/mp_002/level-00.fbrb"
+                asset = repository.catalog.find_asset(path, (broken,))
+                self.assertEqual(asset["archive_path"], broken)
+                with self.assertRaisesRegex(CorruptDataError, "gzip"):
+                    repository.read_asset(int(asset["id"]))
+                with self.assertRaisesRegex(CorruptDataError, "gzip"):
+                    repository.extract_asset(int(asset["id"]))
+                with self.assertRaisesRegex(CorruptDataError, "gzip"):
+                    repository.materialize_archive_payload(broken)
+                self.assertEqual(
+                    list(repository.source_cache.rglob("*.payload*")), []
+                )
+                asset = repository.catalog.find_asset(
+                    path, ("Dist/win32/levels/mp_003/level-00.fbrb",)
+                )
+                self.assertEqual(
+                    repository.read_asset(int(asset["id"]))[1], mesh
+                )
+            finally:
+                repository.close()
+
+    def test_failed_payload_write_is_not_reported_as_damaged_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "test.fbrb"
+            archive.write_bytes(
+                make_fbrb("a.res", "MeshData", b"data", compress_payload=True)
+            )
+            target = mock.Mock()
+            target.write.side_effect = OSError(28, "No space left on device")
+            with open(archive, "rb") as stream:
+                info = read_fbrb(stream)
+                with self.assertRaisesRegex(OSError, "No space left"):
+                    copy_entry(stream, info, info.entries[0], target)
+
     def test_stfs_rejects_fragmented_multiblock_file(self):
         archive = b"FbRB" + b"\0" * 5000
         with tempfile.TemporaryDirectory() as temporary:
@@ -5540,7 +5830,7 @@ class RepositoryTests(unittest.TestCase):
                 self.assertIsNotNone(payload_path)
                 self.assertEqual(payload_path.read_bytes(), meshdata)
                 with mock.patch(
-                    "bc2_frostbite_importer.core.repository.gzip.GzipFile",
+                    "bc2_frostbite_importer.core.fbrb.gzip.GzipFile",
                     side_effect=AssertionError(
                         "cached read unexpectedly inflated the archive"
                     ),

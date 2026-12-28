@@ -102,6 +102,7 @@ For a source checkout, install the repository root as an extension or add `bc2_f
    Rows use a compact type icon so more of the asset name remains visible.
    Enable **Sizes** beside the search field only when file sizes are needed.
 7. Select an asset and click **Import Selected**, or use **Extract Raw**.
+   **Import Selected** can be undone in one step.
 
 The map picker is derived locally from archive names and remains editable. It
 does not by itself prove that every discovered level is supported. On the
@@ -234,9 +235,9 @@ Direct `CompositeMeshSet` imports remain focused when linked vehicle assembly
 import is disabled or the exact same-name validation does not succeed.
 Importing a selected absolute `GrannyAnimation` adds one Action to the
 matching armature; if that armature is absent, the referenced skeleton is
-created automatically. Direct import of a sparse source-additive clip fails
-explicitly when its character tree is unavailable because applying it over
-the generic rest pose would be incorrect.
+created automatically. A directly selected `DeltaAnimation` is only extracted.
+It needs the base pose that its character tree names, and applying it over the
+generic rest pose would be incorrect.
 
 The provided BC2 Xbox example indexes 630 Frostbite archives and 251,251
 active assets. The provided PC example exposes 625 extractable Frostbite
@@ -248,17 +249,17 @@ package indexes 85 archives and 29,850 active assets.
 | Asset | Current behavior |
 |---|---|
 | `MeshData` | Creates one Blender mesh object per visible subset, including UVs, neutral subset materials, and available bone-weight vertex groups. PC little-endian and Xbox 360 big-endian layouts are supported. A direct `MeshData` has no deterministic owning descriptor, so the importer does not guess source material references. |
-| PC or BF1943 rigid and tree mesh sets | Resolves a matching LOD `MeshData` resource, preferring LOD0, then follows the same-name DBX descriptor into source surfaces and the persistent shader-key catalog. PC uses DX11 databases; BF1943 STFS uses its indexed version-117 databases. Direct imports retain material, binding, texture, UV-route, and shader-database provenance. Descriptorless resources remain geometry with neutral materials and an explicit warning; Xbox BC2 and PS3 imports remain geometry-only. Tree wind/runtime vegetation semantics are not implemented. |
+| PC or BF1943 rigid and tree mesh sets | Resolves a matching LOD `MeshData` resource, preferring LOD0, then follows the same-name DBX descriptor into source surfaces and the persistent shader-key catalog. PC uses DX11 databases; BF1943 STFS uses its indexed version-117 databases; all 165 rigid and 13 tree sets of the verified package import, 145 and 13 of them with images. Direct imports retain material, binding, texture, UV-route, and shader-database provenance. Descriptorless resources remain geometry with neutral materials and an explicit warning; Xbox BC2 and PS3 imports remain geometry-only. Tree wind/runtime vegetation semantics are not implemented. |
 | `CompositeMeshSet` | Resolves LOD0 geometry and source materials, corrects shared/global index streams, separates verified source part IDs into named collections, applies decoded mesh-set bind transforms, and hides decoded damaged/destroyed/blurred parts plus geometry or collections with two `Wreck` occurrences in one name by default. A single `Wreck` occurrence alone remains visible. A vehicle `_Mesh.res` is promoted by default to its same-name entity assembly only when that entity's primary component references the selected mesh; the session/Add-on Preference can disable this. |
-| PC or BF1943 `SkinnedMeshSet` | Resolves LOD0 geometry, the DBX skeleton reference, the default surface set, and source texture bindings; preserves declaration-specific UV layers, creates named vertex groups and source materials, adds Armature modifiers, and imports bounded related Actions when enabled. PC uses DX11 databases. The verified BF1943 Japanese infantry uses its version-117 database, 147-bone Xbox Granny skeleton, and topology-selected byte-32/36 coordinates. Xbox BC2 and PS3 mesh sets remain geometry-only. |
+| PC or BF1943 `SkinnedMeshSet` | Resolves LOD0 geometry, the DBX skeleton reference, the default surface set, and source texture bindings; preserves declaration-specific UV layers, creates named vertex groups and source materials, adds Armature modifiers, and imports bounded related Actions when enabled. PC uses DX11 databases. BF1943 uses its version-117 databases, Xbox Granny skeletons, and topology-selected coordinates; all 42 skinned sets of the verified package import with an armature, 36 of them with images. Xbox BC2 and PS3 mesh sets remain geometry-only. |
 | PC soldier entity `.dbx` | Resolves every `Meshes3p` body/head/headgear component at LOD0, applies per-component shader-set overrides, binds all modules to one verified skeleton, creates modular component collections, follows character-specific static/facial/kit/revive animation links, and optionally selects eight verified rifle locomotion clips through the explicit shared base-set link. |
 | PC vehicle entity `.dbx` | Resolves the linked composite LOD0 mesh, source-backed materials, ordered named part collections, mesh-set bind transforms, and DBX-backed default/damaged/alternate states without inventing runtime pivots or parenting. Nested `TrackComponentData` instances are preserved separately: each resolves its shared skinned mesh and explicit skeleton, receives a source-backed local armature, and uses the exact component transform. Matching shader databases are selected by source/duplicate-path/material-key provenance and cached; compatible shader variants route texture bindings to physical UV offsets. Verified AH60 and MI28 families retain dedicated arithmetic while other vehicle glass uses a semantic transmissive fallback. Unknown composite UV declarations remain an explicitly marked cross-subset topology fallback rather than a vehicle-name exception. |
 | PC or BF1943 `GrannyModel` | Creates a native Blender armature while preserving the complete source hierarchy, local transforms, source flags, and physics-joint metadata. BF1943 uses its verified big-endian wrapper/container and Xbox-specific file-info offsets. |
-| PC or BF1943 `GrannyAnimation` | Resolves the referenced skeleton and creates a Blender 5.2 layered/slotted Action sampled at the source time step with root motion, quaternion continuity, and representable bone scale. Degrees 0-3, the documented PC codecs, and BF1943 `DaKeyframes32f` are implemented. |
+| PC or BF1943 `GrannyAnimation` | Resolves the referenced skeleton and creates a Blender 5.2 layered/slotted Action sampled at the source time step with root motion, quaternion continuity, and representable bone scale. Degrees 0-3, the documented PC codecs, and BF1943 `DaKeyframes32f` are implemented. Of the distinct clips, 4,726 of 4,738 on PC and all 627 in BF1943 parse, including weapon clips. |
 | `WaterMesh` | Creates native water geometry from every body using platform-endian 32-bit triangle indices. |
 | `ITexture` | Converts PC texture resources to DDS and creates an Image plus node material. |
-| `XenonTexture` | Untiles Xbox 360 surfaces, fixes compressed-block byte order, converts to DDS, and creates an Image plus node material. DXT1 (including format code 3), DXT3, DXT5, ARGB8888, and L8 headers are recognized. Grouped, padded mip allocations import their base level so Blender can generate lower display mips. |
-| `TerrainHeightfield` | Creates a Blender terrain mesh with configurable sampling. The 1024-edge default preserves the complete `MP_001` playable heightfield; lower settings are explicit previews. |
+| `XenonTexture` | Untiles Xbox 360 surfaces, fixes compressed-block byte order, converts to DDS, and creates an Image plus node material. DXT1, DXT3, DXT5, BC4 (format code 3), ARGB8888, and L8 headers are recognized. Grouped, padded mip allocations import their base level so Blender can generate lower display mips. |
+| `TerrainHeightfield` | Creates a Blender terrain mesh with configurable sampling, on PC and BF1943. The 1024-edge default preserves the complete `MP_001` playable heightfield; lower settings are explicit previews. |
 | Other binary `.dbx` | Converts the implemented Frostbite binary subset to XML in a Blender Text datablock for inspection. Arbitrary instances and fields are not converted into native Blender data, and the XML is not editable round-trip source. |
 | PC complete map | Resolves direct and compact-group placements into linked Blender objects; imports all level heightfields, water, terrain layers, ground decals, and the starting sun and sky; combines mesh subsets; and applies the selected material mode and destruction state. A JSON diagnostics Text datablock and diagnostic empty are created only when detailed diagnostics are enabled. |
 | BF1943 complete map | Resolves the same static placement foundation from `reduced-level-00`, terrain, and `levels-common-00`; imports heightfields and water; preserves linked mesh reuse; and uses verified version-117 Xbox material keys and texture bindings. The Coral Sea carrier has a verified three-UV base/palette/AO fetch path. Complete Xenos shader arithmetic and general physical UV routing remain unsupported, so other generated Blender roles/graphs are preview heuristics with a persistent diagnostic. |
@@ -344,8 +345,9 @@ selector, and atlas coordinate pairs at byte offsets 28, 36, 32, and 24 as
 `OcRGB` through `UVMap` and repeating detail textures through `UV1`.
 Complete-map imports also retain finite extra UV fields declared by the
 selected source shaders, while never exposing a verified composite part
-selector. Material nodes route by physical byte offset, so resources such as
-Ship System can use byte 40/44 without asset-specific code. A sole non-atlas
+selector. Material nodes route by physical byte offset. Many PC meshes store
+these pairs further on, after their normal and tangent; see
+[PC texture coordinates](formats/meshes.md#pc-texture-coordinates). A sole non-atlas
 decal binding can provide Base Color when no color/detail binding exists;
 shared decal atlases are used only where the shader color is decoded.
 Placement matrices are reconstructed from the source column-major transform
@@ -397,20 +399,20 @@ exporter specification.
 
 The validated `MP_001` scene reopens with 5,380 placements, 211 linked mesh
 datablocks, 13 terrain tiles, one water mesh, 418 exact shader-key matches, 417
-connected Base Color graphs, and 212 available file-backed images.
+connected Base Color graphs, and 209 available file-backed images.
 Terrain and water remain in the heightfield's already-world-space frame; a
 ground-contact check measures a -0.02-unit median forest-origin offset. All 485
 visible subset slots resolve by source naming. The diagnostics Text preserves
 the ten distinct nonvisual-reference descriptions from 24 raw placements, 176
-dynamic UV transforms, three routes blocked by verified part-selector fields, 29
-object shaders without a decoded color, and eight unresolved opacities.
+dynamic UV transforms, 26 object shaders without a decoded color, and eight
+unresolved opacities.
 
 BF1943 level discovery finds `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`,
 `WAKE_ISLAND_S`, and `WAKE_ISLAND_TUTORIAL`. All five static graphs resolve.
 Reduced-resolution Blender runs saved and reopened Coral Sea with 2,889
-placements, 29 linked variants, 71 source materials, 91 source images, one
-terrain tile, and one water mesh, and Iwo Jima with 3,672 placements, 110
-linked variants, 263 source materials, 207 source images, 13 terrain tiles,
+placements, 29 linked variants, 71 source materials, 90 source images, one
+terrain tile, and one water mesh, and Iwo Jima with 3,672 placements, 111
+linked variants, 263 source materials, 206 source images, 13 terrain tiles,
 and one water mesh. These checks verify construction, material identity,
 texture selection, and persistence, not Xbox renderer parity. Each scene
 retains an explicit `unsupported_xbox_shader_bytecode` diagnostic
@@ -437,20 +439,18 @@ The validated PC US Assault assembly resolves 23 visible subsets across
 one 147-bone `ske01` armature, resolves all 23 materials, and loads 56 unique
 file-backed source images. The body retains its verified 10,513 vertices,
 9,883 triangles, and 13 exact material keys. Its stride-64 vertex declaration
-maps source UVs at byte offsets 40, 16, 44, and 48 to Blender `UVMap`, `UV1`,
-`UV2`, and `UV3`. Representative retail DX11 permutations establish
+maps source UVs at byte offsets 40, 44, 48, and 52 to Blender `UVMap`, `UV1`,
+`UV2`, and `UV3`. Color and normals use `UVMap`, dirt masks and camouflage
+`UV1`, and occlusion `UV2`. Representative retail DX11 permutations establish
 red/green primary normals,
 alpha/green repeated cloth-detail normals, 15x dirt sampling, camouflage and
 cloth modulation, source dirt masks, and baked occlusion. The Blender graph
 reproduces those high-level relationships while labeling the remaining
 lighting/specular and per-surface blend differences as approximations.
 
-The byte-16 field is preserved as `UV1`, but retail `US_01` stores collinear
-`u == v` values there for `LegStandard`, MOLLE, and pouches. Treating it as a
-2D Blender UV caused the reported zigzag texture corruption. Those surfaces
-now route their layered detail, camouflage, and dirt-mask bindings through
-the nondegenerate byte-44 `UV2` channel while retaining the original field
-for diagnostics.
+In files made with version 0.9.0 or older, `UV1` on these characters holds a
+field that is not a UV, and the real layers start at `UV2`. Import the
+character again if you rely on layer names.
 
 The validated AH60 vehicle assembly creates 36 ordered source-part
 collections and 66 surface fragments totaling 27,388 triangles. Its 34
@@ -508,6 +508,11 @@ Folder** opens it without deleting or rebuilding any data. It contains:
 - extracted `.fbrb` archives;
 - decompressed map-archive payloads used for direct asset seeking;
 - raw resources and converted DDS textures.
+
+The names of raw resources and textures include the archive or a hash of the
+content. The same path in two archives therefore gives two files. Files from
+older versions stay in the cache unused; delete them while Blender is closed if
+you need the space. Saved `.blend` files may still point to the old textures.
 
 Cached ZIP members, cabinets, and extracted archives can be large. ZIP source
 preparation requires the member's complete uncompressed size and reports
@@ -575,8 +580,8 @@ scoped derivatives and may likewise be deleted when Blender is closed.
   Unresolved bindings and subset matches are retained in diagnostics rather
   than silently guessed.
 - Console texture formats outside the listed formats are rejected explicitly.
-  Five verified BF1943 code-5, 16-bit-per-pixel textures remain raw-only
-  because their channel masks are not yet verified.
+  Eleven BF1943 textures stay raw: five code-5 textures, whose channel masks
+  are not yet verified, and six RGBA16F ones, which are only verified on PC.
 - Xbox LIVE/PIRS STFS files must be consecutive in logical block space.
   Fragmented STFS files and console-signed `CON ` packages are rejected
   explicitly. Package RSA signatures and hash tables are not authenticated.
@@ -586,8 +591,8 @@ scoped derivatives and may likewise be deleted when Blender is closed.
 - PC terrain layers and decals import as unlit color, without normal maps,
   undergrowth, or runtime craters, and additive decals are approximated. They
   have not been compared with in-game images. BF1943 terrain uses matched
-  detail textures and has no decals. Narrow straight gaps can show between
-  outer terrain tiles. Water geometry is complete; its Blender
+  detail textures and has no decals. On BF1943, straight gaps of up to 8 m show
+  between the outer terrain tiles. Water geometry is complete; its Blender
   material remains an explicit approximation.
 - PC maps import their starting sun and sky, without clouds in motion, fog,
   exposure, or weather changes. BF1943 maps import no light.
@@ -678,8 +683,8 @@ DBX conversion, an end-to-end
 synthetic XDVDFS -> FbRB -> MeshData path, bounded Granny skeleton/animation
 fixtures including a degree-3 `D3I1K32fC32f` curve, big-endian Xbox wrappers
 with 1/2/6-component records, and `DaKeyframes32f`, bounded
-mesh/skeleton-folder related-clip discovery, the four-channel PC character
-shader declaration, degenerate coordinate routing regressions, character
+mesh/skeleton-folder related-clip discovery, PC coordinate fields after the
+tangent frame, character
 binding roles and packed-normal graphs, the BF1943 big-endian version-117
 shader graph with mixed binding fields and corruption cases, and
 Blender-native mesh, armature, Action, material, and image creation.

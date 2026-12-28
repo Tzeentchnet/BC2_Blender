@@ -53,13 +53,9 @@ SAMPLES = (
             "Metal_NoSoot",
             "TnTShader12",
         },
-        "images": 9,
+        "images": 8,
         "shader_archive": "levels/sp_02/",
-        "diagnostics": {
-            "object_shader_unsupported": 4,
-            "shader_alpha_unresolved": 1,
-            "shader_uv_route_unavailable": 3,
-        },
+        "diagnostics": {"shader_alpha_unresolved": 1},
     },
     {
         "name": "barrack_objects",

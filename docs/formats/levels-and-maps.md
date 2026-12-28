@@ -62,10 +62,10 @@ used after source-specific archive selection.
 | BF1943 level | Placements | Mesh/material variants | Heightfields |
 |---|---:|---:|---:|
 | `CORAL_SEA` | 2,889 | 29 | 1 |
-| `GUADAL_CANAL` | 5,265 | 102 | 13 |
-| `IWO_JIMA_S` | 3,672 | 110 | 13 |
-| `WAKE_ISLAND_S` | 4,328 | 97 | 1 |
-| `WAKE_ISLAND_TUTORIAL` | 4,419 | 100 | 1 |
+| `GUADAL_CANAL` | 5,265 | 103 | 13 |
+| `IWO_JIMA_S` | 3,672 | 111 | 13 |
+| `WAKE_ISLAND_S` | 4,328 | 98 | 1 |
+| `WAKE_ISLAND_TUTORIAL` | 4,419 | 101 | 1 |
 
 All five graphs also resolve one terrain material map and one WaterMesh.
 These are structural resolver results, not five claims of visual parity.
@@ -75,8 +75,8 @@ Two Blender 5.2.2 factory-startup runs used 128-edge terrain previews and
 
 | BF1943 validation scene | Placements | Linked mesh variants | Terrain tiles | Water | Source materials | Source images |
 |---|---:|---:|---:|---:|---:|---:|
-| `CORAL_SEA` | 2,889 | 29 | 1 | 1 | 71 | 91 |
-| `IWO_JIMA_S` | 3,672 | 110 | 13 | 1 | 263 | 207 |
+| `CORAL_SEA` | 2,889 | 29 | 1 | 1 | 71 | 90 |
+| `IWO_JIMA_S` | 3,672 | 111 | 13 | 1 | 263 | 206 |
 
 The Coral Sea result used 28 unique MeshData paths; Iwo Jima used 109.
 Collection membership, linked mesh reuse, nonempty terrain/water geometry,
@@ -84,8 +84,8 @@ material binding metadata, file-backed source images, diagnostics, and
 persistence after reopen were checked. Iwo Jima retains one
 `missing_surface_shaders` source limitation and two corresponding unresolved
 subset assignments. Both scenes retain the explicit
-`unsupported_xbox_shader_bytecode` diagnostic and one format-code-5 texture
-failure. The reduced terrain setting validates scene construction and tile
+`unsupported_xbox_shader_bytecode` diagnostic and two texture failures, one
+with format code `5` and one with code `13`. The reduced terrain setting validates scene construction and tile
 placement, not full-resolution terrain fidelity. See
 [Shaders and materials](../shaders-and-materials.md#bf1943-map-material-coverage)
 for all-five-map key and binding coverage.

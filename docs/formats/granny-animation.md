@@ -9,6 +9,9 @@ resources validated here:
 - the `Characters/US/US_Models/US_01_Body` skinned body;
 - the linked `US_01_Head` and `US_01_Headgear` LOD0 modules;
 - the rifle third-person `StandIdle` and `RunForward` clips;
+- every distinct `GrannyAnimation` and `DeltaAnimation` clip in one PC game
+  folder, parsed but not built in Blender (see
+  [Wrapper evidence](#wrapper-evidence));
 - `US_01_SkeletonPose` as a rest-pose cross-check;
 - the 17-bone Raven skeleton, stride-48 skinned mesh, and six clips in
   `Animations/Animals/Raven`;
@@ -22,10 +25,10 @@ the skeleton inverse-bind matrices, pose clip, or Blender output provide an
 independent invariant.
 
 The same native path also covers the verified **BF1943 Xbox 360** big-endian
-variant. A package-wide audit parses all 31 cataloged `GrannyModel` records
-and all 787 `GrannyAnimation` records. A representative nine-bone stationary
-HMG skeleton and 61-sample Action also pass Blender pose, save, and reopen
-checks. This is evidence for one BF1943 Xbox LIVE package, not a claim that
+variant. A package-wide audit parses all 31 cataloged `GrannyModel` records,
+all 787 `GrannyAnimation` records, and 82 of 90 distinct `DeltaAnimation`
+clips. A representative nine-bone stationary HMG skeleton and 61-sample Action
+also pass Blender pose, save, and reopen checks. This is evidence for one BF1943 Xbox LIVE package, not a claim that
 Xbox BC2 or PS3 Granny variants use the same layouts.
 
 `Objects/Soldiers/US/Assault.dbx` links these three mesh modules through
@@ -36,8 +39,8 @@ be mixed without duplicating the rig.
 
 ## Frostbite wrapper
 
-Both resources start with a Frostbite string table followed by padding and a
-Granny file.
+Every resource starts with a Frostbite wrapper that ends in a string table,
+followed by padding and a Granny file.
 
 ### PC `GrannyModel`
 
@@ -51,64 +54,82 @@ padding
 Granny v7 file
 ```
 
-### PC `GrannyAnimation`
+### Animation wrappers
+
+**Implemented** for PC and BF1943 Xbox. Both use the same fields: little-endian
+on PC, big-endian on BF1943. The layout depends on the FbRB resource type,
+which the parser therefore needs; nothing in the bytes tells the two apart.
+Offsets are relative to the start of the wrapper.
+
+A `GrannyAnimation` holds a complete pose:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| 0 | `uint32` | wrapper version, `10` |
+| 4 | `uint32` | record count, often `0` |
+| 8 | records | see below |
+| after the records | `uint32` | string count, then the strings |
+
+A `DeltaAnimation` is added to a base pose. It names the affected bones first:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| 0 | `uint32` | wrapper version, `10` |
+| 4 | `uint32` | additive bone count |
+| 8 | `uint32[]` | skeleton bone indices |
+| after the indices | `uint32` | record count, often `0` |
+| next | records | see below |
+| after the records | `uint32` | string count, then the strings |
+
+Both types share one record layout:
 
 ```text
-uint32_le wrapper_version       // 10
-uint32_le additive_bone_count   // 0 for absolute clips
-if additive_bone_count > 0:
-    uint32_le[additive_bone_count] skeleton_bone_indices
-    uint32_le reserved           // 0 in verified clips
-uint32_le string_count
-repeat string_count:
-    uint16_le byte_length
-    byte[byte_length] latin-1 string
-padding
-Granny v7 file
+uint32 bone_index
+uint32 component_count
+float32[component_count] lower_bounds
+float32[component_count] upper_bounds
 ```
 
-These offsets are relative to the start of the Frostbite wrapper. When
-`additive_bone_count` is zero, `string_count` is at byte 8. Otherwise the
-index array starts at byte 8, the reserved field follows the array, and
-`string_count` follows the reserved field. All fields are little-endian.
+Each string is a `uint16` byte length followed by Latin-1 bytes. Padding and
+the Granny v7 file follow the last string.
 
-The second field was previously treated as an unsupported flag. **Verified**
-PC retail facial clips use it as a sparse `ske01` bone-index table:
+The parser accepts 1 to 16 components. It requires finite, ordered bounds and
+rejects duplicate or out-of-range bone indices. It keeps the ranges as wrapper
+metadata. Their runtime meaning is **unknown**: they are not additive indices,
+curve controls, or proven animation bounds.
+
+Earlier versions read both PC types with the delta layout, and both BF1943
+types with the other one. That rejected every PC `GrannyAnimation` with
+records, mostly weapon clips, and every BF1943 `DeltaAnimation`. It also read
+the record count of PC delta clips as a reserved zero.
+
+#### Wrapper evidence
+
+Distinct clips, counted by content and type:
+
+| Source | Type | Clips | With bones to add | With records | Component counts | Rejected |
+|---|---|---:|---:|---:|---|---:|
+| PC | `GrannyAnimation` | 4,738 | - | 210 | 1, 2 | 12 |
+| PC | `DeltaAnimation` | 287 | 263 | 5 | 1 | 24 |
+| BF1943 Xbox LIVE | `GrannyAnimation` | 627 | - | 83 | 1, 2, 6 | 0 |
+| BF1943 Xbox LIVE | `DeltaAnimation` | 90 | 82 | 7 | 1 | 8 |
+
+No rejection comes from the wrapper. See
+[Rejected clips](#rejected-clips) for the causes.
+
+#### Bones of a delta clip
+
+**Verified** PC retail facial clips use the index table for `ske01` bones:
 `DeltaBlink` has 4 entries, `DeltaEyeIdle` has 6, and the two dead-pose deltas
 have 21 and 14. Each table maps to exactly the clip's transform-track name set.
 Their curves are identity/zero at time zero and encode pose-basis deltas. The
-parser bounds the count and indices, rejects duplicates/nonzero reserved
-markers, and retains the indices on the parsed animation. The index table does
+parser bounds the count and indices, rejects duplicates, and retains the
+indices on the parsed animation. The index table does
 not identify the complete pose used at runtime; applying these sparse
 transforms directly over `ske01` rest was visually disproved by Japanese
 infantry eye and face deformation.
 
-### BF1943 Xbox `GrannyAnimation`
-
-The verified Xbox wrapper is big-endian and uses a variable-length record
-array instead of the PC additive-bone table:
-
-```text
-uint32_be wrapper_version       // 10
-uint32_be record_count
-repeat record_count:
-    uint32_be bone_index
-    uint32_be component_count
-    float32_be[component_count] lower_bounds
-    float32_be[component_count] upper_bounds
-uint32_be string_count
-repeat string_count:
-    uint16_be byte_length
-    byte[byte_length] latin-1 string
-padding
-Granny v7 file
-```
-
-Observed `component_count` values are 1, 2, and 6. The parser pairs each lower
-and upper value as a retained wrapper range, bounds the count, requires finite
-ordered pairs, and rejects duplicate or out-of-range bone indices. The
-runtime meaning of these ranges is **unknown**; they are not treated as PC
-additive indices, curve controls, or proven animation bounds.
+### Granny file magic
 
 The PC Granny file starts with this 32-byte magic:
 
@@ -263,7 +284,7 @@ The selected clips require:
 - `D4nK8uC7u`
 - `D4Constant32f`
 - `DaK32fC32f`
-- `DaKeyframes32f`
+- BF1943 `DaKeyframes32f`
 - `DaIdentity`
 
 The `D4n` headers contain format and degree bytes, packed quaternion
@@ -284,7 +305,7 @@ count/pointer at offsets 12/16.
 - `D3I1K16uC16u`
 - `D3K8uC8u`
 - `D3K16uC16u`
-- `DaKeyframes32f`
+- BF1943 `DaKeyframes32f`
 - `DaIdentity`
 
 `D3Constant32f` stores three controls beginning at offset 4. The packed `D3`
@@ -345,6 +366,23 @@ is **implemented** by a synthetic nonlinear endpoint fixture and **verified**
 against the retail `WalkBackward` loop: clamping the interval index skipped
 the final control near the boundary and produced the reported toe/body snap.
 
+### Rejected clips
+
+These clips fail with an explicit error. Counts are distinct clips from
+[Wrapper evidence](#wrapper-evidence):
+
+| Cause | PC `GrannyAnimation` | PC `DeltaAnimation` | BF1943 `DeltaAnimation` |
+|---|---:|---:|---:|
+| `DaKeyframes32f` with an unexpected dimension, `262144` | 7 | 0 | 0 |
+| Scale/shear codec `D9I1K8uC8u` | 4 | 0 | 0 |
+| Scale/shear codec `D9I1K16uC16u` | 1 | 0 | 0 |
+| `DaConstant32f` rotation or translation | 0 | 23 | 8 |
+| Track-array pointer without a relocation | 0 | 1 | 0 |
+
+`262144` is `0x00040000`. **Heuristic, not implemented:** the first word is
+probably two bytes for format and degree followed by a `uint16` dimension of
+`4`. The BF1943 big-endian value `4` fits both readings.
+
 Other time-varying scale/shear codecs remain unsupported. Blender Actions key
 the decomposed scale for representable constant or sampled matrices and reject
 transforms with a reconstruction residual of `1e-5` or greater rather than
@@ -375,8 +413,7 @@ Armature creation:
 Character material resolution is separate from Granny decoding. The matching
 `Render.SkinnedMeshAsset` DBX supplies the default surface set, while the
 retail DX11 database supplies texture bindings and shader evidence. The tested
-stride-64 mesh preserves four shader-coordinate channels and applies a
-nondegenerate UV routing correction where the byte-16 field collapses. See
+stride-64 mesh keeps its four coordinate fields at bytes 40, 44, 48, and 52. See
 [Meshes](meshes.md) and
 [Shaders and materials](../shaders-and-materials.md).
 
@@ -419,8 +456,9 @@ Action has 46 baked tracks even though the source delta has only 4, 6, 21, or
 `bc2_baked_track_count`, `bc2_additive_baked`, and
 `bc2_baked_base_asset_path` identify the standalone bake. `bc2_additive` and
 `bc2_source_additive` describe the source wrapper, not an Action intended for
-additive NLA blending. Direct import fails explicitly when a sparse additive
-clip has no validated authored base pose.
+additive NLA blending. A clip is only baked when its tree names a validated
+base pose. A directly selected `DeltaAnimation` has no such tree, so it is
+extracted raw.
 
 Rigged PC mesh import can also create related Actions by default. Discovery is
 an **implemented bounded policy**, not a general animation-set specification:
@@ -517,6 +555,8 @@ validation.
 | Japanese infantry bounded related Actions | 14; `dead_pose2_Delta` maximum/p99/mean FacePose-relative vertex displacement about 0.00905/0.00344/0.000160 |
 | BF1943 GrannyModel records | 31 of 31 parsed; 3-147 bones, 620 total decoded bones |
 | BF1943 GrannyAnimation records | 787 of 787 parsed |
+| Distinct PC GrannyAnimation / DeltaAnimation clips | 4,726 of 4,738 / 263 of 287 parsed |
+| Distinct BF1943 GrannyAnimation / DeltaAnimation clips | 627 of 627 / 82 of 90 parsed |
 | BF1943 wrapper component counts | 1, 2, and 6 |
 | BF1943 sampled-HMG skeleton / Action | 9 bones / 9 tracks / 61 inclusive samples |
 | BF1943 sampled-HMG maximum pose-matrix error | below `7.5e-9` |

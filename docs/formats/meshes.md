@@ -79,13 +79,75 @@ Evidence, from the unique MeshData resources in the PC level archives
   (below -0.1). They are mostly foliage and cables, plus one ammunition
   subset. Their stored values are imported unchanged.
 
-The same offsets also settle the position encoding. This corrected 21 subsets
+The same offsets also locate the [texture coordinates](#pc-texture-coordinates)
+and settle the position encoding. This corrected 21 subsets
 in 20 resources, mostly simple low-detail props, that range scoring had read
 as float32 and collapsed to near-zero size.
 
 **Unknown:** the meaning of `W`, the optional fields before the normal, and
 all Xbox 360 normal layouts. Big-endian meshes keep Blender's computed
 normals.
+
+## PC texture coordinates
+
+The coordinate fields follow the tangent frame, so their offset moves with it.
+A fixed offset per stride is wrong for many meshes.
+
+**Verified (PC).** Little-endian half-float pairs of 4 bytes each start at:
+
+| Normal offset `n` | First coordinate field | Reason |
+|---|---|---|
+| multiple of 8 (8, 16, 24, 32) | `n + 16` | after normal and tangent |
+| 4 above a multiple of 8 (12, 20, 28) | `n + 24` | a stored binormal follows the tangent |
+
+Of 6,058 declared layouts checked, 5,805 of the first kind and 249 of the
+second follow this rule; 4 do not.
+
+Up to four fields follow each other. Fields a mesh does not use are usually
+flat. A type-2 part selector can sit between or after them. Coordinates are
+always finite but not small: soldiers use values up to about 100, and other
+meshes reach 28,448.
+
+**Implemented (PC).** When the normal is not at byte 8, the importer reads the
+fields from there. `bc2_uv_source` is then `pc_tangent_frame`. The layer order
+follows how the shaders use the positions:
+
+| Mesh | Order of the fields, first is `UVMap` |
+|---|---|
+| Static and composite, fourth field used | 2nd, 4th, 3rd, 1st |
+| Type-1 vehicles with stride 48, fourth field used | 3rd, 4th, 1st, 2nd |
+| Everything else | 1st, 2nd, 3rd, 4th |
+| Trees (type 4) | only the first two; other data can follow |
+
+A field that maps no surface never becomes `UVMap` while another one does. Zero
+bytes after the part selector are padding and are not read. Meshes with the
+normal at byte 8 keep the declarations listed under
+[Vertex decoding](#vertex-decoding).
+
+The positions come from the traced texture routes of the PC shader databases.
+With four fields, occlusion reads the 2nd, detail the 4th, decals the 3rd, and
+normal maps the 1st or 4th. Color reads the 4th, 2nd, or 1st, so the order is a
+**heuristic** for the main layer. Materials with a traced route use the exact
+byte offset instead.
+
+Evidence, from 4,265 distinct PC meshes compared with 4,448 declared shader
+layouts:
+
+| Measurement | Before | Now |
+|---|---:|---:|
+| Meshes rejected ("PC declared UV channels are invalid") | 15 | 0 |
+| Visible subsets decoded | 9,134 | 9,224 |
+| `UVMap` is not a declared coordinate, of the subsets with a layout | 1,785 of 8,527 | 10 of 8,617 |
+| `UVMap` lies inside the normal or tangent | 1,407 | 0 |
+| Some routed coordinate is not decoded | 1,778 | 570 |
+
+`UVMap` became a declared coordinate on 1,971 subsets and stopped being one on
+none. Seven subsets lose a coordinate that a shader reads: five use a fifth
+field, and two read zero padding. Complete-map import adds such fields from the
+shader layout.
+
+**Unknown:** Xbox 360 layouts. Big-endian meshes keep the
+[topology-based selection](#vertex-decoding).
 
 ## Locating the geometry payload
 
@@ -132,9 +194,10 @@ usable Blender preview:
   extreme axis imbalance are scored over distributed sample vertices.
   Selection is performed once across all subsets sharing a stride in one
   MeshData resource, not independently per subset.
-- UV0 is a half-float pair selected by declaration rules or a stride-aware
-  heuristic. General candidate scanning starts at byte 16 so packed
-  normal/tangent fields at earlier offsets are not misread as plausible UVs.
+- UV0 is a half-float pair. PC meshes with a moved tangent frame use the
+  [fields after it](#pc-texture-coordinates). The rules below cover the other
+  meshes: declaration rules, or a stride-aware heuristic whose general scan
+  starts at byte 16, or after the tangent frame where that is known.
   Tested preferred offsets include 16, 20, 24, 28, 32, and 36 bytes depending
   on stride. Unknown little-endian type-2 composite declarations use the more
   constrained topology resolver documented below. Big-endian fallback
@@ -154,10 +217,11 @@ usable Blender preview:
   | `v4.xy -> o9.xy` | 32 | `UV2` |
   | `v3.xy -> o9.zw` | 24 | `UV3` |
 
-  This declaration ordering is verified on Ship System, Harbour, and GasSilo.
+  This declaration ordering is verified on Harbour and GasSilo.
   PileBricks and IND_Silo_Medium expose the same four physical fields in
   type-2 declarations with a separate part selector, but topology ranks them
-  as `28/24/32/36`; their Blender layer names therefore differ. Material
+  as `28/24/32/36`; their Blender layer names therefore differ. The table
+  applies to meshes with the normal at byte 8. Material
   routing uses physical byte offsets rather than assuming a layer name. The
   importer uses the fixed ordering only when the declared object and
   repeating pairs decode structurally; other legitimate 48-byte declarations
@@ -204,9 +268,9 @@ usable Blender preview:
   retains a value of `150`. The magnitude bound remains in place for
   heuristic coordinate discovery, where it protects against interpreting
   unrelated packed fields as UVs.
-- Unknown little-endian PC type-2 composite declarations use an
-  **implemented heuristic**, not a vehicle-name table. Aligned half-float
-  pairs are considered from byte 24 through the end of each vertex. The
+- Unknown little-endian PC type-2 composite declarations with the normal at
+  byte 8 use an **implemented heuristic**, not a vehicle-name table. Aligned
+  half-float pairs are considered from byte 24 through the end of each vertex. The
   inferred repeated part-selector field is excluded. For all related subsets
   sharing the stride, each remaining field is scored by:
 
@@ -226,9 +290,10 @@ usable Blender preview:
   topology can identify useful coordinates but cannot establish every shader
   semantic or whether a constant declared field must be written back.
 - Every imported subset records the implemented evidence source for its UV
-  ordering: verified PC declaration, shader-layout candidates, vehicle
-  shader-route candidates, topology fallback, stride heuristic, or no decoded
-  coordinate. Blender stores this as `bc2_uv_source`; topology-selected
+  ordering: fields after the PC tangent frame, verified PC declaration,
+  shader-layout candidates, vehicle shader-route candidates, topology
+  fallback, stride heuristic, or no decoded coordinate. Blender stores this as
+  `bc2_uv_source`; topology-selected
   channels are therefore not indistinguishable from shader/declaration
   evidence.
 - Complete-map material resolution unions the standard block-5 UV field
@@ -237,19 +302,15 @@ usable Blender preview:
   half-float pair is finite and within the heuristic magnitude bound. A
   verified composite part-selector offset is always excluded. Existing
   declaration/topology channels keep their order, so a shader route is mapped
-  by physical byte offset to the resulting Blender layer. This recovers, for
-  example, Ship System byte-40 and byte-44 coordinates without an asset-name
-  rule. It is implemented read evidence, not proof that the union is a
+  by physical byte offset to the resulting Blender layer. It is implemented
+  read evidence, not proof that the union is a
   lossless writer declaration.
-- PC type-1 vehicle LOD0 resources use more than the bird/character
-  `40/44` pair. Retail track, stationary-gun, and parachute variants route
-  samples through byte 32 or 36. Vehicle imports retain
-  `40/44/32/36` as physical candidates, preserving the established
-  `40/44` order while allowing shader variants to map byte 32 to `UV2` and
-  byte 36 to `UV3`. This category-gated retention is **implemented shader
-  support**, not proof that all four pairs are authored texture coordinates
-  on every type-1 resource; nonvehicle skinned imports keep their verified
-  declaration behavior.
+- PC type-1 vehicle meshes with stride 48 store the normal at byte 16 and four
+  coordinate fields at bytes `32/36/40/44`. Track meshes such as BMD3, M1A2,
+  M48, and T-54 leave the last two flat, and their shaders read color and
+  normal from byte 32, so that field is `UVMap`. An earlier version put the
+  flat byte-40 field first. Vehicle meshes that use all four fields keep the
+  order `40/44/32/36`.
 - PC type-0 stride-48 vehicle shaders can declare a fifth coordinate at byte
   40 in addition to the common `28/36/32/24` ordering. Vehicle imports retain
   byte 40 when it decodes as a bounded half-float pair. This is required by
@@ -257,13 +318,14 @@ usable Blender preview:
   byte 40. Direct nonvehicle imports without shader-layout context keep the
   four-field declaration; complete-map imports can append additional fields
   supplied by their compiled layouts.
-- Two stride-64, byte-48-selector samples show why the resolver preserves
-  multiple physical channels:
+- Two stride-64, byte-48-selector samples show why several physical channels
+  are kept:
 
   | PC retail sample | Imported offset order | Evidence |
   |---|---|---|
-  | Zero Fighter LOD0 | 36, 40, 44 | Pixel shader `401` samples normal, color, and repeated dirt/detail from byte 36. Byte 36 is therefore the verified primary coordinate; bytes 40 and 44 are retained heuristic candidates. |
-  | T90 LOD0 | 36, 32, 40, 44 | Pixel shader `94` uses byte 36 for base color, dirt, and generic mask; byte 32 for normal/detail; and byte 40 for symbols. Byte 44 is retained as an additional candidate. |
+  | Zero Fighter LOD0 | 36, 40, 44 | The normal is at byte 12, with a binormal. Pixel shader `401` samples normal, color, and repeated dirt/detail from byte 36. |
+  | T90 LOD0 `Main`, `Lights` | 36, 44, 40, 32 | The normal is at byte 16. Pixel shader `94` uses byte 36 for base color, dirt, and generic mask; byte 32 for normal/detail; and byte 40 for symbols. |
+  | T90 LOD0 `Glass`, `Wreck` | 32, 36, 40, 44 | The fourth field is flat, and these shaders read color from byte 32. |
 
   Zero Fighter vertex shader `1107` also consumes the byte-48 part selector.
   On its MainBody and glass subsets, the former byte-24 fallback is
@@ -290,31 +352,27 @@ usable Blender preview:
   `UVMap` has nonzero UV area on all 1,130 triangles. Bytes 24 through 39
   contain packed tangent-frame data; applying the static stride-48
   28/36/32/24 mapping to this skinned layout produces degenerate or `-1..1`
-  vector fields instead of texture coordinates.
-- The tested little-endian stride-64 skinned-character declaration is
-  explicit rather than heuristic. It exposes four half-float shader-coordinate
-  pairs:
+  vector fields instead of texture coordinates. Skinned stride-48 meshes with
+  the normal at byte 16, such as the `US_03` head, use bytes `32/36/40/44`.
+- Skinned characters with stride 64 usually store the normal at byte 24 and
+  four coordinate fields after the tangent. **Verified** for `US_01` from the
+  declared layouts and the traced texture routes:
 
-  | Vertex input | Byte offset | Blender layer | Representative shader use |
+  | Vertex input | Byte offset | Blender layer | Shader use |
   |---|---:|---|---|
-  | `v6.xy` | 40 | `UVMap` | primary color and primary normal |
-  | `v3.xy` | 16 | `UV1` | nominal auxiliary/detail coordinate |
-  | `v6.zw` | 44 | `UV2` | nondegenerate secondary UV and masks |
-  | `v7.xy` | 48 | `UV3` | baked character occlusion |
+  | `v6.xy` | 40 | `UVMap` | color, normal, dirt color |
+  | `v6.zw` | 44 | `UV1` | dirt mask, camouflage, cloth detail on some parts |
+  | `v7.xy` | 48 | `UV2` | baked character occlusion |
+  | `v7.zw` | 52 | `UV3` | declared, no traced use |
 
-  DX11 vertex shaders 424 and 920 both declare these offsets and write the
-  values to pixel interpolants `o10.xy`, `o10.zw`, `o11.xy`, and `o11.zw`.
-  Decoding offsets 24 and 28 as UVs is incorrect for this layout because those
-  bytes are packed tangent-frame inputs. Because these channels are
-  declaration-backed, a constant channel remains valid; the US head eyelash
-  subset verifies that zero span must not be treated as corrupt UV data.
+  Bytes 24 through 39 are the tangent frame. A constant channel is valid: the
+  US head eyelash subset uses one.
 
-  On retail `US_01`, every byte-16 pair on `LegStandard`, MOLLE, and pouches
-  satisfies `u == v`, so every triangle has zero 2D UV area. The pair remains
-  preserved as `UV1` because it is part of the source declaration, but the
-  Blender material adapter routes the affected layered bindings through
-  byte-44 `UV2`. That channel is nondegenerate and removes the visible zigzag
-  corruption.
+  Byte 16 is **not** a coordinate. The layouts declare it as one field of 8
+  bytes (code `8`) before the normal, and no traced texture route reads it. Its
+  meaning is **unknown**. Earlier versions imported it as `UV1`, which moved
+  the real fields one layer back. It also made 15 meshes fail, among them
+  the `US_03` and `US_04` LOD0 bodies.
 - For tested type-1 skinned layouts with a palette, four byte-sized palette
   indices and four byte weights immediately follow the position declaration.
   Half-float positions use index/weight offsets `8/12`; full-float positions
@@ -328,10 +386,10 @@ usable Blender preview:
   multiples of `64`, which suggests a destruction mask rather than ordinary
   skinning. The importer still normalizes them, so an exporter must keep the
   raw bytes. UV offsets declared for one skin block do not apply here. The
-  importer searches after the weights, skips half vectors with unit length
-  in at least 90% of sampled vertices (normals and tangents), and rejects
-  channels with too little UV-triangle area. The chosen channel is
-  **heuristic**: on those 34 subsets it falls at bytes `32..52`.
+  importer uses the fields after the tangent frame. Without a frame, it
+  searches after the weights, skips half vectors with unit length in at least
+  90% of sampled vertices, and rejects channels with too little UV-triangle
+  area.
 - `bones_per_vertex == 1` in that skinned layout still uses the first
   per-vertex palette-index byte. A subset palette can contain multiple rigid
   attachment bones; assigning every such vertex to palette entry zero is
@@ -506,8 +564,9 @@ The decoded matrix is the mesh-set bind placement, not evidence of a runtime
 pivot or hierarchy. Composite runtime pivots, parent links, state switching,
 and animation remain unknown and are not inferred.
 
-PC normals are decoded as described in
-[PC normals and tangent frames](#pc-normals-and-tangent-frames). Xbox normals,
+PC normals and coordinates are decoded as described in
+[PC normals and tangent frames](#pc-normals-and-tangent-frames) and
+[PC texture coordinates](#pc-texture-coordinates). Xbox normals,
 tangents, colors, morph data, complete shader semantics, and every
 vertex declaration variant are not yet decoded generically. Unknown PC
 composite coordinate fields are topology-resolved as described above, but
@@ -548,7 +607,7 @@ maps use byte 28, while byte 36 supplies the tiled cylindrical detail ranges.
 Bytes 24 and 32 remain preserved as shader selectors rather than being
 discarded or mislabeled as the two color UVs.
 
-The PC `US_01_Body` LOD0 sample verifies the skinned offsets across 10,513
+The PC `US_01_Body` LOD0 sample verifies the skin block across 10,513
 vertices in 13 visible stride-64 subsets. Every four-byte weight tuple sums to
 255, every nonzero palette index is in range, 61 of the 147 source skeleton
 bones are used, source bone indices range from 1 through 146, and all four UV
@@ -599,7 +658,11 @@ and retain its explicit references, runtime pivots, skeleton linkage, and
 material assignments. LOD0 part membership, names, bounds, and bind transforms
 are retained, but they are not a decoded runtime hierarchy.
 
-The PC native character path currently obtains the skeleton reference from the
+Direct BF1943 `SkinnedMeshSet` import uses the same skeleton and material path
+as PC. All 42 skinned sets of the verified package import with an armature, 36
+of them with source images. Xbox BC2 and PS3 skinned sets stay geometry-only.
+
+The PC and BF1943 character path obtains the skeleton reference from the
 matching DBX `Render.SkinnedMeshAsset` descriptor rather than decoding the
 `SkinnedMeshSet` payload itself. The same descriptor's first `ShaderSets`
 entry supplies the default surface table; normalized longest-name matching
@@ -721,8 +784,8 @@ mesh:
 
 The verified `MP_001` set contains 178 unique LOD0 MeshData resources and 211
 geometry/material variants for 5,380 placed objects. All resources parse, with
-observed strides of 32, 48, 64, 68, 72, and 76 bytes. Of their visible
-subsets, 347 use the common 28/36/32/24 static declaration; other subsets
+observed strides of 32, 48, 64, 68, 72, and 76 bytes. Of their 430 visible
+subsets, 229 use the common 28/36/32/24 static declaration; other subsets
 retain their distinct detected or declaration-backed layouts.
 
 In the common static layered permutation, identified OcRGB object bindings

@@ -75,6 +75,24 @@ def _header(
     return endian, bounds, resolution
 
 
+def _sample_coordinate(
+    index: int,
+    resolution: int,
+    minimum: float,
+    maximum: float,
+    shared_edge: bool,
+) -> float:
+    """World coordinate of one height sample along an axis.
+
+    Samples are ``extent / resolution`` apart from the minimum bound. With
+    ``shared_edge`` the last one repeats the neighbor tile's first sample, so
+    it lies on the maximum bound.
+    """
+    if shared_edge and index == resolution - 1:
+        return maximum
+    return minimum + index * (maximum - minimum) / resolution
+
+
 def parse_heightfield(
     data: bytes,
     target_resolution: int = 256,
@@ -97,8 +115,17 @@ def parse_heightfield(
         for index in range(sample_count)
     ]
     min_x, min_y, min_z, max_x, max_y, max_z = bounds
-    x_scale = (max_x - min_x) / resolution
-    z_scale = (max_z - min_z) / resolution
+    # Neighboring PC tiles store the same heights along their common edge.
+    # Battlefield 1943 tiles do not, so theirs keep the plain spacing.
+    shared_edge = platform in {None, "pc"}
+    x_coordinates = [
+        _sample_coordinate(index, resolution, min_x, max_x, shared_edge)
+        for index in samples
+    ]
+    z_coordinates = [
+        _sample_coordinate(index, resolution, min_z, max_z, shared_edge)
+        for index in samples
+    ]
     height_scale = (max_y - min_y) / 65535.0
     if _np is not None:
         sample_indices = _np.asarray(samples, dtype=_np.intp)
@@ -113,9 +140,10 @@ def parse_heightfield(
         ].astype(_np.float32)
         selected_heights *= height_scale
         selected_heights += min_y
-        x_values = min_x + sample_indices.astype(_np.float32) * x_scale
-        z_values = min_z + sample_indices.astype(_np.float32) * z_scale
-        x_grid, z_grid = _np.meshgrid(x_values, z_values)
+        x_grid, z_grid = _np.meshgrid(
+            _np.asarray(x_coordinates, dtype=_np.float32),
+            _np.asarray(z_coordinates, dtype=_np.float32),
+        )
         positions = _np.column_stack(
             (
                 x_grid.reshape(-1),
@@ -149,16 +177,16 @@ def parse_heightfield(
         )
 
     positions = []
-    for row in samples:
-        for column in samples:
+    for row, z_coordinate in zip(samples, z_coordinates):
+        for column, x_coordinate in zip(samples, x_coordinates):
             sample_index = row * resolution + column
             raw_height = struct.unpack_from(
                 endian + "H", data, sample_offset + sample_index * 2
             )[0]
             positions.append(
                 (
-                    min_x + column * x_scale,
-                    min_z + row * z_scale,
+                    x_coordinate,
+                    z_coordinate,
                     min_y + raw_height * height_scale,
                 )
             )

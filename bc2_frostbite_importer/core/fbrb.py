@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import struct
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable
@@ -138,7 +139,7 @@ def _decompress_metadata(data: bytes) -> bytes:
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as compressed:
             metadata = compressed.read(MAX_METADATA_SIZE + 1)
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         raise CorruptDataError(f"Invalid FbRB metadata gzip stream: {exc}") from exc
     if len(metadata) > MAX_METADATA_SIZE:
         raise CorruptDataError("FbRB metadata exceeds the safety limit")
@@ -245,6 +246,25 @@ def _skip_exact(stream: BinaryIO, size: int):
         remaining -= len(chunk)
 
 
+class GzipPayloadReader:
+    """Read a gzip payload; damaged data raises ``CorruptDataError``.
+
+    Only reads are translated, so an error writing the output (a full disk,
+    for example) keeps its own type.
+    """
+
+    def __init__(self, stream: BinaryIO):
+        self._stream = gzip.GzipFile(fileobj=stream, mode="rb")
+
+    def read(self, size: int = -1) -> bytes:
+        try:
+            return self._stream.read(size)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise CorruptDataError(
+                f"Invalid FbRB payload gzip stream: {exc}"
+            ) from exc
+
+
 def copy_entry(
     archive: BinaryIO,
     info: FbrbInfo,
@@ -256,11 +276,8 @@ def copy_entry(
         raise CorruptDataError(f"Cannot extract deleted FbRB entry: {entry.path}")
     archive.seek(info.payload_offset)
     if info.payload_compressed:
-        try:
-            payload: BinaryIO = gzip.GzipFile(fileobj=archive, mode="rb")
-            _skip_exact(payload, entry.offset)
-        except (OSError, EOFError) as exc:
-            raise CorruptDataError(f"Invalid FbRB payload gzip stream: {exc}") from exc
+        payload = GzipPayloadReader(archive)
+        _skip_exact(payload, entry.offset)
     else:
         archive.seek(info.payload_offset + entry.offset)
         payload = archive

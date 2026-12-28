@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import json
 import os
 from collections.abc import Iterable
@@ -18,6 +17,7 @@ from .errors import (
 )
 from .fbrb import (
     FbrbEntry,
+    GzipPayloadReader,
     copy_entry,
     extension_for,
     find_entry,
@@ -372,16 +372,11 @@ class AssetRepository:
         )
         stream.seek(info.payload_offset)
         try:
-            with (
-                gzip.GzipFile(fileobj=stream, mode="rb") as payload,
-                open(temporary, "wb") as target,
-            ):
-                copy_exact(payload, target, info.payload_size)
+            with open(temporary, "wb") as target:
+                copy_exact(
+                    GzipPayloadReader(stream), target, info.payload_size
+                )
             os.replace(temporary, destination)
-        except (OSError, EOFError) as exc:
-            raise CorruptDataError(
-                f"Invalid FbRB payload gzip stream: {exc}"
-            ) from exc
         finally:
             if temporary.exists():
                 temporary.unlink()
@@ -490,19 +485,33 @@ class AssetRepository:
         destination: str | os.PathLike[str] | None = None,
         resolve_mesh: bool = False,
     ) -> tuple[object, Path]:
+        """Write an asset's stored bytes to a file.
+
+        The cache name covers the archive and the payload position, because
+        different archives can hold different data under one asset path. An
+        explicit ``destination`` is always written.
+        """
         _, asset = self._asset_and_entry(asset_id, resolve_mesh=resolve_mesh)
         if destination is None:
             suffix = extension_for(asset["asset_type"], asset["path"])
-            destination_path = (
-                self.source_cache
-                / "assets"
-                / safe_cache_name(asset["path"], suffix)
+            identity = "|".join(
+                (
+                    str(asset["path"]),
+                    str(asset["archive_path"]),
+                    str(asset["payload_offset"]),
+                )
             )
+            destination_path = (
+                self.source_cache / "assets" / safe_cache_name(identity, suffix)
+            )
+            if (
+                destination_path.exists()
+                and destination_path.stat().st_size == asset["size"]
+            ):
+                return asset, destination_path
         else:
             destination_path = Path(destination)
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        if destination_path.exists() and destination_path.stat().st_size == asset["size"]:
-            return asset, destination_path
         locator = json.loads(asset["locator"])
         temporary = destination_path.with_name(destination_path.name + ".partial")
         with self.source.open_archive(locator) as stream:

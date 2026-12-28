@@ -80,10 +80,12 @@ Package-wide bounded resource checks produced:
   LOD0 main frame changed to `16, 20`;
 - all observed mesh types `0`, `1`, `2`, and `4`, including type-5 triangle
   strips, payload-flag-1 32-bit indices, and full-float skinned declarations;
-- 1,505 of 1,510 XenonTexture resources converted: 986 DXT1, 425 DXT5,
-  48 ARGB8888, and 46 L8;
-- the five texture failures are all format code `5`, whose 16-bit channel
-  masks remain unknown;
+- 1,499 of 1,510 XenonTexture resources converted: 826 DXT1, 160 BC4,
+  419 DXT5, 48 ARGB8888, and 46 L8;
+- the 11 texture failures are five of format code `5`, whose 16-bit channel
+  masks remain unknown, and six of code `13`, which is only verified on PC;
+- all 142,321 allocated STFS blocks match the package's own SHA-1 tables. Two
+  blocks, 170 and 28,900, were read from the wrong place before;
 - all five TerrainHeightfield, TerrainMaterialMap, and WaterMesh map resources
   parsed;
 - ten binary DBX samples selected across distinct archives parsed;
@@ -91,7 +93,15 @@ Package-wide bounded resource checks produced:
 - all seven version-117 `Dx9ShaderDatabase` resources parsed to exact EOF,
   recovering 2,565 material entries and 11,727 deduplicated material binding
   records;
-- all 31 GrannyModel and all 787 GrannyAnimation catalog records parsed.
+- all 31 GrannyModel and all 787 GrannyAnimation catalog records parsed;
+- all 273 mesh sets import in Blender through the **Import Selected** code:
+
+  | Type | Sets | With source images |
+  |---|---:|---:|
+  | Skinned, each with an armature | 42 | 36 |
+  | Rigid | 165 | 145 |
+  | Tree | 13 | 13 |
+  | Composite | 53 | 49 |
 
 These results verify container access, cataloging, and broad resource parsing
 for that sample. They do not verify exact Xenos shader arithmetic, physical
@@ -108,10 +118,10 @@ the production semantic graph:
 | Level | Placements | Mesh variants | Heightfields | Water meshes |
 |---|---:|---:|---:|---:|
 | `CORAL_SEA` | 2,889 | 29 | 1 | 1 |
-| `GUADAL_CANAL` | 5,265 | 102 | 13 | 1 |
-| `IWO_JIMA_S` | 3,672 | 110 | 13 | 1 |
-| `WAKE_ISLAND_S` | 4,328 | 97 | 1 | 1 |
-| `WAKE_ISLAND_TUTORIAL` | 4,419 | 100 | 1 | 1 |
+| `GUADAL_CANAL` | 5,265 | 103 | 13 | 1 |
+| `IWO_JIMA_S` | 3,672 | 111 | 13 | 1 |
+| `WAKE_ISLAND_S` | 4,328 | 98 | 1 | 1 |
+| `WAKE_ISLAND_TUTORIAL` | 4,419 | 101 | 1 | 1 |
 
 All five resolve a terrain material map and a per-level
 `Dx9ShaderDatabase`. The platform-aware parser exposes each database path
@@ -129,17 +139,18 @@ production audit reported:
 Missing or ambiguous keys are preserved as source diagnostics; no
 last-name-only fuzzy match is used.
 
-Two Blender 5.2.2 integrations used 128-edge terrain previews and full source
-materials/textures, then saved and reopened:
+All five maps pass Blender 5.2.2 import, save, and reopen with 128-edge terrain
+previews and full source materials. These two also have recorded counts:
 
 | Scene | Placements | Linked variants | Unique MeshData | Terrain tiles | Water | Source materials | Source images |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Coral Sea | 2,889 | 29 | 28 | 1 | 1 | 71 | 91 |
-| Iwo Jima | 3,672 | 110 | 109 | 13 | 1 | 263 | 207 |
+| Coral Sea | 2,889 | 29 | 28 | 1 | 1 | 71 | 90 |
+| Iwo Jima | 3,672 | 111 | 109 | 13 | 1 | 263 | 206 |
 
 Both retained linked instancing, nonempty terrain/water geometry, and the
-explicit `unsupported_xbox_shader_bytecode` diagnostic. Each retained one
-explicit texture-conversion failure for the still-unknown format code `5`.
+explicit `unsupported_xbox_shader_bytecode` diagnostic. Each retained two
+explicit texture-conversion failures, one for the still-unknown format code `5`
+and one for the code-13 sky.
 Iwo Jima additionally retained one source `missing_surface_shaders`
 diagnostic and two corresponding unresolved subset assignments. These runs
 verify static scene construction, source material identity, texture
@@ -152,7 +163,7 @@ A corrective Blender 5.2.2 run regenerated the three requested visual scenes:
 |---|---|
 | Japanese infantry | 5 mesh objects, 147 bones, 5 source materials, and 17 packed source images; body/head color maps are Base Color, `_AO` maps are occlusion, and the LOD0 body uses byte-32/36 coordinates |
 | US Corsair | 24 source-part objects with default-state visibility, 4 materials, and 7 packed source images; `corsair_cm` uses byte-16 `UVMap`, decals use byte-20 `UV1`, and the repeated metal normal uses scale `(128, 64)` |
-| Coral Sea | 2,889 placements, 29 linked variants, 71 materials, 91 packed source images, and one 512-edge terrain tile; observed terrain span `179.770` m and adjacent-height p95 `2.457` m |
+| Coral Sea | 2,889 placements, 29 linked variants, 71 materials, 90 packed source images, and one 512-edge terrain tile; observed terrain span `179.770` m and adjacent-height p95 `2.457` m |
 
 All three files saved and reopened with their source images packed. Separate
 material-lit character/vehicle renders and a solid terrain overview were
@@ -196,7 +207,7 @@ produces the reported broad palette bands. Byte-32 `colorpick` with byte-28
 AO restores the continuous Japanese wood deck and rising-sun marking plus the
 US deck lettering visible in source references. The packed AO atlas is no
 longer sampled with palette coordinates or collapsed with a channel maximum.
-The packed scene retained 2,889 placements, 29 linked mesh variants, 91
+The packed scene retained 2,889 placements, 29 linked mesh variants, 90
 source images, terrain adjacent-height p95 `2.457` m, and height span
 `179.770` m. This verifies the documented carrier coordinate/fetch path and
 implemented wake behavior on the named sample, not complete Xenos
@@ -212,6 +223,7 @@ The verified big-endian Granny v7 audit found:
 | GrannyModel records parsed | 31 of 31 |
 | Bone-count range / total decoded bones | 3-147 / 620 |
 | GrannyAnimation records parsed | 787 of 787 |
+| Distinct DeltaAnimation clips parsed | 82 of 90 |
 | Xbox wrapper component-count occurrences | 291 x 1, 5 x 2, 4 x 6 |
 | `DaKeyframes32f` curve occurrences | 135 |
 
@@ -247,7 +259,7 @@ reopen against the counts recorded in `tests/blender_map_integration.py`:
 
 | Map | Placements | Mesh variants | Triangles | Heightfields | Images |
 |---|---:|---:|---:|---:|---:|
-| `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 211 |
+| `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 208 |
 | `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 206 |
 | `SP_04` (snow, single-player) | 4,547 | 223 | 202,716 | 37 | 212 |
 
@@ -280,8 +292,8 @@ Blender, import, save, and reopen pass on four maps. "Not decoded" counts the
 
 | Map | Decoded color materials | Not decoded |
 |---|---:|---:|
-| `MP_001` | 385 | 29 |
-| `MP_005` | 306 | 21 |
+| `MP_001` | 388 | 26 |
+| `MP_005` | 307 | 20 |
 | `MP_007` | 357 | 23 |
 | `SP_04` | 411 | 19 |
 
@@ -322,11 +334,11 @@ The Blender 5.2.2 integration scene was saved and reopened on 2026-12-21 with:
 | Linked mesh datablocks | 211 |
 | Resolved shader database keys | 418 exact matches |
 | Connected Base Color graphs | 417 |
-| Native file-backed images available after reopen | 212 |
+| Native file-backed images available after reopen | 209 |
 | Matched visible subset slots | 485 of 485 |
 | Explicit unresolved subset slots | 0 |
 | Missing shader database keys | 0 |
-| Terrain world footprint | `-1024..1016` on Blender X, `-1016..1024` on Y |
+| Terrain world footprint | `-1024..1024` on Blender X and Y |
 | Terrain world elevation, all tiles | approximately `5.52..284.66` on Blender Z |
 | Central heightfield vertices | 1,048,576 |
 | Median forest-origin terrain offset | approximately `-0.02` Blender units |
@@ -335,9 +347,10 @@ The Blender 5.2.2 integration scene was saved and reopened on 2026-12-21 with:
 
 The diagnostics Text has ten deduplicated nonvisual-reference descriptions
 covering the 24 raw nonvisual placements, 176 dynamic-transform descriptions,
-three routes to a physical vertex offset that cannot be exposed because it is a
-verified part-selector field, 29 object shaders without a decoded color, and
-eight unresolved opacities. There were no missing-shader, missing-texture,
+26 object shaders without a decoded color, and eight unresolved opacities.
+Three Ship System routes that an earlier version reported as unavailable now
+resolve, because their coordinate fields follow a moved tangent frame. There
+were no missing-shader, missing-texture,
 texture-conversion, or unresolved-subset diagnostics.
 
 ### PC all-map structural/material audit
@@ -364,8 +377,8 @@ keys. Binding roles were 4,805 color, 2,949 decal, 20,950 detail, 325
 environment, 5,537 mask, 1,346 noise, 12,482 normal, 12,215 occlusion, six
 specular, and 737 unknown.
 
-Route evidence was 28,360 physical, 25,618 physical with dynamic transforms,
-7,029 semantic fallbacks, and 345 routes to vertex offsets not exposed by
+Route evidence was 28,451 physical, 25,622 physical with dynamic transforms,
+7,032 semantic fallbacks, and 247 routes to vertex offsets not exposed by
 the mesh decoder. These last two classes are retained limitations, not audit
 failures. The resolver also reported 791 expected nonvisual references and two missing shader
 references for the same unused MP_005 industry-skyline surface in the base
@@ -386,9 +399,31 @@ custom normals on all 211 mesh variants. The character, Japanese infantry,
 Scout, Raven, prop, and three vehicle integration checks also pass, which
 covers rigid, composite, and skinned meshes.
 
-One older failure showed up during this work and is not caused by it: ten
-character MeshData resources are rejected with "PC declared UV channels are
-invalid". They include the `US_03` and `US_04` LOD0 bodies.
+### PC texture coordinates
+
+The importer was compared with 4,448 declared shader layouts on 4,265 distinct
+MeshData resources; see
+[PC texture coordinates](formats/meshes.md#pc-texture-coordinates) for the
+rules and counts. In short, `UVMap` was not a declared coordinate on 1,785 of
+8,527 subsets before and is not one on 10 of 8,617 now. No resource is rejected
+any more, including the `US_03` and `US_04` LOD0 bodies.
+
+In Blender, the character, Japanese infantry, Scout, Raven, prop, MI28, AH60,
+vehicle-family, and tracked-vehicle checks pass, as do the maps `MP_001`,
+`MP_005`, `MP_007`, and `SP_04`. BarrackInterior went from seven material
+diagnostics to one, because its shaders' coordinates now decode. The materials
+were not compared with in-game images.
+
+`MP_009CQ` was also imported. Of 170 normal maps, one uses another UV layer than
+its texture, on purpose: `Nm_General_001` is sampled with scaled coordinates.
+Before, 146 did.
+
+### PC animation clips
+
+Every distinct clip in one PC game folder was parsed: 4,726 of 4,738
+`GrannyAnimation` and 263 of 287 `DeltaAnimation` clips succeed. Before, 222 and
+29 failed, among them the weapon clips. The remaining causes are listed in
+[Rejected clips](formats/granny-animation.md#rejected-clips).
 
 ### PC render state
 
@@ -425,8 +460,9 @@ The smoke test renders generated nodes in Cycles and compares them with exact
 values. Renders of `MP_005`, `MP_007`, and `SP_04` were inspected: roads,
 tracks, snow, and cliffs are plausible and show no seams between cells. No
 in-game reference was available, so agreement with the game is **unknown**.
-Straight gaps between outer tiles are also visible. Each heightfield stops one
-sample short of its bounds; this predates the layer work.
+Straight gaps between outer tiles were also visible. They are closed since the
+last samples are placed on the tile bounds: `MP_009CQ` has 18 tile seams, all
+0.0 m wide. See [Tile edges](formats/terrain-and-dbx.md#tile-edges).
 
 ### PC sun and sky
 
@@ -455,8 +491,8 @@ fog distances are **unknown**.
 - Xbox grouped/padded mip resources: base surface recovered without reading
   nonexistent separate mip payloads.
 - Xbox 2048 x 2048 TerrainHeightfield: bounds, samples, and preview mesh parsed.
-- PC little-endian and Xbox big-endian TerrainHeightfield headers; both tested
-  platforms use little-endian samples beginning at byte `0x31`.
+- PC little-endian and BF1943 big-endian TerrainHeightfield headers and
+  samples, which begin at byte `0x31`.
 - Binary DBX: typed immutable tree plus well-formed XML inspection view.
 - WaterMesh: platform-endian body records and 32-bit indices; Xbox `MP_001`
   consumes all 18,996 bytes and references all 569 vertices. A public PC reader
@@ -506,8 +542,8 @@ fog distances are **unknown**.
 - Multi-subset map meshes: one position representation selected across related
   subsets, including half-float building blocks and the float-position bridge.
 - Common stride-48 static declaration: object/repeating/selector/atlas pairs
-  at bytes 28/36/32/24, verified on 347 MP_001 subsets including Ship System,
-  Harbour, PileBricks, GasSilo, and IND_Silo_Medium.
+  at bytes 28/36/32/24, used by 229 of 430 MP_001 subsets, including Harbour,
+  PileBricks, and GasSilo.
 - Layered static materials: OcRGB uses byte-28 `UVMap`, repeating details use
   byte-36 `UV1`, and the undecoded decal atlas remains classified separately
   instead of becoming a striped primary-color texture.
@@ -522,7 +558,7 @@ fog distances are **unknown**.
 - Xbox `MP_001` terrain decals: 9 full, 2 group, and 20 spline records; 22
   level splines split into 20 Road, one River, and one Lake plane; full-decal
   source mask bounds and densities preserved in DBX; the Xbox
-  `VisualTerrain`/format-code-3 atlas mapping is still unknown.
+  `VisualTerrain`/BC4 atlas mapping is still unknown.
 - PC `VisualTerrain`: see
   [PC terrain layers and decals](#pc-terrain-layers-and-decals).
 - Placement transforms: source column-major reconstruction, positive target
@@ -533,9 +569,8 @@ fog distances are **unknown**.
   triangles, and 61 used bones mapped into the complete 147-bone `ske01`
   hierarchy.
 - PC `US_01_Body` materials: 13/13 exact default shader keys, 34 unique
-  file-backed DDS images, four UV layers from verified offsets 40/16/44/48,
-  corrected byte-44 routing for the collapsed LegStandard/MOLLE/pouches
-  coordinate, and connected Base Color plus source-normal graphs where bound.
+  file-backed DDS images, four UV layers from verified offsets 40/44/48/52,
+  and connected Base Color plus source-normal graphs where bound.
 - PC Raven and Parrot LOD0: type-1 palette-backed stride-48 vertices expose
   `UVMap`/`UV1` at byte offsets 40/44. Raven's imported
   `00_RavenLeftWingShape_Raven_Body` uses those two layers and its primary UV
@@ -725,7 +760,7 @@ python -m compileall -q bc2_frostbite_importer
 python -m unittest discover -s tests -v
 ```
 
-The 2026-12-21 run of both commands succeeded; `unittest` reported 132 passing
+The 2026-12-27 run of both commands succeeded; `unittest` reported 140 passing
 tests.
 
 Current tests cover:
@@ -753,9 +788,11 @@ Current tests cover:
   the verified part-ID field is at byte 32, including propagation to
   one-part subsets and preservation of finite declared UV values above the
   heuristic magnitude limit;
-- category-gated type-1 vehicle byte-32/36 candidates and the type-0
-  stride-48 byte-40 candidate without changing ordinary skinned/static
-  declarations;
+- PC coordinate fields after a moved tangent frame: field order, flat fields, a
+  stored binormal, skinned meshes, vehicles, trees, and padding after a part
+  selector;
+- the type-0 vehicle stride-48 byte-40 candidate without changing ordinary
+  static declarations;
 - stride-keyed shader-layout UV candidates appended to existing map mesh
   declarations while excluding verified composite part-selector fields;
 - topology-ranked little-endian stride-64 composite coordinates when bytes
@@ -777,14 +814,19 @@ Current tests cover:
   cache separation;
 - selective shader parsing and exclusion of already indexed nonmatching
   databases;
-- the declared four-channel little-endian stride-64 skinned coordinate layout
-  including constant declared channels, plus nondegenerate routing for
-  LegStandard, MOLLE, and pouches;
+- the little-endian stride-64 skinned coordinate layout, including constant
+  declared channels and values up to 100;
 - bounded PC and big-endian Xbox Granny wrappers, sections, relocations, and
-  skeletons; PC additive bone indices; Xbox 1/2/6-component wrapper ranges;
+  skeletons; the `GrannyAnimation` and `DeltaAnimation` wrappers in both byte
+  orders, with additive bones, records, and invalid tables;
   constant curves; BF1943 `DaKeyframes32f`; quadratic boundaries; and a
   degree-3 `D3I1K32fC32f` fixture;
 - PC L8-to-DDS conversion;
+- BC4 output for format code `3`;
+- STFS block mapping around both hash-table boundaries;
+- damaged gzip payloads, which fail one archive without stopping
+  **Index All**, and cache write errors, which keep their own type;
+- extracted files that keep equal paths from different archives apart;
 - PC RGBA16F DDS and EXR output, its explicit rejection on Xbox, and six-face
   PC cube-map headers;
 - eight-influence skin blocks and their exclusion from UV detection;
@@ -798,8 +840,8 @@ Current tests cover:
 - NumPy and pure-Python untile parity for 1-, 4-, 8-, and 16-byte pitches;
 - chunked NumPy untile and 16-bit block-swap parity;
 - grouped Xbox mip allocation;
-- PC/Xbox TerrainHeightfield header byte order, sample byte order, and
-  downsampling;
+- PC/Xbox TerrainHeightfield header byte order, sample byte order, tile edges,
+  and downsampling;
 - TerrainMaterialMap tile RLE, nibble order, names, and bounds validation;
 - a minimal synthetic binary DBX partition/container and its typed-tree/XML
   parity; semantic DBX tests mostly construct the typed tree directly, so this
@@ -855,7 +897,10 @@ fallback, native file-backed DDS loading,
 combined subset material indices and secondary UV layers (including Blender's
 degenerate-face cleanup), linked map instances, placement matrices, map
 texture roles, layered OcRGB/detail construction, and the verified DXT5nm node
-graph. It also checks character texture-role selection, primary red/green
+graph. It covers texture files named by content, Channel Packed alpha, normal
+maps on their own UV layer, material slots of repeated map meshes, undo
+registration, one-shot scan options, and BF1943 character, prop, and terrain
+imports. It also checks character texture-role selection, primary red/green
 normal decode, alpha/green cloth-detail decode, and the combined character
 normal graph. Composite smoke coverage verifies `Components/Parts` collection
 creation, source part names/metadata, compact triangle geometry, verified
@@ -878,7 +923,8 @@ Direct mesh-set dispatch coverage verifies that PC rigid/tree resources with a
 same-name descriptor use the shared source-material path, direct composites
 retain their modular path, descriptorless PC rigid resources retain neutral
 geometry with a warning, Xbox BC2 rigid resources remain geometry-only, direct
-BF1943 STFS material discovery reaches its version-117 shader catalog, and
+BF1943 STFS material discovery reaches its version-117 shader catalog, BF1943
+characters and props resolve their skeletons and materials, and
 direct `MeshData` does not guess an owner.
 
 Related-animation smoke coverage verifies exact-folder discovery, explicit
@@ -1103,12 +1149,14 @@ These behaviors are useful but need broader format research:
   linked layout and compiled programs; general big-endian layouts remain
   heuristic.
 - Skinned vertex influence offsets.
+- The order of PC coordinate fields for the main UV layer. The field positions
+  are verified; which one is best for color depends on the shader.
 - PC Granny field locations and curve codecs outside the documented human and
   Raven v7 samples.
-- PC additive animation wrapper semantics outside the four verified
-  `ske01` facial-delta samples.
-- BF1943 Xbox animation wrapper-range semantics. The variable-length records
-  are structurally decoded and preserved, but their runtime purpose is
+- PC additive animation semantics outside the four verified `ske01`
+  facial-delta samples.
+- Animation wrapper-range semantics on PC and BF1943. The variable-length
+  records are structurally decoded and preserved, but their runtime purpose is
   unknown.
 - Xbox BC2 Granny wrapper, file-info, and curve-layout compatibility with the
   verified BF1943 variant.

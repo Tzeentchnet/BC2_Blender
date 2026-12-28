@@ -46,14 +46,14 @@ Windows Installer database and `expand.exe`. Installed game folders, Xbox 360
 XGD2, and STFS reading are platform-independent.
 
 > **BF1943 status:** The verified extensionless Xbox LIVE package exposes 85
-> FbRB archives and 29,850 assets. All 1,209 MeshData resources parse; 1,505
-> of 1,510 Xenon textures convert. The five format-code-5 textures remain
-> explicit raw-only resources. All five map graphs resolve, all 31
-> GrannyModel records and all 787 GrannyAnimation records decode, and
-> representative maps and an Action pass Blender save/reopen validation. All
+> FbRB archives and 29,850 assets. All 1,209 MeshData resources parse; 1,499
+> of 1,510 Xenon textures convert, and the other 11 remain raw-only.
+> Characters, props, and trees import directly with materials. All five map
+> graphs resolve, all 31 GrannyModel records and all 787 GrannyAnimation
+> records decode, and representative maps and an Action pass Blender save/reopen validation. All
 > seven version-117 Xbox shader databases parse to exact EOF; all-five-map
 > material audits resolve 1,068 keys exactly plus four unique full-partition
-> suffixes, and representative maps retain 91/207 source images after reopen.
+> suffixes, and representative maps retain 90/206 source images after reopen.
 > The Coral Sea carrier's three UV fields and base/AO/palette texture routes
 > are verified from its linked layout, compiled programs, and Japanese/US deck
 > landmarks. Complete Xenos shader arithmetic and general physical UV routing

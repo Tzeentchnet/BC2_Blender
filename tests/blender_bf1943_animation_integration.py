@@ -139,6 +139,7 @@ def main():
             raw,
             resource["platform"],
             Path(resource["path"]).stem,
+            resource["asset_type"],
         )
         skeleton_asset, skeleton = blender_addon._read_referenced_skeleton(
             repository,

@@ -273,8 +273,8 @@ def _validate_bf1943_saved_scene(
                 f"{source_images} source images"
             )
         expected_evidence = {
-            "CORAL_SEA": (71, 91),
-            "IWO_JIMA_S": (263, 207),
+            "CORAL_SEA": (71, 90),
+            "IWO_JIMA_S": (263, 206),
         }.get(expected["level"])
         if expected_evidence is not None:
             observed_evidence = (
@@ -405,6 +405,10 @@ def _validate_bf1943_saved_scene(
                     carrier_material["bc2_texture_bindings"]
                 )
                 for binding in bindings:
+                    # The sky cube map is RGBA16F, which is not decoded on
+                    # Xbox, so an environment binding has no texture node.
+                    if binding["role"] == "ENVIRONMENT":
+                        continue
                     binding_index = int(binding["index"])
                     stem = PurePosixPath(
                         binding["path"]
@@ -666,13 +670,13 @@ PC_LEVELS = {
         "diagnostics": {
             "missing_shader_reference": 1,
             "non_visual_reference": 3,
-            "object_shader_unsupported": 21,
+            "object_shader_unsupported": 20,
             "shader_alpha_unresolved": 5,
-            "shader_uv_route_unavailable": 10,
+            "shader_uv_route_unavailable": 6,
             "shader_uv_transform_unsupported": 158,
         },
         "heightfields": 1,
-        "images": 211,
+        "images": 208,
         "mesh_variants": 174,
         "meshes_with_hidden_parts": 20,
         "meshes_with_stored_normals": 174,
@@ -1057,9 +1061,8 @@ def _validate_saved_scene(root_name, expected):
     if expected["level"] == "MP_001":
         expected_diagnostics = {
             "non_visual_reference": 10,
-            "object_shader_unsupported": 29,
+            "object_shader_unsupported": 26,
             "shader_alpha_unresolved": 8,
-            "shader_uv_route_unavailable": 3,
             "shader_uv_transform_unsupported": 176,
         }
         if dict(diagnostic_counts) != expected_diagnostics:
@@ -1354,11 +1357,11 @@ def _validate_saved_scene(root_name, expected):
 
     reported = {
         4497: {
-            "offsets": (28, 36, 32, 24, 40, 44),
+            "offsets": (36, 44, 40, 32),
             "routes": {
-                "shipsystem_aftfront_oc_rgb": "UV1",
-                "dt_rust_001": "UV5",
-                "dt_dirt_002": "UV5",
+                "shipsystem_aftfront_oc_rgb": "UVMap",
+                "dt_rust_001": "UV1",
+                "dt_dirt_002": "UV1",
             },
         },
         4275: {

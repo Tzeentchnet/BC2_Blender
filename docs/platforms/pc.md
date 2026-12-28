@@ -170,8 +170,11 @@ routing remain unsupported. See
 Observed conventions, not universal guarantees:
 
 - MeshData fields and geometry are little-endian.
-- TerrainHeightfield bounds and resolution are little-endian. Height-sample
-  byte order remains independently detected.
+- TerrainHeightfield bounds, resolution, and height samples are little-endian.
+  The last row and column repeat the next tile's first; see
+  [Tile edges](../formats/terrain-and-dbx.md#tile-edges).
+- MeshData coordinates follow the tangent frame; see
+  [PC texture coordinates](../formats/meshes.md#pc-texture-coordinates).
 - `VisualTerrain` is little-endian and unaligned. See
   [PC VisualTerrain](../formats/terrain-and-dbx.md#pc-visualterrain).
 - Bare `ITexture` headers are commonly 92 bytes and little-endian.

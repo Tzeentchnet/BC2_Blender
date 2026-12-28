@@ -69,6 +69,11 @@ max(1 MiB, declared_payload_size / 1000)
 and expands the effective size to the last active entry. Larger discrepancies
 remain errors. This is a compatibility policy, not proof of padding semantics.
 
+A damaged gzip stream, in the metadata or the payload, is reported as corrupt
+data. **Index All** records that archive as failed and continues with the next
+one. Errors while writing to the cache, such as a full disk, are reported as
+they are.
+
 See [`fbrb.py`](../../bc2_frostbite_importer/core/fbrb.py).
 
 ## Catalog behavior

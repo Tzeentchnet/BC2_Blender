@@ -259,9 +259,9 @@ def main():
                 )
             if json.loads(obj.data["bc2_uv_offsets"]) != [
                 40,
-                16,
                 44,
                 48,
+                52,
             ]:
                 raise AssertionError(
                     f"{obj.name} uses incorrect character UV offsets"
@@ -377,14 +377,14 @@ def main():
                 roles_by_path[node.get("bc2_asset_path", "").casefold()]
                 for node in material.node_tree.nodes
                 if node.type == "TEX_IMAGE"
-                and node.get("bc2_uv_map") == "UV2"
+                and node.get("bc2_uv_map") == "UV1"
                 and node.get("bc2_asset_path", "").casefold()
                 in roles_by_path
             }
             if not expected_roles <= routed_roles:
                 raise AssertionError(
                     f"{surface_name} did not route collapsed-coordinate "
-                    "bindings through UV2"
+                    "bindings through UV1"
                 )
         source_images = {
             node.image.name: node.image
@@ -468,6 +468,7 @@ def main():
                 raw,
                 asset["platform"],
                 Path(asset["path"]).stem,
+                asset["asset_type"],
             )
             imported_armature, action = (
                 blender_addon._import_granny_animation(

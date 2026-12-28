@@ -20,10 +20,12 @@ def _uint24_le(data: bytes) -> int:
 def _data_block_offset(data_offset: int, block: int) -> int:
     if block < 0 or block > 0xFFFFFF:
         raise CorruptDataError(f"STFS block number is out of range: {block}")
+    # A hash table precedes every 0xAA data blocks. The next level's table is
+    # first needed at block 0xAA itself, and the one above that at 0x70E4.
     physical_block = block + (block + 0xAA) // 0xAA
-    if block > 0xAA:
+    if block >= 0xAA:
         physical_block += (block + 0x70E4) // 0x70E4
-        if block > 0x70E4:
+        if block >= 0x70E4:
             physical_block += (block + 0x4AF768) // 0x4AF768
     return data_offset + physical_block * StfsPackage.BLOCK_SIZE
 

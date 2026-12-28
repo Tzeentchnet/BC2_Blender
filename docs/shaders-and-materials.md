@@ -161,11 +161,12 @@ Blender 5.2.2 full-material save/reopen validation produced:
 
 | Scene | Source materials | Source images | Explicit texture failures |
 |---|---:|---:|---:|
-| Coral Sea | 71 | 91 | 1 |
-| Iwo Jima | 263 | 207 | 1 |
+| Coral Sea | 71 | 90 | 2 |
+| Iwo Jima | 263 | 206 | 2 |
 
-The single failure in each scene is a referenced format-code-5
-`XenonTexture`, whose 16-bit channel layout remains unknown. Other decoded
+The two failures in each scene are a format-code-5 texture, whose 16-bit
+channel layout remains unknown, and the RGBA16F sky cube map (code `13`), which
+is only verified on PC. Other decoded
 materials survive save/reopen with binding metadata and file-backed images.
 These results establish source-backed material identity and texture
 selection, not visual parity with the original Xbox renderer.
@@ -693,6 +694,16 @@ The implemented graph for the verified `Nm_General_001` binding:
 9. add Geometry Normal and normalize;
 10. connect the normalized result to Principled BSDF Normal.
 
+The Normal Map node uses the UV layer that samples the normal texture. An
+earlier version left it on the active layer, which gives the wrong light
+direction whenever a mesh samples normals from another layer. On `MP_009CQ`,
+that affected 146 of 170 normal maps. Repeated detail normals such as
+`Nm_General_001` keep the active layer, because their coordinates are scaled in
+the shader.
+
+Color textures are loaded with **Channel Packed** alpha, so a gloss or mask
+channel does not darken the color.
+
 The importer caches one material per shader key plus decoded physical
 declaration and one native DDS image per asset path. Each material stores its
 shader key, selected variant/database source, surface reference, binding
@@ -766,50 +777,41 @@ selects resources such as `Boots_01_LOW`, `AssaultKit_01`, and
 
 ### Verified character UV declaration
 
-The relevant skinned vertex shaders declare four texture-coordinate sources:
+The relevant skinned vertex layouts declare four texture-coordinate sources:
 
-| Pixel input | Mesh byte offset | Blender layer |
+| Vertex input | Mesh byte offset | Blender layer |
 |---|---:|---|
-| `v10.xy` from `v6.xy` | 40 | `UVMap` |
-| `v10.zw` from `v3.xy` | 16 | `UV1` |
-| `v11.xy` from `v6.zw` | 44 | `UV2` |
-| `v11.zw` from `v7.xy` | 48 | `UV3` |
+| `v6.xy` | 40 | `UVMap` |
+| `v6.zw` | 44 | `UV1` |
+| `v7.xy` | 48 | `UV2` |
+| `v7.zw` | 52 | `UV3` |
 
-This is why the generic stride-64 guess at bytes 24/28 was wrong for skinned
-characters: those bytes are tangent-frame inputs. Primary color and normal
-usually use `UVMap`; selected camouflage/detail paths use `UV1` or `UV2`;
-dirt masks use `UV1`/`UV2`; baked occlusion uses `UV3`.
+**Verified** from the traced texture routes of all `US_01` stride-64 materials
+in the `MP_001` database:
 
-#### US_01 collapsed-coordinate correction
+| Texture role | Byte | Layer |
+|---|---:|---|
+| Base color, primary normal, specular, dirt color (15x) | 40 | `UVMap` |
+| Dirt mask, camouflage | 44 | `UV1` |
+| Cloth color and normal on `LegStandard`, MOLLE, pouches | 44 | `UV1` |
+| Cloth color and normal on the other parts | 40 | `UVMap` |
+| Baked occlusion | 48 | `UV2` |
 
-The declaration and DXBC assignments above are preserved as source metadata,
-but the byte-16 field is not a usable 2D UV on the three reported retail
-subsets:
+The offsets are those of a mesh with its normal at byte 24. They move with the
+[tangent frame](formats/meshes.md#pc-texture-coordinates), so other characters
+can use bytes 32 to 44 for the same layers. Exceptions the importer does not
+follow: the eyeball and some face materials read occlusion from the first
+field.
 
-- `LegStandard`: all 929 vertices satisfy `u == v`;
-- MOLLE: all 1,603 vertices satisfy `u == v`;
-- pouches: all 1,361 vertices satisfy `u == v`.
+Earlier versions treated byte 16 as the second coordinate. It is one 8-byte
+field of unknown meaning that no traced route reads. On `LegStandard`, MOLLE,
+and pouches its first two values are equal on every vertex, which produced
+zigzag bands where detail and camouflage were routed through it.
 
-Every triangle therefore has zero area in that coordinate pair. Routing
-cloth detail and camouflage through it produced the visible zigzag bands in
-Blender. The importer now uses the nondegenerate byte-44 `UV2` layer for:
+Declared coordinates are decoded even when a channel is constant, as on the
+head's eyelash subset.
 
-- LegStandard camouflage, cloth color/detail normal, and dirt mask;
-- MOLLE cloth color/detail normal and dirt mask;
-- pouches cloth color/detail normal and dirt mask.
-
-The original byte-16 values remain available in `UV1` for source inspection.
-This is an explicit Blender compatibility correction rather than a claim that
-the still-unknown runtime interpretation of the auxiliary field has been
-fully decoded.
-
-Declared coordinates are decoded even when a channel is constant. The linked
-head's eyelash subset verifies this distinction: zero span is valid for an
-explicit stride-64 channel and must not trigger the generic heuristic's
-"nonvarying UV" rejection.
-
-This correction also illustrates a general interoperability boundary:
-declaration semantics must keep coordinate and tangent-frame fields separate,
+Declaration semantics must keep coordinate and tangent-frame fields separate,
 and each recognized UV channel should receive a DCC V conversion exactly once.
 A standard material assembled only from `_d`, `_s`, and `_n` filenames cannot
 reproduce BC2's layered shader graph.
@@ -838,7 +840,7 @@ Representative color permutations also establish:
 
 - dirt color is commonly sampled at 15x UV and multiplied by `2.5`;
 - a separate source dirt map selects between dirt and the clean material;
-- baked occlusion is sampled through the fourth UV channel and multiplies the
+- baked occlusion is sampled through the third UV channel and multiplies the
   final color;
 - `ArmStandard` camouflage repeats `(2, 3)`;
 - `LegStandard` camouflage repeats `(2, 4)`;
@@ -1375,7 +1377,7 @@ reproduction. Class-to-texture matching and the 16 m detail repeat are
 **heuristic**. The terrain DBX separately defines full, group, and spline
 decals with material references, tiled source mask bounds, pixels-per-meter
 values, and Road spline links. Runtime `VisualTerrain` records and a
-2048 x 1024 format-code-3 `MaskTileAtlas` compile those authoring records, but
+2048 x 1024 BC4 (format code `3`) `MaskTileAtlas` compile those authoring records, but
 this fallback does not use them. These terrain decals are also separate from the
 mesh-material `Decal_Atlas_001` binding discussed above. None of this preview
 selection is an exporter-safe terrain-material specification.
