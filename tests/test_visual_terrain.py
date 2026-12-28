@@ -184,7 +184,10 @@ class VisualTerrainTests(unittest.TestCase):
 
 
 def rdef(textures: dict[str, int], constants: dict[str, tuple[int, int]]):
-    """Resource definitions with named textures and one constant buffer."""
+    """Resource definitions with named textures and one constant buffer.
+
+    Textures whose name ends in "Cube" are cube maps.
+    """
     names = bytearray()
     bindings = [(name, 2, register) for name, register in textures.items()]
     if constants:
@@ -198,8 +201,11 @@ def rdef(textures: dict[str, int], constants: dict[str, tuple[int, int]]):
 
     body = bytearray()
     for name, kind, register in bindings:
+        dimension = 9 if name.endswith("Cube") else 4
         body.extend(
-            struct.pack("<8I", name_offset(name), kind, 5, 4, 0, register, 1, 0)
+            struct.pack(
+                "<8I", name_offset(name), kind, 5, dimension, 0, register, 1, 0
+            )
         )
     buffer_offset = 28 + len(body)
     body.extend(
@@ -272,6 +278,7 @@ def program(instructions, *, inputs, outputs=(), resources=None) -> bytes:
 
 ADD, AND, DP3, ELSE, ENDIF, IF = 0, 1, 16, 18, 21, 31
 ITOF, LT, MAD, MOV, MUL, RET, SAMPLE = 43, 49, 50, 54, 56, 62, 69
+EXP, LOG, MAX, RSQ = 25, 47, 52, 68
 IF_NONZERO = IF | 1 << 18
 IEQ, SWAPC = 32, 142
 DISCARD_NONZERO = 13 | 1 << 18
@@ -444,26 +451,32 @@ class ObjectShaderTests(unittest.TestCase):
             ShaderVertexField(1032, 8, 8, 1, (0, 1, 2, 3)),
             ShaderVertexField(6, 24, 4, 2, (0, 1)),
             ShaderVertexField(6, 28, 4, 2, (2, 3)),
-            ShaderVertexField(4, 32, 16, 3, (0, 1, 2, 3)),
+            ShaderVertexField(1, 32, 4, 3, (0,)),
+            ShaderVertexField(8, 36, 8, 4, (0, 1, 2, 3)),
+            ShaderVertexField(4, 44, 16, 5, (0, 1, 2, 3)),
         ),
     )
     VERTEX = program(
         [
             *(op(MOV, output(index + 1, 0xF), source(index))
-              for index in range(4)),
+              for index in range(6)),
             op(RET),
         ],
-        inputs=((0, 0), (1, 1), (2, 2), (3, 3)),
-        outputs=((0, 1), (1, 2), (2, 3), (3, 4)),
+        inputs=tuple((index, index) for index in range(6)),
+        outputs=tuple((index, index + 1) for index in range(6)),
     )
 
     def pixel(self, *instructions):
         return program(
             [*instructions, op(RET)],
-            inputs=((0, 1), (1, 2), (2, 3), (3, 4)),
+            inputs=tuple((index, index + 1) for index in range(6)),
             resources=rdef(
-                {"texture_A": 1, "texture_B": 2},
-                {"outdoorLightTopColor": (0, 1), "cameraPos": (1, 1)},
+                {"texture_A": 1, "texture_B": 2, "texture_Cube": 3},
+                {
+                    "outdoorLightTopColor": (0, 1),
+                    "cameraPos": (1, 1),
+                    "outdoorLightDir": (2, 1),
+                },
             ),
         )
 
@@ -524,6 +537,77 @@ class ObjectShaderTests(unittest.TestCase):
             f"texture(2, 0, {uv}), texture(1, 0, {uv}))",
         )
 
+    def test_reads_vertex_values(self):
+        pixel = self.pixel(
+            sample(temp(1, 0xF), source(3), 1),
+            op(MUL, temp(1, 0x7), temp(1), source(5, (0, 1, 3, 3))),
+            op(MUL, output(0, 0x7), temp(1), source(6, (3,) * 4)),
+        )
+        self.assertEqual(
+            self.color(pixel),
+            [
+                f"mul(mul(texture(1, {channel}, mesh_uv(24, 0), "
+                f"mesh_uv(24, 1)), mesh_value(36, 8, {lane})), "
+                "mesh_value(44, 4, 3))"
+                for channel, lane in ((0, 0), (1, 1), (2, 3))
+            ],
+        )
+
+    def test_leaves_out_highlights_and_reflections(self):
+        def highlight(direction):
+            # max(dot(normal, direction), 0) ** 8, only on the lit side.
+            return (
+                op(DP3, temp(3, 0x1), source(2), direction),
+                op(MAX, temp(3, 0x1), temp(3), _dxbc_immediate(0.0)),
+                op(LOG, temp(3, 0x1), temp(3)),
+                op(MUL, temp(3, 0x1), temp(3), _dxbc_immediate(8.0)),
+                op(EXP, temp(3, 0x1), temp(3)),
+                op(DP3, temp(4, 0x1), source(2), buffer(2)),
+                op(LT, temp(4, 0x1), _dxbc_immediate(0.0), temp(4)),
+                op(AND, temp(3, 0x1), temp(4), temp(3)),
+            )
+
+        add = (
+            sample(temp(5, 0xF), source(3), 1),
+            op(MAD, output(0, 0x7), temp(3, swizzle=(0,) * 4),
+               temp(5, swizzle=(3,) * 4), temp(5)),
+        )
+        half_vector = (
+            op(ADD, temp(2, 0x7), source(1, modifier=1), buffer(1)),
+            op(ADD, temp(2, 0x7), temp(2), buffer(2)),
+            op(DP3, temp(2, 0x8), temp(2), temp(2)),
+            op(RSQ, temp(2, 0x8), temp(2, swizzle=(3,) * 4)),
+            op(MUL, temp(2, 0x7), temp(2), temp(2, swizzle=(3,) * 4)),
+        )
+        reflection = (
+            sample(temp(3, 0x7), source(2), 3),
+            sample(temp(5, 0xF), source(3), 1),
+            op(MAD, output(0, 0x7), temp(3), temp(5, swizzle=(3,) * 4),
+               temp(5)),
+        )
+        plain = [
+            f"texture(1, {channel}, mesh_uv(24, 0), mesh_uv(24, 1))"
+            for channel in range(3)
+        ]
+        for name, instructions in (
+            ("sun", (*highlight(buffer(2)), *add)),
+            ("half vector", (*half_vector, *highlight(temp(2)), *add)),
+            ("cube map", reflection),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.color(self.pixel(*instructions)), plain)
+
+    def test_rejects_a_layer_chosen_by_the_sun(self):
+        pixel = self.pixel(
+            sample(temp(1, 0x7), source(3), 1),
+            sample(temp(2, 0x7), source(3), 2),
+            op(LT, temp(3, 0x1), _dxbc_immediate(0.5), buffer(2)),
+            op(SWAPC, output(0, 0x7), temp(5, 0x7),
+               temp(3, swizzle=(0,) * 4), temp(1), temp(2)),
+        )
+        with self.assertRaisesRegex(CorruptDataError, "sun direction"):
+            self.color(pixel)
+
     def test_places_shown_parts_with_identity_bones(self):
         vertex = program(
             [
@@ -532,12 +616,12 @@ class ObjectShaderTests(unittest.TestCase):
                 *(op(DP3, output(1, 1 << row), source(0), buffer(row))
                   for row in range(3)),
                 *(op(MOV, output(index + 1, 0xF), source(index))
-                  for index in range(1, 4)),
+                  for index in range(1, 6)),
                 op(ENDIF),
                 op(RET),
             ],
-            inputs=((0, 0), (1, 1), (2, 2), (3, 3)),
-            outputs=((0, 1), (1, 2), (2, 3), (3, 4)),
+            inputs=tuple((index, index) for index in range(6)),
+            outputs=tuple((index, index + 1) for index in range(6)),
             resources=rdef({}, {"boneVectors": (0, 3), "boneMatrices": (3, 1)}),
         )
         surface = object_surface(

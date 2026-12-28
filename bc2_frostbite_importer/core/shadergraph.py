@@ -4,8 +4,8 @@
 
 How terrain layers, terrain decals, object textures, and the sky blend exists
 only in the PC DXBC programs. Except for the sky, lighting, shadows, and
-runtime masks are replaced with neutral constants, so what is left is the
-unlit surface color.
+runtime masks are replaced with neutral constants, and reflections and
+highlights are taken out, so what is left is the unlit surface color.
 """
 
 from __future__ import annotations
@@ -46,6 +46,8 @@ _SHADOW_OPCODES = {
     _GATHER4_C,
     _GATHER4_PO_C,
 }
+# Resource dimensions of cube maps and cube map arrays.
+_CUBE_DIMENSIONS = (9, 10)
 _OPERAND_CONSTANT_BUFFER = 8
 _OPERAND_NULL = 13
 
@@ -290,12 +292,16 @@ def _run(
     constants, and ``sample_value(name, register, component, u, v)`` texture
     reads. Shadow lookups count as fully lit, and faces as seen from the
     front. A constant read through a vertex index reports its fixed part.
+    Cube maps are reflections, which count as lighting, so they read as black.
     Discarded pixels keep their color, because opacity is handled apart.
     """
     variables = _variables(data)
-    names = {
-        binding.index: binding.name
-        for binding in dxbc.shader_resources(data)
+    resources = dxbc.shader_resources(data)
+    names = {binding.index: binding.name for binding in resources}
+    cube_maps = {
+        binding.index
+        for binding in resources
+        if binding.dimension in _CUBE_DIMENSIONS
     }
     semantics = {
         parameter.register: parameter.semantic_index
@@ -526,6 +532,9 @@ def _run(
             values = dict.fromkeys(components, graph.one)
         elif opcode in _TEXTURE_OPCODES:
             coordinate, resource = sources[:2]
+            if resource.register in cube_maps:
+                write(target, dict.fromkeys(components, graph.zero), False)
+                continue
             u, v = read(coordinate, 0), read(coordinate, 1)
             values = {
                 c: sample_value(
@@ -576,6 +585,8 @@ class ShaderSurface:
     ``uv(component)`` is the decal texture coordinate.
     ``mesh_uv(offset, component)`` is the object texture coordinate stored at
     that byte of the vertex.
+    ``mesh_value(offset, code, component)`` is a four-value field stored at
+    that byte of an object vertex; the code is that of ``ShaderVertexField``.
     ``vertex(component)`` is the decal vertex value; component 3 is opacity.
     ``direction(axis)`` is the view direction of a sky.
     """
@@ -610,6 +621,60 @@ def is_lit_program(pixel_shader: bytes) -> bool:
 def is_lit_object_program(vertex_shader: bytes, pixel_shader: bytes) -> bool:
     """Like ``is_lit_program``, but simple objects are lit per vertex."""
     return is_lit_program(pixel_shader) or is_lit_program(vertex_shader)
+
+
+def _without_highlights(
+    graph: ExpressionGraph, channels
+) -> list[Expression]:
+    """Take out everything that depends on the direction of the sun.
+
+    A highlight is a power of the angle between the sun and the reflected
+    view, times a mask, and is added to the color. Light falling on a surface
+    needs no care here: the light colors are neutral constants already.
+
+    Sums keep the terms without the sun, and products with it vanish. Setting
+    the direction itself to zero is not enough, because the half vector
+    between sun and viewer would then still point to the viewer.
+    """
+    depends: dict[Expression, bool] = {}
+    known: dict[Expression, Expression] = {}
+    rebuild = {
+        "add": graph.add,
+        "mul": graph.mul,
+        "min": graph.minimum,
+        "max": graph.maximum,
+    }
+
+    def lit(expression: Expression) -> bool:
+        result = depends.get(expression)
+        if result is None:
+            result = depends[expression] = expression.op == "light" or any(
+                lit(argument)
+                for argument in expression.args
+                if isinstance(argument, Expression)
+            )
+        return result
+
+    def strip(expression: Expression) -> Expression:
+        if not lit(expression):
+            return expression
+        result = known.get(expression)
+        if result is None:
+            result = known[expression] = strip_lit(expression)
+        return result
+
+    def strip_lit(expression: Expression) -> Expression:
+        if expression.op in rebuild:
+            return rebuild[expression.op](*map(strip, expression.args))
+        if expression.op == "select":
+            condition, *branches = expression.args
+            a, b = map(strip, branches)
+            if a is not b and lit(condition):
+                return graph.node("unknown", "sun direction")
+            return graph.select(condition, a, b)
+        return graph.zero
+
+    return [strip(channel) for channel in channels]
 
 
 def _reject_unknown(channels):
@@ -692,6 +757,8 @@ def _surface(
             return graph.zero
         if name == "cameraPos":
             return graph.node("camera", component)
+        if name == "outdoorLightDir":
+            return graph.node("light", component)
         if name == "constants":
             return pixel_constant(element, component)
         return graph.node("unknown", name, element, component)
@@ -716,9 +783,10 @@ def _surface(
     result = _run(
         graph, pixel_shader, interpolated, constant_value, sample_value
     )
-    channels = [
-        result.get((0, component), graph.zero) for component in range(4)
-    ]
+    channels = _without_highlights(
+        graph,
+        [result.get((0, component), graph.zero) for component in range(4)],
+    )
     _reject_unknown(channels)
     return ShaderSurface(tuple(channels[:3]), channels[3], graph)
 
@@ -805,6 +873,9 @@ _USAGE_TANGENT = 5
 _USAGE_BINORMAL = 6
 _USAGE_BINORMAL_SIGN = 7
 _ENVIRONMENT_MAP = "texture_outdoorLightReflectionEnvmap"
+# Field codes without a usage that hold four float or half values: vertex
+# colors, layer weights, and the like, as the shader happens to use them.
+VERTEX_VALUE_CODES = (4, 8)
 # Two unrelated (normal, tangent, binormal) sets to look at an object along.
 _OBJECT_FRAMES = (
     ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
@@ -888,6 +959,10 @@ def _object_channels(
         if field is not None:
             if field.is_uv:
                 return graph.node("mesh_uv", field.offset, lane)
+            if field.code in VERTEX_VALUE_CODES and field.stream == 0:
+                return graph.node(
+                    "mesh_value", field.offset, field.code, lane
+                )
             if field.code >> 8 in vectors:
                 return vectors[field.code >> 8][lane]
         return graph.node("unknown", "field", semantic, component)
@@ -899,6 +974,8 @@ def _object_channels(
             return graph.zero
         if name == "cameraPos" and component < 3:
             return graph.add(position[component], normal[component])
+        if name == "outdoorLightDir":
+            return graph.node("light", component)
         return graph.node("unknown", name, element, component)
 
     def vertex_constant(name: str, element: int, component: int):
@@ -945,7 +1022,10 @@ def _object_channels(
         graph, pixel_shader, interpolated, constant_value, pixel_sample
     )
     return tuple(
-        result.get((0, component), graph.zero) for component in range(4)
+        _without_highlights(
+            graph,
+            [result.get((0, component), graph.zero) for component in range(4)],
+        )
     )
 
 

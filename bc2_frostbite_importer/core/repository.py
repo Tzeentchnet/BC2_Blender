@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Callable
 
-from .catalog import AssetCatalog
+from .catalog import AssetCatalog, delete_catalog
 from .errors import (
     BC2Error,
     CorruptDataError,
@@ -42,6 +42,7 @@ class AssetRepository:
         *,
         source_progress: ProgressCallback | None = None,
         cancelled: CancelCallback | None = None,
+        rebuild_catalog: bool = False,
     ):
         self.image_path = str(Path(image_path).resolve())
         self.cache_root = Path(cache_root).resolve()
@@ -64,7 +65,10 @@ class AssetRepository:
             progress=source_progress,
             cancelled=cancelled,
         )
-        self.catalog = AssetCatalog(self.source_cache / "catalog.sqlite3")
+        catalog_path = self.source_cache / "catalog.sqlite3"
+        if rebuild_catalog:
+            delete_catalog(catalog_path)
+        self.catalog = AssetCatalog(catalog_path)
         self._archive_info_cache = {}
         self._payload_path_cache = {}
         self._shader_database_cache: dict[
@@ -102,10 +106,12 @@ class AssetRepository:
         self._archive_info_cache.clear()
         self._payload_path_cache.clear()
         self._shader_database_cache.clear()
-        self.catalog.reset(self.image_path, self.kind, self.fingerprint)
+        self.catalog.reset(self.image_path, self.kind)
         archive_ids: list[int] = []
         for archive in archives:
             archive_ids.append(self.catalog.upsert_archive(archive))
+        # Only a complete archive list counts as scanned.
+        self.catalog.set_source_fingerprint(self.fingerprint)
         if not self.indexes_archives_during_scan:
             if progress:
                 progress(len(archives), len(archives), "PC archive catalog ready")
@@ -371,12 +377,14 @@ class AssetRepository:
             destination.name + f".{os.getpid()}.partial"
         )
         stream.seek(info.payload_offset)
+        payload = GzipPayloadReader(stream)
         try:
             with open(temporary, "wb") as target:
-                copy_exact(
-                    GzipPayloadReader(stream), target, info.payload_size
-                )
+                copy_exact(payload, target, info.payload_size)
+            payload.verify_end()
             os.replace(temporary, destination)
+        except CorruptDataError as exc:
+            raise CorruptDataError(f"{archive_path}: {exc}") from exc
         finally:
             if temporary.exists():
                 temporary.unlink()

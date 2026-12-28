@@ -20,7 +20,7 @@ design constraints, and cross-version evidence boundaries.
 - **Battlefield 1943 Xbox LIVE package / STFS**: pure-Python, read-only LIVE/PIRS STFS reader. A direct extensionless XBLA package is indexed without extracting its files first.
 - **PC retail ISO**: ISO9660 reader plus Windows Installer metadata and Microsoft LZX cabinet extraction. A background scan catalogs archive names and discovers map folders without unpacking the entire DVD; selected archives are indexed on demand.
 
-- **Installed PC game folder**: reads the `.fbrb` archives in place, including patched archives in `Package`. It works on any operating system. It was tested with a folder built from the disc's archives, not with a real installed or patched copy.
+- **Installed PC game folder**: reads the `.fbrb` archives in place, including patched and Vietnam archives in `Package`. It works on any operating system, but was only tested on Windows, with one patched copy.
 
 Each ISO or package may instead be selected as a ZIP containing exactly one
 identifiable ISO or STFS package. The add-on materializes that member once
@@ -57,10 +57,12 @@ For a source checkout, install the repository root as an extension or add `bc2_f
    Blender remains interactive, progress appears in the status area, and
    **Cancel After Current Archive** stops ZIP preparation between copy chunks
    or archive indexing at the next safe archive boundary. Xbox assets are
-   indexed during that scan.
+   indexed during that scan. The scan continues when you close its window or
+   open another file.
 3. The default PC scan reads installer metadata only. It populates the archive
    list and an editable map picker from
-   folders containing both `level-00.fbrb` and `terrain-00.fbrb`; it does not
+   folders containing both `level-00.fbrb` and `terrain-00.fbrb`, except shared
+   ones such as `mp2_common`; it does not
    extract every cabinet member or build a bundled game-data manifest.
    **Index All (Slow)** remains an explicit action in the archive panel.
 4. To browse objects associated with a PC map, choose a discovered
@@ -79,6 +81,7 @@ For a source checkout, install the repository root as an extension or add `bc2_f
    and texture bindings.
 5. For any other PC bundle, select it in **PC Frostbite Archives** and click
    **Index Selected Archive**. This operation also runs in the background.
+   The list shows every archive of the source.
 6. For individual assets, combine the **Content group** filter
    (Characters, Vehicles, Weapons, Buildings, Props, Vegetation, Levels &
    Terrain, Effects, UI & Movies, Audio, or Other) with the resource-type
@@ -102,7 +105,8 @@ For a source checkout, install the repository root as an extension or add `bc2_f
    Rows use a compact type icon so more of the asset name remains visible.
    Enable **Sizes** beside the search field only when file sizes are needed.
 7. Select an asset and click **Import Selected**, or use **Extract Raw**.
-   **Import Selected** can be undone in one step.
+   **Import Selected** and **Import Map** can be undone in one step. An import
+   that fails removes everything it had created.
 
 The map picker is derived locally from archive names and remains editable. It
 does not by itself prove that every discovered level is supported. On the
@@ -112,7 +116,10 @@ for `MP_001`, `MP_005`, `MP_007`, and `SP_04`. On the verified BF1943 Xbox LIVE 
 five discovered graphs resolve and two representative scenes pass
 save/reopen. Xbox BC2 maps are not enabled. The manual **Scan Source** action
 reapplies the lightweight catalog scan while preserving a valid source catalog
-and its previously indexed assets instead of resetting them.
+and its previously indexed assets instead of resetting them. **Rebuild
+Catalog** discards that catalog and scans the source again. Use it when Blender
+reports a damaged catalog. Archives you had indexed must then be indexed again,
+but files already extracted to the cache are reused.
 
 ### Preferences and session settings
 
@@ -126,9 +133,14 @@ Add-on Preferences store machine-wide configuration:
   linked-vehicle, and related-animation options;
 - whether detailed JSON diagnostics Text datablocks are created.
 
+Choosing a source marks the preferences as changed, so Blender saves it on exit
+if **Auto-Save Preferences** is on, the default. Otherwise save the preferences
+yourself. After a restart, click **Scan** to load the last source again.
+
 The source path is not stored in new `.blend` scene settings. The
 **Frostbite** sidebar keeps filters, selections, map input, status, and current
-import-option overrides only for the Blender session. Use **Reset to Preference
+import-option overrides for the Blender session. They stay when you open another
+file, and settings stored in that file are ignored. Use **Reset to Preference
 Defaults** in **Import Settings** to discard those overrides. The File > Import
 asset browser displays the same settings instead of bypassing them.
 
@@ -221,6 +233,16 @@ therefore retains the character-specific neutral face instead of distorting it.
 The `bc2_additive` metadata records the source encoding, while
 `bc2_additive_baked` and `bc2_baked_base_asset_path` record the standalone
 bake.
+
+Imported clips never change your scene's frame rate or frame range, unless
+**Match scene to imported clip** is on. Clips play at their own speed at any
+scene frame rate, so keys can fall between frames. Turn the option on to set the
+scene to the clip that is shown after the import.
+
+A clip imported onto an armature already in the scene uses the scale and axes of
+that armature, not the current settings. If you edited its rest pose, the import
+stops with a message. When several clips are imported together, only the last one
+is shown; the others are stored as Actions.
 
 Only indexed assets are searchable; Blender reports a warning when unindexed
 archives mean discovery may be incomplete. Direct soldier reverse lookup is
@@ -334,9 +356,9 @@ each texture slot. For most PC objects, Base Color is rebuilt from the game's ow
 pixel shader; `bc2_color_model` then reads `decoded pixel shader`. Otherwise the
 importer uses the parameter names together with source texture
 families to construct primary-color, layered detail/OcRGB, occlusion, cutout,
-and normal graphs. The shader-validated `Nm_General_001` detail normal uses the
-game's alpha/green DXT5nm decode, 8x UV repeat, and
-`base + 0.4 * detail` combine. Graphs that still approximate unimplemented
+and normal graphs. The MedKit and AmmoBox repeat their detail normal eight times
+and add it at 0.4 strength, as their shader does. Other DXT5 normals use the
+same alpha/green decode at full strength. Graphs that still approximate unimplemented
 shader arithmetic are labeled in material custom properties.
 
 The common retail PC stride-48 static declaration retains object, repeating,
@@ -397,14 +419,29 @@ their authored base terrain family. Evidence-backed semantic matching covers
 fallbacks rather than receiving arbitrary textures. Neither method is an
 exporter specification.
 
+A map import skips what it cannot read and finishes with the rest: a damaged
+mesh, terrain tile, or material does not stop it. The closing message counts the
+objects left out, and the diagnostics name each one:
+
+| Code | Left out |
+|---|---|
+| `reference_unresolved`, `mesh_unresolved`, `mesh_unsupported` | An object or its mesh |
+| `placement_group_unsupported` | A whole group of placed objects |
+| `material_unsupported`, `shader_database_unsupported` | Source materials; the mesh keeps a plain one |
+| `terrain_unresolved`, `heightfield_unsupported`, `water_unsupported` | Terrain tiles or water |
+| `terrain_material_unsupported`, `terrain_material_map_unsupported`, `terrain_layers_unsupported`, `terrain_masks_unsupported`, `terrain_decals_unsupported` | Terrain textures or decals |
+
+The import fails only when nothing could be created or the level file itself
+cannot be read.
+
 The validated `MP_001` scene reopens with 5,380 placements, 211 linked mesh
 datablocks, 13 terrain tiles, one water mesh, 418 exact shader-key matches, 417
-connected Base Color graphs, and 209 available file-backed images.
+connected Base Color graphs, and 208 available file-backed images.
 Terrain and water remain in the heightfield's already-world-space frame; a
 ground-contact check measures a -0.02-unit median forest-origin offset. All 485
 visible subset slots resolve by source naming. The diagnostics Text preserves
 the ten distinct nonvisual-reference descriptions from 24 raw placements, 176
-dynamic UV transforms, 26 object shaders without a decoded color, and eight
+dynamic UV transforms, 19 object shaders without a decoded color, and eight
 unresolved opacities.
 
 BF1943 level discovery finds `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`,
@@ -442,15 +479,15 @@ file-backed source images. The body retains its verified 10,513 vertices,
 maps source UVs at byte offsets 40, 44, 48, and 52 to Blender `UVMap`, `UV1`,
 `UV2`, and `UV3`. Color and normals use `UVMap`, dirt masks and camouflage
 `UV1`, and occlusion `UV2`. Representative retail DX11 permutations establish
-red/green primary normals,
-alpha/green repeated cloth-detail normals, 15x dirt sampling, camouflage and
+red/green normals in DXT1 textures, alpha/green normals in DXT5 textures, 15x dirt sampling, camouflage and
 cloth modulation, source dirt masks, and baked occlusion. The Blender graph
 reproduces those high-level relationships while labeling the remaining
 lighting/specular and per-surface blend differences as approximations.
 
 In files made with version 0.9.0 or older, `UV1` on these characters holds a
 field that is not a UV, and the real layers start at `UV2`. Import the
-character again if you rely on layer names.
+character again if you rely on layer names. Characters whose main normal map is
+a DXT5 texture also had wrong shading in those versions.
 
 The validated AH60 vehicle assembly creates 36 ordered source-part
 collections and 66 surface fragments totaling 27,388 triangles. Its 34
@@ -519,7 +556,8 @@ preparation requires the member's complete uncompressed size and reports
 byte progress; cancellation takes effect between 4 MiB copy chunks and
 removes the partial temporary file. **Index All (Slow)** may stage substantial
 data while all PC archives are inspected. Archive indexing runs in a
-background worker so Blender UI events continue to be processed. Cancellation
+background worker so Blender UI events continue to be processed. A damaged archive is
+reported and skipped, also when only its checksum is wrong. Cancellation
 takes effect between archives; an active `expand.exe` cabinet extraction is
 allowed to finish before the worker stops.
 Cached cabinets may be deleted when Blender is closed; the add-on recreates
@@ -573,7 +611,9 @@ scoped derivatives and may likewise be deleted when Blender is closed.
   without lighting, reflections, or highlights. Glass, some foliage and bark,
   and burning wrecks do not decode and keep an approximate color. They are
   listed in the diagnostics as `object_shader_unsupported`. Decoded colors have
-  not been compared with in-game images.
+  not been compared with in-game images. Some colors, including most on Vietnam
+  maps, depend on values stored with the vertices. These are imported as
+  `BC2 Vertex Value` attributes; removing them from a mesh changes its color.
 - Characters, the vehicle surfaces with verified graphs, and all Xbox 360 and
   BF1943 materials do not use decoded colors. Their general shader constants,
   exact UV sources, swizzles, and blend arithmetic are not decoded.

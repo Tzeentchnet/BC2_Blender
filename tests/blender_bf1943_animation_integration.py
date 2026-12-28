@@ -38,7 +38,9 @@ def _arguments():
 
 
 def _settings():
-    return SimpleNamespace(axis_conversion=True, unit_scale=1.0)
+    return SimpleNamespace(
+        axis_conversion=True, unit_scale=1.0, match_scene_to_animation=True
+    )
 
 
 def _matrix_error(first, second):

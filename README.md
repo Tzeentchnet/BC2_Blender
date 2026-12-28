@@ -37,8 +37,8 @@ before planning a large import.
   - a **PC retail ISO**, **Xbox 360 XGD2 ISO**, or BF1943 **Xbox LIVE STFS
     package**, either directly or as the only identifiable source member in a
     ZIP
-  - an **installed PC game folder** (not yet tested with a real installed or
-    patched copy)
+  - an **installed PC game folder**, including the Vietnam expansion (tested with
+    one patched copy)
 - Free disk space for the reusable asset cache
 
 PC retail ISO extraction currently requires Windows because it uses the disc's
@@ -124,6 +124,10 @@ options, material modes, and character or vehicle assembly behavior are in the
   and some foliage keep an approximate color.
 - Static map import does not recreate game logic, collision,
   audio, local lights, fog, weather changes, or every shader effect.
+- A map import skips damaged or unsupported parts and lists them. A failed import
+  leaves nothing behind.
+- If Blender reports a damaged catalog, use **Rebuild Catalog** in the **Source**
+  panel.
 - Export and archive rebuilding are not implemented.
 
 Read the [complete limitations](docs/user-guide.md#current-limitations) and

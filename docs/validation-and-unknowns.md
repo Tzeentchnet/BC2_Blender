@@ -6,14 +6,18 @@ The whole document was last audited on 2026-11-02 against the implementation,
 the complete test inventory, and the named integration-runner assertions. PC
 sections added or changed since then were checked with the work they describe.
 
-- On 2026-12-21, `python -m compileall -q bc2_frostbite_importer`, all 132
+- On 2026-12-27, `python -m compileall -q bc2_frostbite_importer`, all 154
   dependency-free tests, and the Blender 5.2.2 factory-startup smoke test
-  passed. The PC `MP_001`, AH60, and MI28 retail integrations were rerun and
-  passed.
-- The BF1943 package-wide mesh/UV audit, seven-database/five-map shader audit,
-  direct Japanese-infantry/Corsair imports, Coral Sea full-material
-  integration, and sampled-animation integration were last run for the
-  2026-11-02 audit. They have not been repeated with later importer changes.
+  passed. All ten optional PC and BF1943 asset runners passed too: character,
+  Japanese infantry, Scout, Raven, prop, AH60, MI28, vehicle family, tracked
+  vehicles, and the BF1943 Action.
+- On the same day, the map runner passed for `MP_001`, `MP_005`, `MP_007`, and
+  `SP_04` from the disc, `MP_001`, `MP_009CQ`, and `NAM_MP_002CQ` from an
+  installed copy, and BF1943 `CORAL_SEA` and `WAKE_ISLAND_S`. The BF1943
+  seven-database/five-map shader audit also passed.
+- The BF1943 package-wide mesh/UV audit and the direct Japanese-infantry and
+  Corsair imports were last run for the 2026-11-02 audit. They have not been
+  repeated with later importer changes.
 - Other optional retail integrations below remain recorded evidence from
   their named runs, not results inferred from the unit suite.
 
@@ -260,7 +264,7 @@ reopen against the counts recorded in `tests/blender_map_integration.py`:
 | Map | Placements | Mesh variants | Triangles | Heightfields | Images |
 |---|---:|---:|---:|---:|---:|
 | `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 208 |
-| `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 206 |
+| `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 207 |
 | `SP_04` (snow, single-player) | 4,547 | 223 | 202,716 | 37 | 212 |
 
 Triangles count each mesh variant once. All mesh variants have custom normals
@@ -275,29 +279,36 @@ that the game blends in its pixel shader. The importer now decodes those shaders
 
 ### PC object shader colors
 
-**Verified (PC retail):** decoding every material in the 33 map databases gave:
+**Verified (PC retail):** decoding the materials used by the 33 disc levels and by
+the 20 Vietnam levels gave these counts. They were read from an installed and
+patched copy:
 
-| Result | Materials |
-|---|---:|
-| Color decoded | 14,836 |
-| Rejected: reads a vertex field that is not decoded | 432 |
-| Rejected: no texture in the color | 238 |
-| Rejected: reads a runtime constant | 223 |
-| No lit program | 531 |
-| **Total** | **16,260** |
+| Result | 33 levels | Vietnam |
+|---|---:|---:|
+| Color decoded | 15,115 | 3,867 |
+| Rejected: reads an unknown constant | 386 | 56 |
+| Rejected: no texture in the color | 252 | 72 |
+| No lit program | 535 | 308 |
+| **Total** | **16,288** | **4,303** |
+
+Of the decoded colors, 264 and 2,356 read a
+[vertex value](shaders-and-materials.md#pc-vertex-values). Without vertex values and
+the removal of highlights, only 741 Vietnam materials (17 percent) decode, and
+14,855 of the others.
 
 This counts materials that decode, not colors checked against the game. In
-Blender, import, save, and reopen pass on four maps. "Not decoded" counts the
+Blender, import, save, and reopen pass on these maps. "Not decoded" counts the
 `object_shader_unsupported` diagnostics:
 
 | Map | Decoded color materials | Not decoded |
 |---|---:|---:|
-| `MP_001` | 388 | 26 |
-| `MP_005` | 307 | 20 |
-| `MP_007` | 357 | 23 |
-| `SP_04` | 411 | 19 |
+| `MP_001` | 395 | 19 |
+| `MP_005` | 310 | 17 |
+| `MP_007` | 362 | 18 |
+| `SP_04` | 413 | 17 |
+| `NAM_MP_002CQ` | 167 | 14 |
 
-Renders of the four maps before and after show the green rocks, lilac fences,
+Renders of the first four maps before and after this decoding was added show the green rocks, lilac fences,
 and yellow panels gone. They were **not** compared with in-game images. The
 distant `Vista_Fire` card on `MP_001` is still opaque, now white instead of
 green, because its opacity is not resolved.
@@ -326,7 +337,7 @@ transform counts, asset counts, and serialized enumeration order agree.
 The level DX11 database parser recovered 8,222 unique material keys from a
 26,905,158-byte resource with no trailing bytes.
 
-The Blender 5.2.2 integration scene was saved and reopened on 2026-12-21 with:
+The Blender 5.2.2 integration scene was saved and reopened on 2026-12-27 with:
 
 | Measurement | Result |
 |---|---:|
@@ -334,7 +345,7 @@ The Blender 5.2.2 integration scene was saved and reopened on 2026-12-21 with:
 | Linked mesh datablocks | 211 |
 | Resolved shader database keys | 418 exact matches |
 | Connected Base Color graphs | 417 |
-| Native file-backed images available after reopen | 209 |
+| Native file-backed images available after reopen | 208 |
 | Matched visible subset slots | 485 of 485 |
 | Explicit unresolved subset slots | 0 |
 | Missing shader database keys | 0 |
@@ -347,7 +358,7 @@ The Blender 5.2.2 integration scene was saved and reopened on 2026-12-21 with:
 
 The diagnostics Text has ten deduplicated nonvisual-reference descriptions
 covering the 24 raw nonvisual placements, 176 dynamic-transform descriptions,
-26 object shaders without a decoded color, and eight unresolved opacities.
+19 object shaders without a decoded color, and eight unresolved opacities.
 Three Ship System routes that an earlier version reported as unavailable now
 resolve, because their coordinate fields follow a moved tangent frame. There
 were no missing-shader, missing-texture,
@@ -414,9 +425,8 @@ vehicle-family, and tracked-vehicle checks pass, as do the maps `MP_001`,
 diagnostics to one, because its shaders' coordinates now decode. The materials
 were not compared with in-game images.
 
-`MP_009CQ` was also imported. Of 170 normal maps, one uses another UV layer than
-its texture, on purpose: `Nm_General_001` is sampled with scaled coordinates.
-Before, 146 did.
+`MP_009CQ` was also imported. All 170 normal maps use the UV layer of their
+texture. Before, 146 did not.
 
 ### PC animation clips
 
@@ -760,7 +770,7 @@ python -m compileall -q bc2_frostbite_importer
 python -m unittest discover -s tests -v
 ```
 
-The 2026-12-27 run of both commands succeeded; `unittest` reported 140 passing
+The 2026-12-27 run of both commands succeeded; `unittest` reported 154 passing
 tests.
 
 Current tests cover:
@@ -824,8 +834,14 @@ Current tests cover:
 - PC L8-to-DDS conversion;
 - BC4 output for format code `3`;
 - STFS block mapping around both hash-table boundaries;
-- damaged gzip payloads, which fail one archive without stopping
-  **Index All**, and cache write errors, which keep their own type;
+- damaged gzip payloads, including wrong checksums, which fail one archive
+  without stopping **Index All**, and cache write errors, which keep their own
+  type;
+- catalogs of another schema version, interrupted scans, damaged catalog files,
+  and the catalog rebuild;
+- `expand.exe` arguments and messages when the cache path has characters outside
+  the system code page;
+- levels with an unreadable reference, mesh, group, terrain, or weather record;
 - extracted files that keep equal paths from different archives apart;
 - PC RGBA16F DDS and EXR output, its explicit rejection on Xbox, and six-face
   PC cube-map headers;
@@ -874,7 +890,8 @@ Current tests cover:
 - PC `VisualTerrain` layers, decals, and mask tiles, and rejection of damaged
   records;
 - terrain, decal, and object color recovery from synthetic shaders, including
-  rejected vertex fields and missing textures;
+  vertex values, cube maps, highlights, rejected vertex fields, and missing
+  textures;
 - weather state choice, sun direction, light, sky, and fog values.
 
 See [`tests/test_core.py`](../tests/test_core.py),
@@ -900,9 +917,13 @@ texture roles, layered OcRGB/detail construction, and the verified DXT5nm node
 graph. It covers texture files named by content, Channel Packed alpha, normal
 maps on their own UV layer, material slots of repeated map meshes, undo
 registration, one-shot scan options, and BF1943 character, prop, and terrain
-imports. It also checks character texture-role selection, primary red/green
-normal decode, alpha/green cloth-detail decode, and the combined character
-normal graph. Composite smoke coverage verifies `Components/Parts` collection
+imports. It also checks character texture-role selection, the character normal
+channels for DXT1 and DXT5 textures, and the combined character normal graph.
+It checks that a background scan ends without its window, that a rebuild and a
+scan error are reported, and that session settings survive opening a file. It
+checks that clips leave the scene's timeline alone, fit a scaled armature, and
+are refused for an edited rest pose, that a map with damaged parts imports
+the rest, and that a failed import leaves no data behind. Composite smoke coverage verifies `Components/Parts` collection
 creation, source part names/metadata, compact triangle geometry, verified
 default-state hiding, and the visibility-only Show All override. It also
 checks WindowManager session registration, preference-default copying, full,
@@ -1177,7 +1198,8 @@ These behaviors are useful but need broader format research:
 - Small FbRB declared-payload discrepancy tolerance.
 - Binary DBX 32-bit integer-versus-float rendering.
 - Grouped Xbox mip handling currently recovers only the base surface.
-- Non-MedKit DXT5nm decode and normal strength.
+- DXT5nm decode and normal strength outside the MedKit, AmmoBox, and PC character
+  shaders, including BF1943 characters.
 - Name-based cutout classification where no PC render state exists, and the
   Blender dithered-alpha approximation.
 - Index-based subset-to-surface fallback when normalized names do not match.

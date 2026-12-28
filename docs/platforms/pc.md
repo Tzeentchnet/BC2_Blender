@@ -67,7 +67,9 @@ names are MSI file keys, for example an identifier resembling
 The current extraction path:
 
 1. Copies only the required cabinet from the ISO into the cache.
-2. Calls Windows `expand.exe` with `-F:<installer-file-key>`.
+2. Calls Windows `expand.exe` with `-F:<installer-file-key>`. It runs inside the
+   cache folder with relative paths, because it cannot open paths with
+   characters outside its code page.
 3. Verifies that the extracted member exists and has the MSI-declared size.
 4. Atomically moves it into the archive cache.
 
@@ -76,10 +78,13 @@ Consequences:
 - Extraction from the PC retail ISO currently requires Windows.
 - The default background scan only builds the archive list. The add-on derives
   its editable map picker from folders containing both `level-00.fbrb` and
-  `terrain-00.fbrb`; no bundled retail asset manifest is required.
+  `terrain-00.fbrb`; no bundled retail asset manifest is required. Folders
+  ending in `_common` hold shared assets, not a level, and are left out.
 - An FbRB is extracted and indexed when selected. **Index Map Objects** targets
   only the chosen level's `level-00` archive and `mp_common`, avoiding
   full-DVD expansion.
+- A failed extraction reports the message that `expand.exe` printed, read in the
+  console code page.
 - Background cancellation is checked between archives. Windows
   `expand.exe` is allowed to finish the active cabinet-member extraction
   before the worker stops.
@@ -121,7 +126,7 @@ archive is listed.
 
 `package:` means `Package/`, which holds patched and add-on archives. This
 comes from [openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter); the
-disc manifest has no such line, so it is **not verified here**.
+disc manifest has no such line.
 
 For a map, archives are searched in this order; the first one that holds an
 asset wins:
@@ -134,11 +139,16 @@ bundle, its `Package` copy is searched before its `Dist/win32` copy. Outside
 map import, a `Package` copy of an asset is preferred once its archive is
 indexed.
 
-**Validation scope:** no installed or patched copy was available. A folder was
-built from the disc's own archives for `MP_007` and `SP_04`. Its asset lists,
-level graphs, and all placed MeshData bytes equal the ISO's. Both maps pass
-Blender import, save, and reopen with the same recorded counts, and the folder
-was unchanged afterwards. Patch priority is covered by synthetic tests only.
+**Validation scope:** one installed and patched copy with the Vietnam expansion was
+read: 1,035 archives and 74 levels. Its manifest has 899 sources and 1,692
+targets, 940 of them in `Package`, and every target exists. Where a bundle names
+its archive in both folders, 176 times, the `Package` copy comes first. `MP_001`
+and `NAM_MP_002CQ` pass Blender import, save, and reopen. The patch changes some
+maps slightly: `MP_005` has 4,811 placements instead of 4,807.
+
+A folder built from the disc's own archives for `MP_007` and `SP_04` gave the same
+asset lists, level graphs, and placed MeshData bytes as the ISO, and was unchanged
+afterwards.
 
 See [`installed.py`](../../bc2_frostbite_importer/core/installed.py).
 

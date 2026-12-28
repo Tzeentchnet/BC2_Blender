@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import functools
 import hashlib
 import json
 import math
 import os
 import queue
+import sqlite3
+import struct
 import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import (
     BoolProperty,
     CollectionProperty,
@@ -76,6 +80,7 @@ from .core.mesh import (
     parse_watermesh,
     remove_mesh_parts,
     split_mesh_subset_by_parts,
+    subset_vertex_values,
 )
 from .core.repository import AssetRepository
 from .core.source import PC_SOURCE_KINDS
@@ -109,7 +114,7 @@ from .core.visualterrain import (
     combination_indices,
     parse_visual_terrain,
 )
-from .expression_nodes import ExpressionNodes
+from .expression_nodes import ExpressionNodes, vertex_value_attribute
 
 try:
     import numpy as _np
@@ -305,28 +310,34 @@ DESTRUCTION_STATE_ITEMS = (
     ),
 )
 
+# What reading, decoding, or converting one damaged resource can raise.
+_RESOURCE_ERRORS = (BC2Error, OSError, RuntimeError, ValueError, struct.error)
+
+_SCAN_POLL_SECONDS = 0.1
+
+_MATCH_SCENE_DESCRIPTION = (
+    "Set the scene's frame rate and frame range to those of the clip shown "
+    "after an import. When off, clips play at their own speed at the scene's "
+    "frame rate"
+)
+
+
 def _default_cache_directory() -> str:
     root = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()))
     return str(root / "BC2Blender" / "Cache")
 
 
 def _repository_preference_updated(self, context):
-    cancel_event = globals().get("_active_scan_cancel")
-    if cancel_event is not None:
-        cancel_event.set()
-    close_repository = globals().get("_close_repository")
-    if close_repository is not None:
-        close_repository()
-    window_manager = getattr(context, "window_manager", None)
-    settings = getattr(window_manager, "bc2_settings", None)
-    if settings is None:
-        return
-    settings.source_kind = ""
-    settings.status = "Source or cache changed; scan the source"
-    settings.archives.clear()
-    settings.assets.clear()
-    settings.total_results = 0
-    settings.indexed_asset_count = 0
+    # Blender only marks its preferences as changed for edits made in the
+    # interface, and only saves changed preferences on exit.
+    context.preferences.is_dirty = True
+    if _active_scan is not None:
+        _active_scan.cancel_event.set()
+    _close_repository()
+    settings = getattr(context.window_manager, "bc2_settings", None)
+    if settings is not None:
+        _clear_source_lists(settings)
+        settings.status = "Source or cache changed; scan the source"
 
 
 class BC2AddonPreferences(AddonPreferences):
@@ -435,6 +446,11 @@ class BC2AddonPreferences(AddonPreferences):
         ),
         default=True,
     )
+    default_match_scene_to_animation: BoolProperty(
+        name="Match scene to imported clip",
+        description=_MATCH_SCENE_DESCRIPTION,
+        default=False,
+    )
     create_diagnostics: BoolProperty(
         name="Create detailed diagnostics Text datablocks",
         description=(
@@ -467,6 +483,7 @@ class BC2AddonPreferences(AddonPreferences):
         gameplay = defaults.row()
         gameplay.active = self.default_import_related_animations
         gameplay.prop(self, "default_import_core_gameplay_animations")
+        defaults.prop(self, "default_match_scene_to_animation")
 
         diagnostics = self.layout.box()
         diagnostics.label(text="Diagnostics", icon="INFO")
@@ -499,7 +516,12 @@ class BC2Settings(PropertyGroup):
     status: StringProperty(name="Status", default="Select a source, then scan")
     defaults_initialized: BoolProperty(default=False, options={"HIDDEN"})
     diagnostic_count: IntProperty(default=0, min=0, options={"HIDDEN"})
-    scan_in_progress: BoolProperty(default=False, options={"HIDDEN"})
+    # Read from the running scan, so that it cannot be left on by a closed
+    # window or come from an opened file.
+    scan_in_progress: BoolProperty(
+        get=lambda _self: _active_scan is not None,
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
     content_group: EnumProperty(
         name="Content group",
         items=CONTENT_GROUPS,
@@ -620,6 +642,11 @@ class BC2Settings(PropertyGroup):
         ),
         default=True,
     )
+    match_scene_to_animation: BoolProperty(
+        name="Match scene to imported clip",
+        description=_MATCH_SCENE_DESCRIPTION,
+        default=False,
+    )
     map_name: StringProperty(
         name="Level name",
         description=(
@@ -631,8 +658,8 @@ class BC2Settings(PropertyGroup):
 
 _repository: AssetRepository | None = None
 _repository_key: tuple[str, str] | None = None
-_active_scan_cancel: threading.Event | None = None
-_active_scan_thread: threading.Thread | None = None
+_active_scan: "_ScanJob | None" = None
+_kept_settings: dict[str, object] | None = None
 
 
 def _preferences(context) -> BC2AddonPreferences:
@@ -664,6 +691,9 @@ def _apply_preference_defaults(
     )
     settings.import_core_gameplay_animations = (
         preferences.default_import_core_gameplay_animations
+    )
+    settings.match_scene_to_animation = (
+        preferences.default_match_scene_to_animation
     )
     settings.defaults_initialized = True
 
@@ -717,6 +747,14 @@ def _close_repository():
     _repository_key = None
 
 
+def _clear_source_lists(settings: BC2Settings):
+    settings.source_kind = ""
+    settings.archives.clear()
+    settings.assets.clear()
+    settings.total_results = 0
+    settings.indexed_asset_count = 0
+
+
 def _get_repository(context, require_scan: bool = True) -> AssetRepository:
     global _repository, _repository_key
     settings = _settings(context)
@@ -754,7 +792,7 @@ def _asset_type_icon(asset_type: str, path: str) -> str:
 def _load_archives(context):
     settings = _settings(context)
     repository = _get_repository(context)
-    rows = repository.catalog.archives(settings.archive_search, limit=1000)
+    rows = repository.catalog.archives(settings.archive_search)
     settings.archives.clear()
     for row in rows:
         item = settings.archives.add()
@@ -767,7 +805,7 @@ def _load_archives(context):
     settings.active_archive_index = min(
         settings.active_archive_index, max(0, len(settings.archives) - 1)
     )
-    all_archives = repository.catalog.archives(limit=10000)
+    all_archives = repository.catalog.archives()
     settings.available_maps.clear()
     for level_name in discover_levels(
         str(row["path"]) for row in all_archives
@@ -825,6 +863,7 @@ def _scan_source_worker(
     events: queue.Queue,
     cancel_event: threading.Event,
     target_archives: tuple[str, ...] = (),
+    rebuild_catalog: bool = False,
 ):
     repository = None
     terminal = (
@@ -848,6 +887,7 @@ def _scan_source_worker(
             cache_path,
             source_progress=source_progress,
             cancelled=cancel_event.is_set,
+            rebuild_catalog=rebuild_catalog,
         )
 
         def scan_progress(current, total, label):
@@ -930,7 +970,7 @@ def _scan_source_worker(
             terminal = ("cancelled", result)
         else:
             terminal = ("complete", result)
-    except (BC2Error, OSError, RuntimeError, ValueError) as exc:
+    except (*_RESOURCE_ERRORS, sqlite3.Error) as exc:
         terminal = (
             ("aborted", "Source scan cancelled")
             if repository is None and cancel_event.is_set()
@@ -1007,6 +1047,137 @@ def _apply_scan_result(context, operator, result, *, cancelled: bool):
             )
         settings.status = summary
         operator.report({"INFO"}, settings.status)
+
+
+class _ScanJob:
+    """A background scan, which no window or opened file owns."""
+
+    def __init__(self, *worker_args, **worker_options):
+        self.events: queue.Queue = queue.Queue()
+        self.cancel_event = threading.Event()
+        self.reports: list[tuple[set[str], str]] = []
+        self.thread = threading.Thread(
+            target=_scan_source_worker,
+            args=(*worker_args, self.events, self.cancel_event),
+            kwargs=worker_options,
+            name="BC2 asset indexer",
+            daemon=True,
+        )
+
+    def report(self, kind: set[str], message: str):
+        """Keep a report for the operator that started the scan, if any."""
+        self.reports.append((kind, message))
+
+
+def _start_scan(context, job: _ScanJob):
+    global _active_scan
+    _active_scan = job
+    context.window_manager.progress_begin(0, 1000)
+    # A persistent timer survives closing the window and opening a file.
+    if not bpy.app.timers.is_registered(_watch_scan):
+        bpy.app.timers.register(
+            _watch_scan, first_interval=_SCAN_POLL_SECONDS, persistent=True
+        )
+    job.thread.start()
+
+
+def _watch_scan() -> float | None:
+    """Show the progress of the running scan and take over its result."""
+    global _active_scan
+    job = _active_scan
+    if job is None:
+        return None
+    context = bpy.context
+    settings = _settings(context)
+    terminal = None
+    while terminal is None:
+        try:
+            message = job.events.get_nowait()
+        except queue.Empty:
+            return _SCAN_POLL_SECONDS
+        if message[0] == "progress":
+            _, phase, current, total, label = message
+            context.window_manager.progress_update(
+                int(current / max(1, total) * 1000)
+            )
+            settings.status = f"{phase} {current:,}/{total:,}: {label}"
+        else:
+            terminal = message
+
+    _active_scan = None
+    context.window_manager.progress_end()
+    kind, payload = terminal
+    if kind in {"aborted", "error"}:
+        settings.status = payload
+        job.report({"WARNING"} if kind == "aborted" else {"ERROR"}, payload)
+        return None
+    try:
+        _apply_scan_result(
+            context, job, payload, cancelled=kind == "cancelled"
+        )
+    except (*_RESOURCE_ERRORS, sqlite3.Error) as exc:
+        settings.status = str(exc)
+        job.report({"ERROR"}, str(exc))
+    return None
+
+
+def _run_scan(operator: Operator, **options) -> set[str]:
+    """Start a scan from another operator and pass on why it did not start."""
+    try:
+        result = bpy.ops.bc2.scan_source("EXEC_DEFAULT", **options)
+    except RuntimeError as exc:
+        operator.report({"ERROR"}, str(exc).strip())
+        return {"CANCELLED"}
+    return {"FINISHED"} if "RUNNING_MODAL" in result else {"CANCELLED"}
+
+
+def _cancel_scan(context, job: _ScanJob):
+    job.cancel_event.set()
+    _settings(
+        context
+    ).status = "Cancelling source preparation or archive indexing"
+
+
+def _property_values(group: PropertyGroup) -> dict[str, object]:
+    """Read every stored value of a settings group, its lists included."""
+    values: dict[str, object] = {}
+    for prop in group.bl_rna.properties:
+        name = prop.identifier
+        if prop.type == "COLLECTION":
+            values[name] = [
+                _property_values(item) for item in getattr(group, name)
+            ]
+        elif not prop.is_readonly:
+            values[name] = getattr(group, name)
+    return values
+
+
+def _set_property_values(group: PropertyGroup, values: dict[str, object]):
+    for name, value in values.items():
+        if isinstance(value, list):
+            items = getattr(group, name)
+            items.clear()
+            for item_values in value:
+                _set_property_values(items.add(), item_values)
+        else:
+            setattr(group, name, value)
+
+
+@persistent
+def _keep_settings(_path):
+    """Remember the session settings, which an opened file replaces."""
+    global _kept_settings
+    _kept_settings = _property_values(bpy.context.window_manager.bc2_settings)
+
+
+@persistent
+def _restore_settings(_path):
+    global _kept_settings
+    if _kept_settings is not None:
+        _set_property_values(
+            bpy.context.window_manager.bc2_settings, _kept_settings
+        )
+        _kept_settings = None
 
 
 def _validated_level_name(value: str) -> str:
@@ -1407,6 +1578,7 @@ def _create_mesh_objects(
         if subset.part_index_offset is not None:
             mesh["bc2_part_index_offset"] = subset.part_index_offset
         mesh.materials.append(material)
+        _add_vertex_values(mesh, parsed.endian, (subset,), (material,))
         obj = bpy.data.objects.new(
             f"{subset_index:02d}_{subset.name}",
             mesh,
@@ -1659,6 +1831,57 @@ def _skeleton_world_matrices(
     return tuple(world_matrices)
 
 
+@dataclass(frozen=True)
+class _SkeletonSpace:
+    """The two import settings that place bones."""
+
+    axis_conversion: bool
+    unit_scale: float
+
+
+def _armature_space(
+    armature_obj, skeleton: GrannySkeleton, settings
+) -> _SkeletonSpace:
+    """Find the scale and axes that an armature was imported with.
+
+    Clips store bone positions relative to the parent bone, so they must use
+    the same ones. The rest pose shows them, even if the settings have changed
+    since, or the object's scale was applied to the bones.
+    """
+    bones = armature_obj.data.bones
+    pairs = [
+        (index, bones[bone.name].matrix_local.translation)
+        for index, bone in enumerate(skeleton.bones)
+        if bone.name in bones
+    ]
+    # A skeleton can look the same along either axes. Then trust the setting.
+    first = bool(
+        armature_obj.get("bc2_axis_conversion", settings.axis_conversion)
+    )
+    for axis_conversion in (first, not first):
+        unscaled = _SkeletonSpace(axis_conversion, 1.0)
+        world_matrices = _skeleton_world_matrices(
+            skeleton, _skeleton_local_matrices(skeleton, unscaled)
+        )
+        expected = [world_matrices[index].translation for index, _ in pairs]
+        length = sum(position.length for position in expected)
+        if length < 1e-6:
+            return _SkeletonSpace(first, settings.unit_scale)
+        scale = sum(position.length for _, position in pairs) / length
+        tolerance = 1e-3 * scale * max(
+            position.length for position in expected
+        )
+        if scale > 0.0 and all(
+            (actual - position * scale).length <= tolerance
+            for (_, actual), position in zip(pairs, expected)
+        ):
+            return _SkeletonSpace(axis_conversion, scale)
+    raise BC2Error(
+        f"The rest pose of armature {armature_obj.name!r} was changed, so "
+        "clips of its source skeleton no longer fit. Import the skeleton again"
+    )
+
+
 def _bone_display_lengths(
     skeleton: GrannySkeleton,
     world_matrices: tuple[Matrix, ...],
@@ -1740,6 +1963,7 @@ def _create_armature_object(
     obj["bc2_archive_path"] = asset["archive_path"]
     obj["bc2_platform"] = asset["platform"]
     obj["bc2_bone_count"] = len(skeleton.bones)
+    obj["bc2_axis_conversion"] = bool(settings.axis_conversion)
     return obj
 
 
@@ -2606,6 +2830,39 @@ def _add_action_curve(
     curve.update()
 
 
+def _source_frame_rate(animation: GrannyAnimation) -> int:
+    return max(1, round(1.0 / animation.time_step))
+
+
+def _animation_frames(scene, times: tuple[float, ...]) -> tuple[float, ...]:
+    """Place clip times on the frames of a scene, starting at frame 1."""
+    rate = scene.render.fps / scene.render.fps_base
+    frames = []
+    for time in times:
+        frame = 1.0 + time * rate
+        whole = float(round(frame))
+        frames.append(whole if abs(frame - whole) < 0.01 else frame)
+    return tuple(frames)
+
+
+def _show_animation_action(context, armature_obj, action, settings):
+    """Play an action on its armature."""
+    armature_obj.animation_data_create()
+    armature_obj.animation_data.action = action
+    if settings.match_scene_to_animation:
+        scene = context.scene
+        scene.frame_start = 1
+        scene.frame_end = max(2, math.ceil(action.frame_range[1]))
+        scene.frame_set(1)
+
+
+def _match_frame_rate(context, animation: GrannyAnimation, settings):
+    """Take over the rate of a clip, before its keys are placed."""
+    if settings.match_scene_to_animation:
+        context.scene.render.fps = _source_frame_rate(animation)
+        context.scene.render.fps_base = 1.0
+
+
 def _create_animation_action(
     context,
     armature_obj,
@@ -2614,6 +2871,7 @@ def _create_animation_action(
     settings: BC2Settings,
     additive_base: GrannyAnimation | None = None,
 ):
+    """Create an action, without changing the scene or showing the action."""
     source_names = {bone.name for bone in skeleton.bones}
     armature_names = {bone.name for bone in armature_obj.data.bones}
     additive = bool(animation.additive_bone_indices)
@@ -2702,7 +2960,6 @@ def _create_animation_action(
                 + ", ".join(missing_base_tracks[:8])
             )
 
-    source_fps = max(1, round(1.0 / animation.time_step))
     interval_count = max(1, round(animation.duration / animation.time_step))
     sample_count = interval_count + 1
     if sample_count > 1_000_000:
@@ -2713,19 +2970,18 @@ def _create_animation_action(
         min(animation.duration, index * animation.time_step)
         for index in range(sample_count)
     )
-    frames = tuple(float(index + 1) for index in range(sample_count))
-    local_rest = _skeleton_local_matrices(skeleton, settings)
+    frames = _animation_frames(context.scene, times)
+    space = _armature_space(armature_obj, skeleton, settings)
+    local_rest = _skeleton_local_matrices(skeleton, space)
     rest_by_name = {
         bone.name: local_rest[index]
         for index, bone in enumerate(skeleton.bones)
     }
 
-    action = bpy.data.actions.new(animation.name)
-    action.use_fake_user = True
-    channelbag = _new_action_channelbag(action, armature_obj)
+    # Every track is converted before there is an action, so that a clip
+    # which cannot be converted leaves nothing behind.
+    poses = []
     for track in action_tracks:
-        pose_bone = armature_obj.pose.bones[track.name]
-        pose_bone.rotation_mode = "QUATERNION"
         locations = []
         rotations = []
         scales = []
@@ -2755,10 +3011,7 @@ def _create_animation_action(
                     track.rotation_at(time),
                     track.scale_shear.evaluate(time),
                 )
-            animated_local = _convert_skeleton_matrix(
-                source_local,
-                settings,
-            )
+            animated_local = _convert_skeleton_matrix(source_local, space)
             basis = (
                 rest_by_name[track.name].inverted_safe()
                 @ animated_local
@@ -2784,6 +3037,14 @@ def _create_animation_action(
             rotations.append(tuple(rotation))
             scales.append(tuple(scale))
             previous_rotation = rotation.copy()
+        poses.append((track.name, locations, rotations, scales))
+
+    action = bpy.data.actions.new(animation.name)
+    action.use_fake_user = True
+    channelbag = _new_action_channelbag(action, armature_obj)
+    for bone_name, locations, rotations, scales in poses:
+        pose_bone = armature_obj.pose.bones[bone_name]
+        pose_bone.rotation_mode = "QUATERNION"
         location_path = pose_bone.path_from_id("location")
         rotation_path = pose_bone.path_from_id("rotation_quaternion")
         scale_path = pose_bone.path_from_id("scale")
@@ -2792,7 +3053,7 @@ def _create_animation_action(
                 channelbag,
                 location_path,
                 axis,
-                track.name,
+                bone_name,
                 frames,
                 tuple(value[axis] for value in locations),
             )
@@ -2801,7 +3062,7 @@ def _create_animation_action(
                 channelbag,
                 rotation_path,
                 axis,
-                track.name,
+                bone_name,
                 frames,
                 tuple(value[axis] for value in rotations),
             )
@@ -2810,14 +3071,14 @@ def _create_animation_action(
                 channelbag,
                 scale_path,
                 axis,
-                track.name,
+                bone_name,
                 frames,
                 tuple(value[axis] for value in scales),
             )
 
     action["bc2_duration_seconds"] = animation.duration
     action["bc2_time_step_seconds"] = animation.time_step
-    action["bc2_source_fps"] = source_fps
+    action["bc2_source_fps"] = _source_frame_rate(animation)
     action["bc2_track_count"] = len(animation.tracks)
     action["bc2_baked_track_count"] = len(action_tracks)
     action["bc2_additive"] = additive
@@ -2827,13 +3088,6 @@ def _create_animation_action(
     )
     if additive_base is not None:
         action["bc2_additive_base_name"] = additive_base.name
-    armature_obj.animation_data_create()
-    armature_obj.animation_data.action = action
-    context.scene.render.fps = source_fps
-    context.scene.render.fps_base = 1.0
-    context.scene.frame_start = 1
-    context.scene.frame_end = sample_count
-    context.scene.frame_set(1)
     return action
 
 
@@ -3316,30 +3570,6 @@ def _create_animation_action_for_resource(
     return action
 
 
-def _create_animation_action_from_resource(
-    context,
-    resource_asset,
-    raw: bytes,
-    armature_obj,
-    skeleton: GrannySkeleton,
-    settings: BC2Settings,
-):
-    animation = parse_granny_animation(
-        raw,
-        resource_asset["platform"],
-        Path(resource_asset["path"]).stem,
-        resource_asset["asset_type"],
-    )
-    return _create_animation_action_for_resource(
-        context,
-        resource_asset,
-        animation,
-        armature_obj,
-        skeleton,
-        settings,
-    )
-
-
 def _import_related_animations(
     context,
     repository,
@@ -3407,6 +3637,14 @@ def _import_related_animations(
         except (BC2Error, OSError, ValueError) as exc:
             issues.append(f"{asset['path']}: {exc}")
 
+    for related_asset in reversed(assets):
+        # The last clip is the one to show, so its rate counts.
+        parsed = parsed_animations.get(
+            str(related_asset.asset["path"]).casefold()
+        )
+        if parsed is not None:
+            _match_frame_rate(context, parsed[1], settings)
+            break
     for related_asset in assets:
         asset = related_asset.asset
         parsed = parsed_animations.get(str(asset["path"]).casefold())
@@ -3441,6 +3679,8 @@ def _import_related_animations(
             )
         except (BC2Error, OSError, ValueError) as exc:
             issues.append(f"{asset['path']}: {exc}")
+    if actions:
+        _show_animation_action(context, armature_obj, actions[-1], settings)
 
     armature_obj["bc2_related_animation_count"] = len(actions)
     armature_obj["bc2_related_animation_catalog_complete"] = (
@@ -3463,6 +3703,12 @@ def _import_granny_animation(
     raw: bytes,
     settings: BC2Settings,
 ):
+    animation = parse_granny_animation(
+        raw,
+        resource_asset["platform"],
+        Path(resource_asset["path"]).stem,
+        resource_asset["asset_type"],
+    )
     skeleton_asset, skeleton = _read_referenced_skeleton(
         repository, resource_asset
     )
@@ -3474,14 +3720,16 @@ def _import_granny_animation(
             skeleton_asset,
             settings,
         )
-    action = _create_animation_action_from_resource(
+    _match_frame_rate(context, animation, settings)
+    action = _create_animation_action_for_resource(
         context,
         resource_asset,
-        raw,
+        animation,
         armature_obj,
         skeleton,
         settings,
     )
+    _show_animation_action(context, armature_obj, action, settings)
     return armature_obj, action
 
 
@@ -3657,6 +3905,33 @@ def _import_texture(context, repository, asset, raw: bytes):
 
 def _normalized_surface_name(name: str) -> str:
     return "".join(character for character in name.casefold() if character.isalnum())
+
+
+def _add_vertex_values(mesh, endian: str, subsets, materials):
+    """Store the vertex fields that the decoded materials read.
+
+    ``materials`` holds the material of each subset; the vertices of all
+    subsets follow one another in the mesh.
+    """
+    used = [
+        dict(json.loads(material.get("bc2_vertex_values", "[]")))
+        for material in materials
+    ]
+    for offset in sorted(set().union(*used)):
+        values = []
+        for subset, codes in zip(subsets, used):
+            values.extend(
+                subset_vertex_values(
+                    subset, offset, codes[offset], endian
+                )
+                if offset in codes
+                else [0.0] * (4 * len(subset.positions))
+            )
+        name = vertex_value_attribute(offset)
+        attribute = mesh.attributes.get(name) or mesh.attributes.new(
+            name, "FLOAT_COLOR", "POINT"
+        )
+        attribute.data.foreach_set("color", values)
 
 
 def _combined_level_mesh(
@@ -4889,6 +5164,23 @@ def _packed_normal_output(
     return normalize.outputs["Vector"]
 
 
+# These two shaders have the same code: Nm_General_001 repeats eight times and
+# is added to the vertex normal with weight 0.4. Other shaders that bind the
+# texture repeat it 1, 2, 3, or 10 times and weight it differently.
+_WEIGHTED_DETAIL_NORMAL_SHADERS = (
+    "objects/weapons/handheld/ammobox/shaders/plastic",
+    "objects/weapons/handheld/medkit/shaders/plastic",
+)
+
+
+def _has_weighted_detail_normal(shader_key: str, normal_path: str) -> bool:
+    return normal_path.casefold().removesuffix(
+        ".res"
+    ) == "textures/_general/nm_general_001" and shader_key.casefold().endswith(
+        _WEIGHTED_DETAIL_NORMAL_SHADERS
+    )
+
+
 def _dxt5nm_output(
     nodes,
     links,
@@ -5023,15 +5315,31 @@ def _character_color_output(nodes, links, texture_nodes):
     return color_output, base_node, ", ".join(model_parts)
 
 
+def _character_packed_normal(nodes, links, image_node):
+    """Decode a character normal map and name the channels it uses.
+
+    X is in alpha when the image is DXT5, which stores alpha more exactly,
+    and in red otherwise.
+    """
+    image = image_node.image
+    if image is not None and image.get("bc2_texture_format") == "DXT5":
+        return _dxt5nm_output(nodes, links, image_node), "alpha/green"
+    return _rg_normal_output(nodes, links, image_node), "red/green"
+
+
 def _character_normal_output(nodes, links, texture_nodes):
     primary = _unique_role_nodes(texture_nodes, "NORMAL")
     if not primary:
         return None, "no character normal binding"
-    normal_output = _rg_normal_output(nodes, links, primary[0][1])
-    model = "verified PC character primary normal in red/green"
+    normal_output, channels = _character_packed_normal(
+        nodes, links, primary[0][1]
+    )
+    model = f"verified PC character primary normal in {channels}"
     detail = _unique_role_nodes(texture_nodes, "DETAIL_NORMAL")
     if detail:
-        detail_output = _dxt5nm_output(nodes, links, detail[0][1])
+        detail_output, channels = _character_packed_normal(
+            nodes, links, detail[0][1]
+        )
         geometry = nodes.new("ShaderNodeNewGeometry")
         geometry.name = "BC2 character geometric normal"
         geometry.label = "Geometric normal"
@@ -5053,7 +5361,7 @@ def _character_normal_output(nodes, links, texture_nodes):
         normalize.operation = "NORMALIZE"
         links.new(add.outputs["Vector"], normalize.inputs[0])
         normal_output = normalize.outputs["Vector"]
-        model += ", alpha/green repeated detail approximation"
+        model += f", {channels} repeated detail approximation"
     return normal_output, model
 
 
@@ -5908,6 +6216,14 @@ def _decoded_color_output(
         mesh_uv_maps=uv_maps,
         world_space=True,
     )
+    vertex_values = sorted(
+        {item.args[:2] for item in expressions if item.op == "mesh_value"}
+    )
+    if vertex_values:
+        # The mesh gets these fields as attributes, see _add_vertex_values.
+        material["bc2_vertex_values"] = json.dumps(
+            vertex_values, separators=(",", ":")
+        )
     return builder.color_socket()
 
 
@@ -6385,8 +6701,7 @@ def _surface_material(
     )
 
     if normal_node is not None:
-        normalized_path = normal_path.casefold().removesuffix(".res")
-        if normalized_path == "textures/_general/nm_general_001":
+        if _has_weighted_detail_normal(shader_material.key, normal_path):
             normal_output = _dxt5nm_output(
                 nodes,
                 links,
@@ -6404,7 +6719,7 @@ def _surface_material(
                 normal_node,
             )
             material["bc2_normal_model"] = (
-                "heuristic DXT5nm alpha/green, unit UV scale"
+                "heuristic DXT5nm alpha/green, full strength"
             )
         else:
             normal_output = _standard_normal_output(
@@ -7448,6 +7763,7 @@ class _VisualTerrainBuilder:
         self.import_textures = import_textures
         self.materials: dict[object, object] = {}
         self._masks = None
+        self._masks_read = False
         _, raw = repository.read_asset_path(
             level_scene.visual_terrain_path,
             max_size=1 << 30,
@@ -7490,7 +7806,7 @@ class _VisualTerrainBuilder:
             if not programs:
                 raise CorruptDataError("Shader key has no pixel programs")
             return programs[0], decode(programs[0])
-        except CorruptDataError as exc:
+        except _RESOURCE_ERRORS as exc:
             self._report("terrain_shader_unsupported", key, str(exc))
             return None, None
 
@@ -7505,9 +7821,19 @@ class _VisualTerrainBuilder:
         )
 
     def _layer_masks(self):
-        if self._masks is not None:
-            return self._masks
-        self._masks = {}
+        """Mask images and records by cell size, or None if unreadable."""
+        if not self._masks_read:
+            self._masks_read = True
+            try:
+                self._masks = self._read_layer_masks()
+            except _RESOURCE_ERRORS as exc:
+                self._report(
+                    "terrain_masks_unsupported", self.level_name, str(exc)
+                )
+        return self._masks
+
+    def _read_layer_masks(self):
+        result = {}
         atlas_names = {
             tile.mask_atlas.casefold(): tile.mask_atlas
             for tile in self.terrain.tiles
@@ -7542,8 +7868,8 @@ class _VisualTerrainBuilder:
                 image,
                 None,
             )
-            self._masks[cell_size] = (image, masks)
-        return self._masks
+            result[cell_size] = (image, masks)
+        return result
 
     def _new_material(self, key: str, status: str):
         material = bpy.data.materials.new(f"BC2 {PurePosixPath(key).name}")
@@ -7608,7 +7934,8 @@ class _VisualTerrainBuilder:
             lambda item: terrain_surface(item.vertex, item.pixel),
         )
         material = None
-        if surface is not None:
+        masks = self._layer_masks() if masked and surface is not None else {}
+        if surface is not None and masks is not None:
             material, _, _, shader = self._new_material(
                 combination.shader, "resolved terrain layer shader"
             )
@@ -7616,7 +7943,7 @@ class _VisualTerrainBuilder:
                 material,
                 program,
                 surface,
-                self._layer_masks().get(cell_size) if masked else None,
+                masks.get(cell_size),
             )
             builder.connect(
                 builder.color_socket(), shader.inputs["Base Color"]
@@ -7950,6 +8277,32 @@ def _set_material_slot(mesh, index: int, material):
         mesh.materials.append(material)
 
 
+def _read_level_shader_database(
+    repository, level_scene, preferred_archives, diagnostics
+) -> ShaderDatabase:
+    shader_asset = repository.catalog.find_asset(
+        level_scene.shader_database_path,
+        preferred_archives,
+    )
+    if shader_asset is None:
+        raise BC2Error("Resolved level shader database is not indexed")
+    _, shader_database = repository.read_shader_database(
+        int(shader_asset["id"]),
+    )
+    if shader_database.trailing_bytes:
+        diagnostics.append(
+            {
+                "code": "shader_database_trailing_bytes",
+                "reference": level_scene.shader_database_path,
+                "message": (
+                    f"{shader_database.trailing_bytes} unparsed byte(s) "
+                    "remain after the shader database"
+                ),
+            }
+        )
+    return shader_database
+
+
 def _create_level_scene(
     context,
     repository,
@@ -7995,32 +8348,29 @@ def _create_level_scene(
         for issue in level_scene.issues
     ]
 
+    def skip(code: str, reference: str, exc: Exception):
+        """Note what one unreadable resource leaves out of the map."""
+        diagnostics.append(
+            {
+                "code": code,
+                "reference": reference,
+                "message": str(exc) or type(exc).__name__,
+            }
+        )
+
     shader_database = None
     if load_source_textures and level_scene.shader_database_path:
         if progress:
             progress(0.01, "Reading level shader database")
-        shader_asset = repository.catalog.find_asset(
-            level_scene.shader_database_path,
-            preferred_archives,
-        )
-        if shader_asset is None:
-            raise BC2Error(
-                "Resolved level shader database is not indexed: "
-                f"{level_scene.shader_database_path}"
+        try:
+            shader_database = _read_level_shader_database(
+                repository, level_scene, preferred_archives, diagnostics
             )
-        _, shader_database = repository.read_shader_database(
-            int(shader_asset["id"]),
-        )
-        if shader_database.trailing_bytes:
-            diagnostics.append(
-                {
-                    "code": "shader_database_trailing_bytes",
-                    "reference": level_scene.shader_database_path,
-                    "message": (
-                        f"{shader_database.trailing_bytes} unparsed byte(s) "
-                        "remain after the shader database"
-                    ),
-                }
+        except _RESOURCE_ERRORS as exc:
+            skip(
+                "shader_database_unsupported",
+                level_scene.shader_database_path,
+                exc,
             )
 
     material_cache = {}
@@ -8033,12 +8383,8 @@ def _create_level_scene(
         shader_database,
     )
     mesh_count = max(1, len(level_scene.meshes))
-    for index, definition in enumerate(level_scene.meshes):
-        if progress:
-            progress(
-                0.05 + 0.35 * (index / mesh_count),
-                f"Creating mesh {index + 1:,}/{len(level_scene.meshes):,}",
-            )
+    def create_mesh(index: int, definition: MeshDefinition):
+        """Create or share the mesh of one definition, with its materials."""
         mesh_data_key = definition.mesh_data_path.casefold()
         part_states = (
             ()
@@ -8081,8 +8427,7 @@ def _create_level_scene(
                 # Other health states, but the same look in this one.
                 mesh = mesh_by_variant[variant]
                 geometry_cache[geometry_key] = (parsed, mesh, hidden_parts)
-                mesh_by_key[definition.key] = mesh
-                continue
+                return mesh
             mesh = _combined_level_mesh(
                 parsed,
                 f"BC2_{index:03d}_{PurePosixPath(definition.name).name}",
@@ -8093,13 +8438,11 @@ def _create_level_scene(
                     hidden_parts,
                     separators=(",", ":"),
                 )
-            geometry_cache[geometry_key] = (parsed, mesh, hidden_parts)
         else:
             parsed, source_mesh, hidden_parts = cached_geometry
             variant = (definition.source_key, hidden_parts)
             if variant in mesh_by_variant:
-                mesh_by_key[definition.key] = mesh_by_variant[variant]
-                continue
+                return mesh_by_variant[variant]
             mesh = source_mesh.copy()
             mesh.name = (
                 f"BC2_{index:03d}_{PurePosixPath(definition.name).name}"
@@ -8113,6 +8456,7 @@ def _create_level_scene(
             else tuple((None, "placeholder") for _ in parsed.subsets)
         )
         assignment_records = []
+        subset_materials = []
         for subset_index, (subset, assignment) in enumerate(
             zip(parsed.subsets, assignments)
         ):
@@ -8149,21 +8493,31 @@ def _create_level_scene(
                 )
                 shader_key = ""
             else:
-                material = _surface_material(
-                    repository,
-                    surface,
-                    shader_database,
-                    preferred_archives,
-                    material_cache,
-                    image_cache,
-                    diagnostics,
-                    load_source_textures,
-                    settings=settings,
-                    vertex_stride=subset.vertex_stride,
-                    uv_offsets=subset.uv_offsets,
-                )
                 shader_key = surface.database_key
+                try:
+                    material = _surface_material(
+                        repository,
+                        surface,
+                        shader_database,
+                        preferred_archives,
+                        material_cache,
+                        image_cache,
+                        diagnostics,
+                        load_source_textures,
+                        settings=settings,
+                        vertex_stride=subset.vertex_stride,
+                        uv_offsets=subset.uv_offsets,
+                    )
+                except _RESOURCE_ERRORS as exc:
+                    skip("material_unsupported", shader_key, exc)
+                    material = _diagnostic_material(
+                        material_cache,
+                        f"unsupported|{shader_key}",
+                        f"BC2 Unsupported {subset.name}",
+                        str(exc),
+                    )
             _set_material_slot(mesh, subset_index, material)
+            subset_materials.append(material)
             assignment_records.append(
                 {
                     "subset": subset.name,
@@ -8172,6 +8526,9 @@ def _create_level_scene(
                     "match": match_method,
                 }
             )
+        _add_vertex_values(
+            mesh, parsed.endian, parsed.subsets, subset_materials
+        )
         mesh["bc2_mesh_reference"] = definition.reference
         mesh["bc2_mesh_data_path"] = definition.mesh_data_path
         mesh["bc2_surface_assignments"] = json.dumps(
@@ -8182,8 +8539,25 @@ def _create_level_scene(
             mesh["bc2_shader_set_reference"] = (
                 definition.shader_set_reference
             )
-        mesh_by_key[definition.key] = mesh
+        geometry_cache.setdefault(geometry_key, (parsed, mesh, hidden_parts))
         mesh_by_variant[variant] = mesh
+        return mesh
+
+    missing_meshes = set()
+    for index, definition in enumerate(level_scene.meshes):
+        if progress:
+            progress(
+                0.05 + 0.35 * (index / mesh_count),
+                f"Creating mesh {index + 1:,}/{len(level_scene.meshes):,}",
+            )
+        known_meshes = set(bpy.data.meshes)
+        try:
+            mesh_by_key[definition.key] = create_mesh(index, definition)
+        except _RESOURCE_ERRORS as exc:
+            skip("mesh_unsupported", definition.mesh_data_path, exc)
+            missing_meshes.add(definition.key)
+            for mesh in set(bpy.data.meshes) - known_meshes:
+                bpy.data.meshes.remove(mesh)
 
     source_collections = {
         "reference": collections["reference"],
@@ -8202,6 +8576,7 @@ def _create_level_scene(
     }
     placement_count = max(1, len(level_scene.placements))
     created_objects = []
+    missing_placements = 0
     for index, placement in enumerate(level_scene.placements):
         if progress and (index % 100 == 0 or index + 1 == placement_count):
             progress(
@@ -8211,6 +8586,9 @@ def _create_level_scene(
                     f"{len(level_scene.placements):,}"
                 ),
             )
+        if placement.mesh_key in missing_meshes:
+            missing_placements += 1
+            continue
         collection = source_collections.get(placement.source)
         if collection is None:
             raise BC2Error(
@@ -8231,17 +8609,23 @@ def _create_level_scene(
         )
 
     terrain_header_bounds = []
+    heightfield_paths = []
     for path in level_scene.heightfield_paths:
-        asset, raw = repository.read_asset_path(
-            path,
-            max_size=1 << 30,
-            preferred_archives=preferred_archives,
-        )
-        header = parse_heightfield(
-            raw,
-            2,
-            platform=asset["platform"],
-        )
+        try:
+            asset, raw = repository.read_asset_path(
+                path,
+                max_size=1 << 30,
+                preferred_archives=preferred_archives,
+            )
+            header = parse_heightfield(
+                raw,
+                2,
+                platform=asset["platform"],
+            )
+        except _RESOURCE_ERRORS as exc:
+            skip("heightfield_unsupported", path, exc)
+            continue
+        heightfield_paths.append(path)
         terrain_header_bounds.append(header.bounds)
     terrain_bounds = (
         (
@@ -8268,13 +8652,11 @@ def _create_level_scene(
                 use_source_materials=use_source_materials,
                 import_textures=load_source_textures,
             )
-        except CorruptDataError as exc:
-            diagnostics.append(
-                {
-                    "code": "visual_terrain_unsupported",
-                    "reference": level_scene.visual_terrain_path,
-                    "message": str(exc),
-                }
+        except _RESOURCE_ERRORS as exc:
+            skip(
+                "visual_terrain_unsupported",
+                level_scene.visual_terrain_path,
+                exc,
             )
 
     # The material map names one layer per texel. It is the only source of
@@ -8286,15 +8668,23 @@ def _create_level_scene(
         use_source_materials
         and level_scene.terrain_material_map_path
     ):
-        material_map_asset, material_map_raw = repository.read_asset_path(
-            level_scene.terrain_material_map_path,
-            max_size=1 << 30,
-            preferred_archives=preferred_archives,
-        )
-        terrain_material_map = parse_material_map(
-            material_map_raw,
-            platform=material_map_asset["platform"],
-        )
+        try:
+            material_map_asset, material_map_raw = repository.read_asset_path(
+                level_scene.terrain_material_map_path,
+                max_size=1 << 30,
+                preferred_archives=preferred_archives,
+            )
+            terrain_material_map = parse_material_map(
+                material_map_raw,
+                platform=material_map_asset["platform"],
+            )
+        except _RESOURCE_ERRORS as exc:
+            skip(
+                "terrain_material_map_unsupported",
+                level_scene.terrain_material_map_path,
+                exc,
+            )
+    if terrain_material_map is not None:
         root["bc2_terrain_material_map_path"] = (
             level_scene.terrain_material_map_path
         )
@@ -8308,20 +8698,27 @@ def _create_level_scene(
         nonlocal terrain_material
         if terrain_material is not None:
             return terrain_material
-        if material_map_asset is not None:
-            terrain_material, _ = _terrain_material(
-                repository,
-                level_scene,
-                material_map_asset,
-                material_map_raw,
-                shader_database,
-                preferred_archives,
-                image_cache,
-                diagnostics,
-                terrain_bounds,
-                import_textures=load_source_textures,
-            )
-            return terrain_material
+        if terrain_material_map is not None:
+            try:
+                terrain_material, _ = _terrain_material(
+                    repository,
+                    level_scene,
+                    material_map_asset,
+                    material_map_raw,
+                    shader_database,
+                    preferred_archives,
+                    image_cache,
+                    diagnostics,
+                    terrain_bounds,
+                    import_textures=load_source_textures,
+                )
+                return terrain_material
+            except _RESOURCE_ERRORS as exc:
+                skip(
+                    "terrain_material_unsupported",
+                    level_scene.terrain_material_map_path,
+                    exc,
+                )
         terrain_material = _simple_material(
             "BC2 Terrain Material Unavailable",
             (0.22, 0.32, 0.16, 1.0),
@@ -8335,26 +8732,30 @@ def _create_level_scene(
         return terrain_material
 
     terrain_objects = []
-    terrain_count = max(1, len(level_scene.heightfield_paths))
-    for index, path in enumerate(level_scene.heightfield_paths):
+    terrain_count = max(1, len(heightfield_paths))
+    for index, path in enumerate(heightfield_paths):
         if progress:
             progress(
                 0.8 + 0.12 * (index / terrain_count),
                 (
                     f"Creating terrain tile {index + 1:,}/"
-                    f"{len(level_scene.heightfield_paths):,}"
+                    f"{len(heightfield_paths):,}"
                 ),
             )
-        asset, raw = repository.read_asset_path(
-            path,
-            max_size=1 << 30,
-            preferred_archives=preferred_archives,
-        )
-        parsed = parse_heightfield(
-            raw,
-            settings.terrain_resolution,
-            platform=asset["platform"],
-        )
+        try:
+            asset, raw = repository.read_asset_path(
+                path,
+                max_size=1 << 30,
+                preferred_archives=preferred_archives,
+            )
+            parsed = parse_heightfield(
+                raw,
+                settings.terrain_resolution,
+                platform=asset["platform"],
+            )
+        except _RESOURCE_ERRORS as exc:
+            skip("heightfield_unsupported", path, exc)
+            continue
         obj = _create_terrain_object(
             context,
             parsed,
@@ -8367,9 +8768,14 @@ def _create_level_scene(
         if visual_terrain is None:
             obj.data.materials.append(fallback_terrain_material())
         else:
-            visual_terrain.assign_layers(
-                obj, parsed, fallback_terrain_material
-            )
+            try:
+                visual_terrain.assign_layers(
+                    obj, parsed, fallback_terrain_material
+                )
+            except _RESOURCE_ERRORS as exc:
+                skip("terrain_layers_unsupported", path, exc)
+                obj.data.materials.clear()
+                obj.data.materials.append(fallback_terrain_material())
         if terrain_material_map is not None:
             obj["bc2_terrain_material_map_path"] = (
                 level_scene.terrain_material_map_path
@@ -8391,20 +8797,34 @@ def _create_level_scene(
     if visual_terrain is not None:
         if progress:
             progress(0.92, "Creating terrain roads and decals")
-        decal_objects = visual_terrain.create_decals(collections["decals"])
+        try:
+            decal_objects = visual_terrain.create_decals(
+                collections["decals"]
+            )
+        except _RESOURCE_ERRORS as exc:
+            skip(
+                "terrain_decals_unsupported",
+                level_scene.visual_terrain_path,
+                exc,
+            )
+            decal_objects = tuple(collections["decals"].objects)
 
-    water_object = None
+    water = water_object = None
     if level_scene.water_mesh_path:
         if progress:
             progress(0.93, "Creating level water mesh")
-        asset, raw = repository.read_asset_path(
-            level_scene.water_mesh_path,
-            max_size=1 << 30,
-            preferred_archives=preferred_archives,
-        )
-        parsed = parse_watermesh(raw, asset["platform"])
+        try:
+            asset, raw = repository.read_asset_path(
+                level_scene.water_mesh_path,
+                max_size=1 << 30,
+                preferred_archives=preferred_archives,
+            )
+            water = parse_watermesh(raw, asset["platform"])
+        except _RESOURCE_ERRORS as exc:
+            skip("water_unsupported", level_scene.water_mesh_path, exc)
+    if water is not None:
         mesh = _combined_level_mesh(
-            parsed,
+            water,
             f"BC2_{level_scene.name}_Water",
             settings,
         )
@@ -8441,23 +8861,37 @@ def _create_level_scene(
         if progress:
             progress(0.96, "Creating sun and sky")
         collections["lighting"] = _child_collection(root, "Lighting")
-        sun, world = _create_weather(
-            context,
-            repository,
-            level_scene,
-            shader_database,
-            preferred_archives,
-            settings,
-            diagnostics,
-            image_cache,
-            collections["lighting"],
-            import_textures=load_source_textures,
-        )
+        try:
+            sun, world = _create_weather(
+                context,
+                repository,
+                level_scene,
+                shader_database,
+                preferred_archives,
+                settings,
+                diagnostics,
+                image_cache,
+                collections["lighting"],
+                import_textures=load_source_textures,
+            )
+        except _RESOURCE_ERRORS as exc:
+            skip("weather_unsupported", level_scene.name, exc)
 
+    if (
+        diagnostics
+        and not created_objects
+        and not terrain_objects
+        and water_object is None
+    ):
+        raise BC2Error(
+            f"Nothing of {level_scene.name} could be imported: "
+            f"{diagnostics[-1]['message']}"
+        )
     diagnostics = _deduplicate_diagnostics(diagnostics)
     summary = {
         "level": level_scene.name,
         "placements": len(created_objects),
+        "placements_without_mesh": missing_placements,
         "mesh_variants": len(mesh_by_variant),
         "unique_mesh_resources": len(
             {
@@ -8529,6 +8963,76 @@ def _create_level_scene(
         "diagnostics": tuple(diagnostics),
         "summary": summary,
     }
+
+
+_IMPORTED_DATA = (
+    "actions",
+    "armatures",
+    "collections",
+    "images",
+    "lights",
+    "materials",
+    "meshes",
+    "node_groups",
+    "objects",
+    "texts",
+    "worlds",
+)
+
+
+class _FileState:
+    """What an import changes in the open file, to undo a failed one."""
+
+    def __init__(self, context):
+        self.context = context
+        self.known = {
+            name: {item.session_uid for item in getattr(bpy.data, name)}
+            for name in _IMPORTED_DATA
+        }
+        scene = context.scene
+        self.world = scene.world
+        self.frame_rate = scene.render.fps, scene.render.fps_base
+        self.frames = scene.frame_start, scene.frame_end
+        self.frame = scene.frame_current, scene.frame_subframe
+        self.active = context.view_layer.objects.active
+        self.selected = tuple(context.selected_objects)
+
+    def restore(self):
+        """Remove data created since, and put the scene back."""
+        scene = self.context.scene
+        scene.world = self.world
+        bpy.data.batch_remove(
+            [
+                item
+                for name, known in self.known.items()
+                for item in getattr(bpy.data, name)
+                if item.session_uid not in known
+            ]
+        )
+        scene.render.fps, scene.render.fps_base = self.frame_rate
+        scene.frame_start, scene.frame_end = self.frames
+        if (scene.frame_current, scene.frame_subframe) != self.frame:
+            scene.frame_set(self.frame[0], subframe=self.frame[1])
+        for obj in self.selected:
+            obj.select_set(True)
+        self.context.view_layer.objects.active = self.active
+
+
+def _all_or_nothing(execute):
+    """Make the ``execute`` of an import leave nothing behind if it fails."""
+
+    @functools.wraps(execute)
+    def run(self, context):
+        state = _FileState(context)
+        result = None
+        try:
+            result = execute(self, context)
+        finally:
+            if result != {"FINISHED"}:
+                state.restore()
+        return result
+
+    return run
 
 
 def _report_import_result(
@@ -8653,20 +9157,9 @@ class BC2_UL_archives(UIList):
             row.label(text="", icon="ERROR")
 
 
-def _select_source(context, path: str):
-    settings = _settings(context)
+def _select_source(operator: Operator, context, path: str) -> set[str]:
     _preferences(context).source_path = path
-    settings.source_kind = ""
-    settings.archives.clear()
-    settings.assets.clear()
-    settings.total_results = 0
-    settings.indexed_asset_count = 0
-    settings.status = "Source selected; scanning"
-    _close_repository()
-    result = bpy.ops.bc2.scan_source("EXEC_DEFAULT")
-    if "RUNNING_MODAL" in result:
-        return {"FINISHED"}
-    return {"CANCELLED"}
+    return _run_scan(operator)
 
 
 class BC2_OT_choose_source(Operator, ImportHelper):
@@ -8681,7 +9174,7 @@ class BC2_OT_choose_source(Operator, ImportHelper):
     filter_glob: StringProperty(default="*", options={"HIDDEN"})
 
     def execute(self, context):
-        return _select_source(context, self.filepath)
+        return _select_source(self, context, self.filepath)
 
 
 class BC2_OT_choose_folder(Operator):
@@ -8700,7 +9193,7 @@ class BC2_OT_choose_folder(Operator):
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
-        return _select_source(context, self.directory)
+        return _select_source(self, context, self.directory)
 
 
 class BC2_OT_open_cache_directory(Operator):
@@ -8757,15 +9250,14 @@ class BC2_OT_scan_source(Operator):
         default="", options={"HIDDEN", "SKIP_SAVE"}
     )
     index_all: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+    rebuild: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+
+    _job = None
+    _timer = None
 
     def _start(self, context):
-        global _active_scan_cancel, _active_scan_thread
         settings = _settings(context)
-        if (
-            _active_scan_thread is not None
-            and _active_scan_thread.is_alive()
-        ):
-            settings.scan_in_progress = True
+        if _active_scan is not None:
             self.report({"WARNING"}, "A source scan is already running")
             return {"CANCELLED"}
 
@@ -8784,7 +9276,6 @@ class BC2_OT_scan_source(Operator):
 
         source_path = str(Path(source_path).resolve())
         cache_path = str(Path(cache_path).resolve())
-        index_all_pc = self.index_all
         target_archives = ()
         if self.target_level:
             try:
@@ -8805,51 +9296,41 @@ class BC2_OT_scan_source(Operator):
         elif self.target_archive:
             target_archives = (self.target_archive,)
         _close_repository()
+        if self.rebuild:
+            # The rows of the listed assets are about to be replaced.
+            _clear_source_lists(settings)
 
-        self._events = queue.Queue()
-        self._cancel_event = threading.Event()
-        self._worker = threading.Thread(
-            target=_scan_source_worker,
-            args=(
-                source_path,
-                cache_path,
-                index_all_pc,
-                self._events,
-                self._cancel_event,
-                target_archives,
-            ),
-            name="BC2 asset indexer",
-            daemon=True,
-        )
-        _active_scan_cancel = self._cancel_event
-        _active_scan_thread = self._worker
-        settings.scan_in_progress = True
         settings.status = (
             f"Starting background object indexing for {settings.map_name}"
             if self.target_level
             else f"Starting background indexing for {self.target_archive}"
             if self.target_archive
+            else "Rebuilding the asset catalog"
+            if self.rebuild
             else "Starting background source scan"
         )
-        context.window_manager.progress_begin(0, 1000)
+        self._job = _ScanJob(
+            source_path,
+            cache_path,
+            self.index_all,
+            target_archives=target_archives,
+            rebuild_catalog=self.rebuild,
+        )
+        _start_scan(context, self._job)
+        # The scan does not need this operator, which adds the Esc key and
+        # Blender's report messages while its window is open.
         self._timer = context.window_manager.event_timer_add(
             0.1,
             window=context.window,
         )
         context.window_manager.modal_handler_add(self)
-        self._worker.start()
         return {"RUNNING_MODAL"}
 
-    def _finish(self, context):
-        global _active_scan_cancel, _active_scan_thread
-        if getattr(self, "_timer", None) is not None:
+    def cancel(self, context):
+        """Stop watching; closing the window does not end the scan."""
+        if self._timer is not None:
             context.window_manager.event_timer_remove(self._timer)
             self._timer = None
-        context.window_manager.progress_end()
-        _settings(context).scan_in_progress = False
-        if _active_scan_thread is getattr(self, "_worker", None):
-            _active_scan_thread = None
-            _active_scan_cancel = None
 
     def invoke(self, context, event):
         return self._start(context)
@@ -8858,57 +9339,15 @@ class BC2_OT_scan_source(Operator):
         return self._start(context)
 
     def modal(self, context, event):
-        settings = _settings(context)
+        if _active_scan is not self._job:
+            self.cancel(context)
+            for kind, message in self._job.reports:
+                self.report(kind, message)
+            return {"FINISHED"}
         if event.type == "ESC":
-            self._cancel_event.set()
-            settings.status = "Cancelling source preparation or archive indexing"
+            _cancel_scan(context, self._job)
             return {"RUNNING_MODAL"}
-        if event.type != "TIMER":
-            return {"PASS_THROUGH"}
-
-        terminal = None
-        while True:
-            try:
-                message = self._events.get_nowait()
-            except queue.Empty:
-                break
-            if message[0] == "progress":
-                _, phase, current, total, label = message
-                fraction = current / max(1, total)
-                context.window_manager.progress_update(
-                    int(fraction * 1000)
-                )
-                settings.status = (
-                    f"{phase} {current:,}/{total:,}: {label}"
-                )
-            else:
-                terminal = message
-
-        if terminal is None:
-            return {"RUNNING_MODAL"}
-
-        self._finish(context)
-        kind, payload = terminal
-        if kind == "aborted":
-            settings.status = payload
-            self.report({"WARNING"}, payload)
-            return {"CANCELLED"}
-        if kind == "error":
-            settings.status = payload
-            self.report({"ERROR"}, payload)
-            return {"CANCELLED"}
-        try:
-            _apply_scan_result(
-                context,
-                self,
-                payload,
-                cancelled=kind == "cancelled",
-            )
-        except (BC2Error, OSError, RuntimeError, ValueError) as exc:
-            settings.status = str(exc)
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        return {"CANCELLED"} if kind == "cancelled" else {"FINISHED"}
+        return {"PASS_THROUGH"}
 
 
 class BC2_OT_cancel_scan(Operator):
@@ -8917,14 +9356,33 @@ class BC2_OT_cancel_scan(Operator):
     bl_description = "Cancel source preparation or stop after the current archive"
 
     def execute(self, context):
-        if _active_scan_cancel is None:
+        if _active_scan is None:
             self.report({"WARNING"}, "No source scan is running")
             return {"CANCELLED"}
-        _active_scan_cancel.set()
-        settings = _settings(context)
-        settings.status = "Cancelling source preparation or archive indexing"
-        self.report({"INFO"}, settings.status)
+        _cancel_scan(context, _active_scan)
+        self.report({"INFO"}, _settings(context).status)
         return {"FINISHED"}
+
+
+class BC2_OT_rebuild_catalog(Operator):
+    bl_idname = "bc2.rebuild_catalog"
+    bl_label = "Rebuild Catalog"
+    bl_description = (
+        "Discard the catalog of this source and scan it again, for example "
+        "when the catalog is damaged. Extracted files stay in the cache"
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self,
+            event,
+            title="Rebuild Catalog",
+            message="Archives that were indexed must be indexed again.",
+            confirm_text="Rebuild",
+        )
+
+    def execute(self, context):
+        return _run_scan(self, rebuild=True)
 
 
 class BC2_OT_refresh_archives(Operator):
@@ -8950,14 +9408,8 @@ class BC2_OT_index_archive(Operator):
     def execute(self, context):
         try:
             archive = _selected_archive(_settings(context))
-            result = bpy.ops.bc2.scan_source(
-                "EXEC_DEFAULT",
-                target_archive=archive.path,
-            )
-            if "RUNNING_MODAL" in result:
-                return {"FINISHED"}
-            return {"CANCELLED"}
-        except (BC2Error, OSError) as exc:
+            return _run_scan(self, target_archive=archive.path)
+        except BC2Error as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
@@ -8971,6 +9423,7 @@ class BC2_OT_import_map(Operator):
     )
     bl_options = {"REGISTER", "UNDO"}
 
+    @_all_or_nothing
     def execute(self, context):
         settings = _settings(context)
         window_manager = context.window_manager
@@ -9044,9 +9497,15 @@ class BC2_OT_import_map(Operator):
                     f"{summary['heightfields']:,} terrain tiles"
                 ),
                 summary["diagnostics"],
+                (
+                    f"{summary['placements_without_mesh']:,} object(s) left "
+                    "out because their mesh could not be read"
+                    if summary["placements_without_mesh"]
+                    else ""
+                ),
             )
             return {"FINISHED"}
-        except (BC2Error, OSError, RuntimeError, ValueError) as exc:
+        except _RESOURCE_ERRORS as exc:
             settings.status = str(exc)
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -9145,6 +9604,7 @@ def _draw_import_settings(layout, settings: BC2Settings):
     gameplay = layout.row()
     gameplay.active = settings.import_related_animations
     gameplay.prop(settings, "import_core_gameplay_animations")
+    layout.prop(settings, "match_scene_to_animation")
     layout.prop(settings, "axis_conversion")
     layout.prop(settings, "flip_v")
     layout.prop(settings, "unit_scale")
@@ -9200,6 +9660,7 @@ class BC2_OT_import_selected(Operator):
     )
     bl_options = {"REGISTER", "UNDO"}
 
+    @_all_or_nothing
     def execute(self, context):
         settings = _settings(context)
         try:
@@ -9475,7 +9936,7 @@ class BC2_OT_import_selected(Operator):
                     f"Extracted unsupported resource to {path}",
                 )
             return {"FINISHED"}
-        except (BC2Error, OSError, ValueError) as exc:
+        except _RESOURCE_ERRORS as exc:
             settings.status = str(exc)
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -9578,6 +10039,10 @@ class BC2_PT_source(Panel):
                 BC2_OT_cancel_scan.bl_idname,
                 text="Cancel After Current Archive",
                 icon="CANCEL",
+            )
+        else:
+            layout.operator(
+                BC2_OT_rebuild_catalog.bl_idname, icon="FILE_REFRESH"
             )
         if settings.source_kind:
             layout.label(text=settings.source_kind, icon="CHECKMARK")
@@ -9746,6 +10211,7 @@ CLASSES = (
     BC2_OT_reset_import_options,
     BC2_OT_scan_source,
     BC2_OT_cancel_scan,
+    BC2_OT_rebuild_catalog,
     BC2_OT_refresh_archives,
     BC2_OT_index_archive,
     BC2_OT_import_map,
@@ -9769,12 +10235,20 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.bc2_settings = PointerProperty(type=BC2Settings)
     bpy.types.TOPBAR_MT_file_import.append(_draw_import_menu)
+    bpy.app.handlers.load_pre.append(_keep_settings)
+    bpy.app.handlers.load_post.append(_restore_settings)
 
 
 def unregister():
-    if _active_scan_cancel is not None:
-        _active_scan_cancel.set()
+    global _active_scan
+    if _active_scan is not None:
+        _active_scan.cancel_event.set()
+        _active_scan = None
+    if bpy.app.timers.is_registered(_watch_scan):
+        bpy.app.timers.unregister(_watch_scan)
     _close_repository()
+    bpy.app.handlers.load_post.remove(_restore_settings)
+    bpy.app.handlers.load_pre.remove(_keep_settings)
     bpy.types.TOPBAR_MT_file_import.remove(_draw_import_menu)
     del bpy.types.WindowManager.bc2_settings
     for cls in reversed(CLASSES):

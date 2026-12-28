@@ -70,9 +70,14 @@ and expands the effective size to the last active entry. Larger discrepancies
 remain errors. This is a compatibility policy, not proof of padding semantics.
 
 A damaged gzip stream, in the metadata or the payload, is reported as corrupt
-data. **Index All** records that archive as failed and continues with the next
-one. Errors while writing to the cache, such as a full disk, are reported as
+data. This includes the CRC-32 and length stored at its end, which are checked
+when a whole payload is unpacked. Reading a single entry stops before them, so
+damage that still decompresses is not noticed there. **Index All** records a
+damaged archive as failed and continues with the next one. Errors while writing to the cache, such as a full disk, are reported as
 they are.
+
+**Verified:** the checksums match on all 1,012 compressed archives of an
+installed PC game and all 85 archives of the BF1943 package.
 
 See [`fbrb.py`](../../bc2_frostbite_importer/core/fbrb.py).
 
@@ -83,6 +88,12 @@ The SQLite catalog stores:
 - source fingerprint and platform;
 - archive path, source locator, size, indexing state, payload facts, and error;
 - active resource path, type, category, payload offset, both sizes, and flags.
+
+The catalog also stores its schema version. One written with another version is
+emptied, and the next scan fills it again. A source counts as scanned only once
+its whole archive list is stored, so an interrupted scan starts over. A catalog
+that SQLite cannot read is reported as damaged; **Rebuild Catalog** deletes and
+rescans it. Extracted archives and textures are separate files and stay.
 
 Deleted records are intentionally omitted from the asset browser. Resource
 categories are derived from the type string, with non-resource `.dbx`,

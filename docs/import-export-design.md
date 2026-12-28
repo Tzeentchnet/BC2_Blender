@@ -288,9 +288,13 @@ The external encoder uses these source-reviewed interpretations:
 | `524` | Four byte indices | 4 |
 | `780` | Four byte weights | 4 |
 | `264` | Half-float position XYZW | 8 |
-| `8` | Eight-byte null/default field | 8 |
-| `4` | Unknown 16-byte field | 16 |
+| `8` | Eight-byte null/default field; the importer reads four half-floats | 8 |
+| `4` | Unknown 16-byte field; the importer reads four floats | 16 |
 | `12` | Unknown four-byte field | 4 |
+
+Codes `8` and `4` are not padding. Retail shaders use them as colors or blend
+weights, so a writer must keep their values; see
+[PC vertex values](shaders-and-materials.md#pc-vertex-values).
 
 These codes are PC shader-database evidence. The external interpretations are
 not complete semantic names or an exporter-safe declaration specification.

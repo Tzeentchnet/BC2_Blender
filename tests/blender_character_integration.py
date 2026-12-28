@@ -58,6 +58,7 @@ def _settings():
             "create_diagnostics": True,
             "import_related_animations": False,
             "import_core_gameplay_animations": False,
+            "match_scene_to_animation": True,
         },
     )()
 

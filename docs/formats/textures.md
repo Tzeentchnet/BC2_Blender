@@ -178,7 +178,8 @@ Do not infer any of the following from `DXT5` alone:
 
 The validated MedKit detail normal is DXT5nm-style data with X in alpha and Y
 in green. Its correct interpretation comes from the compiled shader, not from
-the texture header. See [Shaders and materials](../shaders-and-materials.md).
+the texture header. In the PC character shaders of `MP_001`, DXT5 normal maps
+have X in alpha and DXT1 ones have X in red. See [Shaders and materials](../shaders-and-materials.md).
 
 ## Blender image loading
 

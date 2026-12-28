@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import struct
 import sys
 import tempfile
+import threading
+import time
 import traceback
 from dataclasses import replace
 from pathlib import Path
@@ -24,10 +27,11 @@ sys.path.insert(0, str(ROOT))
 from bc2_frostbite_importer import blender_addon
 from bc2_frostbite_importer.core.assembly import AssemblyPart
 from bc2_frostbite_importer.core.dbx import DbxDocument, DbxElement
-from bc2_frostbite_importer.core.errors import BC2Error
+from bc2_frostbite_importer.core.errors import BC2Error, ExtractionError
 from bc2_frostbite_importer.core.level import (
     FrostbiteTransform,
     LevelPlacement,
+    LevelScene,
     MeshDefinition,
     SurfaceShader,
 )
@@ -203,6 +207,7 @@ def _test_settings_registration(context):
             default_import_vehicle_assemblies=False,
             default_import_related_animations=False,
             default_import_core_gameplay_animations=False,
+            default_match_scene_to_animation=True,
         )
         blender_addon._apply_preference_defaults(
             settings,
@@ -221,6 +226,7 @@ def _test_settings_registration(context):
             or settings.import_vehicle_assemblies is not False
             or settings.import_related_animations is not False
             or settings.import_core_gameplay_animations is not False
+            or settings.match_scene_to_animation is not True
         ):
             raise AssertionError("Preference defaults were not copied")
         settings.unit_scale = 7.0
@@ -514,6 +520,170 @@ def _test_settings_registration(context):
         blender_addon.unregister()
     if hasattr(bpy.types.WindowManager, "bc2_settings"):
         raise AssertionError("WindowManager session settings were not unregistered")
+
+
+def _finish_scan():
+    """Do what Blender's timer does while a scan runs, without a window."""
+    deadline = time.monotonic() + 30
+    while blender_addon._watch_scan() is not None:
+        if time.monotonic() > deadline:
+            raise AssertionError("The background scan did not end")
+        time.sleep(0.01)
+
+
+def _test_background_scan(context):
+    """A scan ends by itself, whatever became of the window that started it."""
+
+    release = threading.Event()
+    opened = []
+
+    class SlowRepository:
+        kind = "PC_ISO"
+        indexes_archives_during_scan = False
+
+        def __init__(self, _source_path, _cache_path, **options):
+            opened.append(options["rebuild_catalog"])
+            release.wait(30)
+            if len(opened) == 3:
+                raise sqlite3.OperationalError("database is locked")
+
+        def needs_scan(self):
+            return False
+
+        def close(self):
+            pass
+
+    preferences = SimpleNamespace(
+        source_path="Synthetic.iso", cache_directory="SyntheticCache"
+    )
+    applied = []
+
+    def apply_result(_context, job, _result, *, cancelled):
+        applied.append(cancelled)
+        job.report({"INFO"}, "Applied")
+
+    blender_addon.register()
+    try:
+        settings = context.window_manager.bc2_settings
+        settings.defaults_initialized = True
+
+        def start(**options):
+            job = blender_addon._ScanJob(
+                "Synthetic.iso", "SyntheticCache", False, **options
+            )
+            release.clear()
+            blender_addon._start_scan(context, job)
+            if not settings.scan_in_progress:
+                raise AssertionError("A running scan is not shown")
+            return job
+
+        with (
+            patch.object(blender_addon, "AssetRepository", SlowRepository),
+            patch.object(
+                blender_addon, "_preferences", lambda _context: preferences
+            ),
+            patch.object(blender_addon, "_apply_scan_result", apply_result),
+        ):
+            for rebuild in (False, True):
+                job = start(rebuild_catalog=rebuild)
+                if blender_addon._watch_scan() is None:
+                    raise AssertionError("The scan was given up")
+                release.set()
+                _finish_scan()
+                if job.reports != [({"INFO"}, "Applied")]:
+                    raise AssertionError(f"Lost scan report: {job.reports}")
+
+            job = start()
+            release.set()
+            _finish_scan()
+            if (
+                job.reports != [({"ERROR"}, "database is locked")]
+                or settings.status != "database is locked"
+            ):
+                raise AssertionError(f"Lost scan error: {job.reports}")
+
+            job = start()
+            if bpy.ops.bc2.cancel_scan() != {"FINISHED"}:
+                raise AssertionError("The scan could not be cancelled")
+            release.set()
+            _finish_scan()
+
+            if settings.scan_in_progress:
+                raise AssertionError("The scan buttons stay disabled")
+            if opened != [False, True, False, False]:
+                raise AssertionError(f"Wrong rebuild options: {opened}")
+            if applied != [False, False, True]:
+                raise AssertionError(f"Wrong scan results: {applied}")
+
+            start()
+    finally:
+        # Removing the add-on ends the scan it left running.
+        blender_addon.unregister()
+        release.set()
+    if blender_addon._active_scan is not None or not job.cancel_event.is_set():
+        raise AssertionError("The add-on left a scan running")
+    if bpy.app.timers.is_registered(blender_addon._watch_scan):
+        raise AssertionError("The add-on left its timer running")
+
+
+def _test_settings_survive_opening_a_file():
+    """Opening a file keeps the session's settings and not the file's."""
+
+    def settings():
+        return bpy.context.window_manager.bc2_settings
+
+    preferences = SimpleNamespace(source_path="", cache_directory="")
+    blender_addon.register()
+    try:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(
+                blender_addon, "_preferences", lambda _context: preferences
+            ),
+        ):
+            path = str(Path(directory) / "Other.blend")
+            settings().unit_scale = 7.0
+            settings().status = "From the file"
+            settings().available_maps.add().name = "OTHER"
+            bpy.ops.wm.save_as_mainfile(filepath=path)
+
+            settings().defaults_initialized = True
+            settings().unit_scale = 2.5
+            settings().material_mode = "MATERIALS_ONLY"
+            settings().source_kind = "PC_ISO"
+            settings().status = "From the session"
+            settings().available_maps.clear()
+            for name in ("MP_001", "MP_002"):
+                settings().available_maps.add().name = name
+            archive = settings().archives.add()
+            archive.path = "Dist/Test.fbrb"
+            archive.asset_count = 12
+            expected = blender_addon._property_values(settings())
+            if "scan_in_progress" in expected:
+                raise AssertionError("The scan state is remembered")
+
+            for load_ui in (True, False):
+                bpy.ops.wm.open_mainfile(filepath=path, load_ui=load_ui)
+                actual = blender_addon._property_values(settings())
+                if actual != expected:
+                    raise AssertionError(f"Lost settings: {actual}")
+
+            # The same handlers when Blender replaces the window manager.
+            blender_addon._keep_settings(path)
+            settings().unit_scale = 1.0
+            settings().source_kind = ""
+            settings().available_maps.clear()
+            blender_addon._restore_settings(path)
+            if blender_addon._property_values(settings()) != expected:
+                raise AssertionError("The settings were not restored")
+    finally:
+        blender_addon.unregister()
+    for handlers in (
+        bpy.app.handlers.load_pre,
+        bpy.app.handlers.load_post,
+    ):
+        if any(item.__module__ == blender_addon.__name__ for item in handlers):
+            raise AssertionError("A file handler is still registered")
 
 
 def _test_map_selection_by_source(
@@ -918,7 +1088,7 @@ def _test_operator_options():
     blender_addon.register()
     try:
         properties = bpy.ops.bc2.scan_source.get_rna_type().properties
-        for name in ("target_level", "target_archive", "index_all"):
+        for name in ("target_level", "target_archive", "index_all", "rebuild"):
             if not properties[name].is_skip_save:
                 raise AssertionError(f"Scan option {name} is remembered")
     finally:
@@ -1390,6 +1560,12 @@ def _test_expression_nodes():
             node("slope", 2),
             graph.equal(node("floor", x), constant(1.0)),
         ),
+        # Vertex values, for example the weights of blended layers.
+        (
+            node("mesh_value", 8, 8, 1),
+            node("mesh_value", 8, 8, 3),
+            graph.mul(node("mesh_value", 20, 4, 0), constant(0.5)),
+        ),
         # Object shaders: the mesh is moved before this one is drawn.
         (
             graph.mul(x, constant(0.1)),
@@ -1427,6 +1603,22 @@ def _test_expression_nodes():
     mesh.uv_layers.new(name="UV1").data.foreach_set(
         "uv", [value for pz in (-1, 5, 5, -1) for value in (0, 1 - pz * 0.1)]
     )
+    corners = ((-1, -1), (-1, 5), (5, 5), (5, -1))
+    subset = MeshSubset(
+        name="Expression test",
+        positions=((0.0, 0.0, 0.0),) * 4,
+        faces=(),
+        uvs=(),
+        influences=(),
+        vertex_stride=36,
+        vertex_data=b"".join(
+            struct.pack("<8x4e4x4f", 9, px * 0.1, 9, pz * 0.2, pz, 9, 9, 9)
+            for px, pz in corners
+        ),
+    )
+    reader = bpy.data.materials.new("Expression test values")
+    reader["bc2_vertex_values"] = "[[8,8],[20,4]]"
+    blender_addon._add_vertex_values(mesh, "<", (subset,), (reader,))
     test_object = bpy.data.objects.new("Expression test", mesh)
     scene.collection.objects.link(test_object)
     image = bpy.data.images.new("Expression test", 4, 4, alpha=True)
@@ -1496,6 +1688,12 @@ def _test_expression_nodes():
                             return (-0.5, 1, 0.25)[args[0]] / 1.3125**0.5
                         if op == "mesh_uv":
                             return pz * 0.1
+                        if op == "mesh_value":
+                            return {
+                                (8, 1): px * 0.1,
+                                (8, 3): pz * 0.2,
+                                (20, 0): pz,
+                            }[args[0], args[2]]
                         if op == "slope":
                             return (0.5, None, -0.25)[args[0]]
                         if op == "mask":
@@ -2314,6 +2512,198 @@ def _test_linked_map_geometry(context):
     _assert_vector(objects[1].location, (8.0, -12.0, 10.0))
 
 
+def _data_names():
+    return {
+        name: sorted(item.name for item in getattr(bpy.data, name))
+        for name in blender_addon._IMPORTED_DATA
+    }
+
+
+def _test_damaged_map(context):
+    """Damaged resources leave out what they hold, not the whole map."""
+    subset = MeshSubset(
+        name="Body",
+        positions=((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        faces=((0, 1, 2),),
+        uvs=((0.0, 0.0),) * 3,
+        influences=((),) * 3,
+        vertex_stride=32,
+    )
+    heightfield = bytearray(49 + 32)
+    struct.pack_into(
+        "<6f6IB", heightfield, 0, -2, 0, -2, 2, 65535, 2, 4, 0, 0, 1024, 0, 1, 0
+    )
+    files = {"Good_data.res": b"mesh", "Good.Heightfield-0.res": heightfield}
+
+    def read_asset_path(path, **_):
+        if path not in files:
+            raise ExtractionError(f"damaged {path}")
+        return {"path": path, "archive_path": "A", "platform": "pc"}, bytes(
+            files[path]
+        )
+
+    repository = SimpleNamespace(
+        catalog=SimpleNamespace(find_asset=lambda *_: {"id": 1}),
+        read_asset_path=read_asset_path,
+        read_shader_database=lambda _id: struct.unpack("<I", b""),
+    )
+    definitions = tuple(
+        MeshDefinition(
+            key=name,
+            reference=f"{name}/GUID",
+            name=name,
+            mesh_data_path=f"{name}_data.res",
+            shader_set_reference=None,
+            surfaces=(SurfaceShader("Body", "Shader/GUID", "Mesh/Shader"),),
+        )
+        for name in ("Good", "Bad", "Broken")
+    )
+    files["Broken_data.res"] = b"broken"
+    placements = tuple(
+        LevelPlacement(
+            guid=str(index),
+            name=key,
+            source="reference",
+            entity_type="Static",
+            reference=key,
+            mesh_key=key,
+            transform=_map_transform(1.0, 2.0, 3.0),
+            enumeration=index,
+        )
+        for index, key in enumerate(("Bad", "Good", "Bad", "Broken"))
+    )
+    scene = LevelScene(
+        name="TEST",
+        placements=placements,
+        meshes=definitions,
+        terrain_transform=None,
+        heightfield_paths=("Bad.Heightfield-0.res", "Good.Heightfield-0.res"),
+        terrain_material_map_path="Bad.MaterialMap.res",
+        water_mesh_path="Bad.Water.Mesh.res",
+        shader_database_path="Bad.Shaders.res",
+        issues=(),
+        visual_terrain_path="Bad.Visual.res",
+    )
+    settings = SimpleNamespace(
+        axis_conversion=True,
+        unit_scale=1.0,
+        flip_v=True,
+        include_z_only=False,
+        terrain_resolution=4,
+        material_mode="FULL",
+        create_diagnostics=False,
+    )
+
+    def parse(raw, *_, **__):
+        if raw != b"broken":
+            return MeshAsset(1, "<", (subset,))
+        # Blender refuses these faces after the mesh was created.
+        return MeshAsset(1, "<", (replace(subset, faces=((0, 1),)),))
+
+    before = _data_names()
+    known = set(bpy.data.collections)
+    with patch.object(blender_addon, "parse_meshdata", parse):
+        result = blender_addon._create_level_scene(
+            context, repository, scene, (), settings
+        )
+        codes = {item["code"] for item in result["diagnostics"]}
+        summary = result["summary"]
+        if codes != {
+            "shader_database_unsupported",
+            "shader_database_unavailable",
+            "mesh_unsupported",
+            "heightfield_unsupported",
+            "visual_terrain_unsupported",
+            "terrain_material_map_unsupported",
+            "water_unsupported",
+        }:
+            raise AssertionError(f"Damaged map reported {codes}")
+        if (
+            summary["placements"],
+            summary["placements_without_mesh"],
+            summary["heightfields"],
+        ) != (1, 3, 1):
+            raise AssertionError(f"Damaged map gave {summary}")
+        if len(bpy.data.meshes) != len(before["meshes"]) + 2:
+            raise AssertionError("A damaged mesh was left behind")
+        for collection in set(bpy.data.collections) - known:
+            bpy.data.collections.remove(collection)
+
+        files.clear()
+        try:
+            blender_addon._create_level_scene(
+                context, repository, scene, (), settings
+            )
+        except BC2Error as exc:
+            if "Nothing of TEST could be imported" not in str(exc):
+                raise
+        else:
+            raise AssertionError("A map without any content was imported")
+
+
+def _test_failed_import(context):
+    """An import that fails leaves the file as it was."""
+    scene = context.scene
+    marker = bpy.data.objects.new("Kept", None)
+    scene.collection.objects.link(marker)
+    context.view_layer.objects.active = marker
+    marker.select_set(True)
+    scene.world = bpy.data.worlds.new("Kept")
+    scene.render.fps, scene.frame_end = 25, 99
+    scene.frame_set(7)
+    selected = set(context.selected_objects)
+    before = _data_names()
+    reports = []
+
+    def partial_import(*_args, **_kwargs):
+        mesh = bpy.data.meshes.new("Partial")
+        mesh.materials.append(bpy.data.materials.new("Partial"))
+        obj = bpy.data.objects.new("Partial", mesh)
+        collection = bpy.data.collections.new("Partial")
+        scene.collection.children.link(collection)
+        collection.objects.link(obj)
+        context.view_layer.objects.active = obj
+        marker.select_set(False)
+        scene.world = bpy.data.worlds.new("Partial")
+        bpy.data.actions.new("Partial").use_fake_user = True
+        scene.render.fps, scene.frame_end = 30, 5
+        scene.frame_set(1)
+        raise failure
+
+    settings = SimpleNamespace(map_name="MP_001", status="")
+    operator = SimpleNamespace(
+        report=lambda severity, message: reports.append((severity, message))
+    )
+    for failure in (ExtractionError("bad archive"), struct.error("short")):
+        for operator_class in (
+            blender_addon.BC2_OT_import_map,
+            blender_addon.BC2_OT_import_selected,
+        ):
+            with patch.multiple(
+                blender_addon,
+                _settings=lambda _: settings,
+                _get_repository=lambda _: SimpleNamespace(kind="PC_ISO"),
+                _selected_asset=partial_import,
+                index_level_archives=lambda *_: (),
+                LevelResolver=partial_import,
+            ):
+                result = operator_class.execute(operator, context)
+            if result != {"CANCELLED"} or reports.pop() != (
+                {"ERROR"}, str(failure)
+            ):
+                raise AssertionError("A failed import was not reported")
+            if _data_names() != before:
+                raise AssertionError("A failed import left data behind")
+            if (
+                context.view_layer.objects.active != marker
+                or set(context.selected_objects) != selected
+                or scene.world.name != "Kept"
+                or (scene.render.fps, scene.frame_end, scene.frame_current)
+                != (25, 99, 7)
+            ):
+                raise AssertionError("A failed import changed the scene")
+
+
 def _test_destroyed_map_parts():
     def subset(name, parts):
         count = 3 * len(parts)
@@ -2544,6 +2934,19 @@ def _test_verified_normal_graph():
         for node in nodes
     ):
         raise AssertionError("DXT5nm graph does not apply detail weight 0.4")
+
+    detail = "Textures/_GENERAL/Nm_General_001"
+    for shader_key, path, expected in (
+        ("A_Mesh/Objects/Weapons/Handheld/MedKit/Shaders/plastic", detail, True),
+        ("A_Mesh/Objects/Weapons/Handheld/AmmoBox/Shaders/Plastic", detail, True),
+        ("A_Mesh/Objects/Weapons/Handheld/Knife/Shaders/Plastic", detail, False),
+        ("A_Mesh/Objects/Weapons/Handheld/MedKit/Shaders/plastic", "Other", False),
+    ):
+        if (
+            blender_addon._has_weighted_detail_normal(shader_key, path)
+            is not expected
+        ):
+            raise AssertionError(f"Wrong detail normal for {shader_key}")
 
     for build in (
         blender_addon._dxt5nm_output,
@@ -4064,6 +4467,10 @@ def _test_character_material_graph():
     texture_nodes = []
     for binding, role in zip(bindings, roles):
         node = nodes.new("ShaderNodeTexImage")
+        node.image = bpy.data.images.new(f"BC2 Character {role}", 4, 4)
+        node.image["bc2_texture_format"] = (
+            "DXT5" if role == "DETAIL_NORMAL" else "DXT1"
+        )
         texture_nodes.append((binding, role, node))
     color_output, _, model = blender_addon._character_color_output(
         nodes,
@@ -4085,6 +4492,29 @@ def _test_character_material_graph():
         raise AssertionError("Character color graph omitted shader layers")
     if "red/green" not in normal_model or "alpha/green" not in normal_model:
         raise AssertionError("Character normal packing is incorrect")
+    for texture_format, x_socket in (("DXT1", "Red"), ("DXT5", "Alpha")):
+        image = nodes.new("ShaderNodeTexImage")
+        image.image = bpy.data.images.new("BC2 Character Normal", 4, 4)
+        image.image["bc2_texture_format"] = texture_format
+        output, _ = blender_addon._character_packed_normal(
+            nodes, links, image
+        )
+        sources, seen = [output], set()
+        while sources:
+            for socket in sources.pop().node.inputs:
+                for link in socket.links:
+                    if link.from_socket not in seen:
+                        seen.add(link.from_socket)
+                        sources.append(link.from_socket)
+        used = {
+            socket.name
+            for socket in seen
+            if socket.node.type in ("SEPARATE_COLOR", "TEX_IMAGE")
+        } - {"Color"}
+        if used != {x_socket, "Green"}:
+            raise AssertionError(
+                f"{texture_format} character normal reads {used}"
+            )
     if not any(
         node.type == "VECT_MATH"
         and node.operation == "NORMALIZE"
@@ -4241,6 +4671,7 @@ def _test_armature_and_action(context):
         flip_v=True,
         import_related_animations=True,
         import_core_gameplay_animations=True,
+        match_scene_to_animation=False,
     )
     asset = {
         "path": "Characters/Test/Skeleton.res",
@@ -4324,21 +4755,68 @@ def _test_armature_and_action(context):
             ),
         ),
     )
+    # A clip of 2 samples a second in a scene of 24 frames a second.
+    scene = context.scene
+    scene.render.fps, scene.render.fps_base = 24, 1.0
+    scene.frame_start, scene.frame_end = 5, 77
+    scene.frame_set(9)
+
+    def timeline():
+        return (
+            scene.render.fps / scene.render.fps_base,
+            scene.frame_start,
+            scene.frame_end,
+            scene.frame_current,
+        )
+
+    before = timeline()
+    # The clip uses the scale of the armature, not one that was set later.
+    settings.unit_scale = 5.0
     action = blender_addon._create_animation_action(
         context, armature, skeleton, animation, settings
     )
+    blender_addon._show_animation_action(context, armature, action, settings)
+    if timeline() != before:
+        raise AssertionError(f"Importing a clip changed the scene: {timeline()}")
+    keys = {
+        point.co[0]
+        for curve in action.layers[0].strips[0].channelbags[0].fcurves
+        for point in curve.keyframe_points
+    }
+    if keys != {1.0, 13.0, 25.0}:
+        raise AssertionError(f"Clip keys are not at source speed: {keys}")
     if len(action.slots) != 1 or len(action.layers) != 1:
         raise AssertionError("Blender 5.2 Action slots/layers were not created")
     channelbag = action.layers[0].strips[0].channelbags[0]
     if len(channelbag.fcurves) != 20:
         raise AssertionError("Synthetic Action has the wrong F-Curve count")
-    context.scene.frame_set(3)
+    context.scene.frame_set(25)
     _assert_vector(armature.pose.bones["root"].matrix.translation, (2.0, 0.0, 0.0))
     _assert_vector(
         armature.pose.bones["child"].matrix.translation,
         (4.0, 0.0, 2.0),
     )
     _assert_vector(armature.pose.bones["child"].scale, (0.8, 0.8, 0.8))
+
+    action_count = len(bpy.data.actions)
+    context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode="EDIT")
+    armature.data.edit_bones["child"].translate(Vector((0.0, 0.5, 0.0)))
+    bpy.ops.object.mode_set(mode="OBJECT")
+    try:
+        blender_addon._create_animation_action(
+            context, armature, skeleton, animation, settings
+        )
+    except BC2Error as exc:
+        if "rest pose" not in str(exc):
+            raise
+    else:
+        raise AssertionError("A clip was put on a changed rest pose")
+    if len(bpy.data.actions) != action_count:
+        raise AssertionError("A failed clip left an action behind")
+    bpy.ops.object.mode_set(mode="EDIT")
+    armature.data.edit_bones["child"].translate(Vector((0.0, -0.5, 0.0)))
+    bpy.ops.object.mode_set(mode="OBJECT")
 
     additive_translation = GrannyCurve(
         "DaK32fC32f",
@@ -4412,9 +4890,12 @@ def _test_armature_and_action(context):
         != "SyntheticFacePose"
     ):
         raise AssertionError("Baked additive Action metadata is incorrect")
+    blender_addon._show_animation_action(
+        context, armature, additive_action, settings
+    )
     context.scene.frame_set(1)
     _assert_vector(armature.pose.bones["child"].location, (0.0, 0.0, 0.0))
-    context.scene.frame_set(3)
+    context.scene.frame_set(25)
     _assert_vector(armature.pose.bones["child"].location, (0.0, 0.0, 2.0))
 
     related_asset = {
@@ -4610,11 +5091,23 @@ def _test_armature_and_action(context):
     if "1 archive(s) remain unindexed" not in warning:
         raise AssertionError("Partial related animation coverage was not reported")
 
+    # With the option on, the scene takes over the rate and range of the clip.
+    settings.match_scene_to_animation = True
+    blender_addon._match_frame_rate(context, animation, settings)
+    matched = blender_addon._create_animation_action(
+        context, armature, skeleton, animation, settings
+    )
+    blender_addon._show_animation_action(context, armature, matched, settings)
+    if timeline() != (2.0, 1, 3, 1):
+        raise AssertionError(f"The scene does not match the clip: {timeline()}")
+
 
 def main():
     if blender_addon._np is None:
         raise AssertionError("Blender NumPy is unavailable")
     _test_settings_registration(bpy.context)
+    _test_background_scan(bpy.context)
+    _test_settings_survive_opening_a_file()
     _test_import_policies(bpy.context)
     _test_operator_options()
     _test_direct_mesh_set_dispatch(bpy.context)
@@ -4630,6 +5123,8 @@ def main():
     _test_stored_normals()
     _test_source_render_state()
     _test_linked_map_geometry(bpy.context)
+    _test_damaged_map(bpy.context)
+    _test_failed_import(bpy.context)
     _test_destroyed_map_parts()
     _test_standalone_destruction_state()
     _test_verified_normal_graph()

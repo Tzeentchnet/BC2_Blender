@@ -329,7 +329,9 @@ not been checked on BF1943 media.
 
 A PC level is offered in the add-on's map picker when the MSI archive catalog
 contains both `Dist/win32/levels/<name>/level-00.fbrb` and
-`terrain-00.fbrb`. This implemented discovery rule found 33 candidates on the
+`terrain-00.fbrb`. Names ending in `_common` are left out: `mp2_common` and
+`nam_common` have such a pair in an installed game but are shared assets without
+a level document. This implemented discovery rule found 33 candidates on the
 validated retail disc without extracting their FbRB contents. Discovery alone
 is only a selection heuristic; the separate all-map audit described below is
 the evidence that the current resolver/material path completes on this sample.
@@ -416,6 +418,16 @@ The direct path produces:
 
 The 24 nonvisual references are reported in import diagnostics rather than
 represented by success-shaped placeholder meshes.
+
+**Implemented:** a placement, blueprint, mesh, or shader set that cannot be read
+leaves out only what depends on it, with one entry per reference in the
+diagnostics. A group member without a readable mesh is skipped, and the members
+after it keep their own transforms. A group whose counts do not agree is left
+out as a whole, because its transforms can no longer be assigned. Unreadable
+terrain, water, or weather is left out in the same way. The import fails when
+the level document itself cannot be read or when nothing at all could be
+created. The [user guide](../user-guide.md#complete-map-organization) lists the
+codes.
 
 An entity or placement can provide a `MeshShaderSet` override. That override is
 part of the resolved mesh-variant key because identical geometry can use
@@ -634,9 +646,10 @@ BC2_<LEVEL>
 ```
 
 The Diagnostics collection contains an empty pointing to a JSON Text datablock.
-That text records counts and all unresolved nonvisual, shader, texture, and
-surface issues. Source references, entity types, enumerations, and the original
-16 transform values are retained as custom properties on placed objects.
+That text records counts, all unresolved nonvisual, shader, texture, and surface
+issues, and every resource that was left out. Source references, entity types,
+enumerations, and the original 16 transform values are retained as custom
+properties on placed objects.
 
 The saved validation scene reopens with these collection counts:
 

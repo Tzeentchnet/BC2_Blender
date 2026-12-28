@@ -213,21 +213,28 @@ class PcIsoSource(DiscSource):
             prefix="bc2-cab-", dir=self.cache_directory
         ) as temporary:
             temporary_directory = Path(temporary)
-            command = [
-                str(expand),
-                str(cabinet),
-                f"-F:{locator['cab_entry']}",
-                str(temporary_directory),
-            ]
+            # expand.exe cannot open paths outside its code page. Relative
+            # paths keep the folders above the cache out of its arguments.
             completed = subprocess.run(
-                command,
+                [
+                    str(expand),
+                    str(cabinet.relative_to(self.cache_directory)),
+                    f"-F:{locator['cab_entry']}",
+                    temporary_directory.name,
+                ],
+                cwd=self.cache_directory,
                 check=False,
                 capture_output=True,
-                text=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if completed.returncode != 0:
-                details = (completed.stderr or completed.stdout).strip()
+                # Console programs write the OEM code page, also when Python
+                # runs in UTF-8 mode, as it does inside Blender.
+                details = (
+                    (completed.stderr or completed.stdout)
+                    .decode("oem", "replace")
+                    .strip()
+                )
                 raise ExtractionError(
                     f"expand.exe could not extract {locator['cab_entry']}: {details}"
                 )

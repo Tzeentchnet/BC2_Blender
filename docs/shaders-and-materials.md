@@ -342,7 +342,7 @@ Each block-5 group-2 record is 89 bytes. Offsets are relative to the record:
 
 | Usage | Meaning |
 |---:|---|
-| 0 | generic, including UVs |
+| 0 | generic, including UVs and [vertex values](#pc-vertex-values) |
 | 1 | position |
 | 2, 3 | bone indices, bone weights |
 | 4, 5, 6, 7 | normal, tangent, binormal, binormal sign |
@@ -650,6 +650,12 @@ The `0.4` is not equivalent to setting a generic normal-map node's strength to
 `0.4`; it weights the transformed detail vector before addition and final
 normalization.
 
+The scale and weight belong to this shader, not to the texture. **Verified (PC
+retail):** only the MedKit and AmmoBox `plastic` shaders combine
+`Nm_General_001` this way. Other shaders repeat it 1, 2, 3, or 10 times and use
+weight 1 or 0.827. The importer therefore selects this recipe by shader key,
+and earlier versions wrongly applied it to every user of the texture.
+
 ## Measured effect
 
 For the decoded PC texture:
@@ -681,7 +687,7 @@ it should not also invent a normal green inversion for this material.
 
 ## Blender implementation model
 
-The implemented graph for the verified `Nm_General_001` binding:
+The implemented graph for the MedKit and AmmoBox `plastic` shaders:
 
 1. Feed unscaled UVs to the diffuse texture.
 2. Scale normal UVs by `(8, 8)`.
@@ -697,9 +703,8 @@ The implemented graph for the verified `Nm_General_001` binding:
 The Normal Map node uses the UV layer that samples the normal texture. An
 earlier version left it on the active layer, which gives the wrong light
 direction whenever a mesh samples normals from another layer. On `MP_009CQ`,
-that affected 146 of 170 normal maps. Repeated detail normals such as
-`Nm_General_001` keep the active layer, because their coordinates are scaled in
-the shader.
+that affected 146 of 170 normal maps. Only the MedKit and AmmoBox graph keeps the
+active layer, because its shader scales those coordinates.
 
 Color textures are loaded with **Channel Packed** alpha, so a gloss or mask
 channel does not darken the color.
@@ -818,16 +823,24 @@ reproduce BC2's layered shader graph.
 
 ### Normal packing and layer arithmetic
 
-The inspected `ps_5_0` permutations reconstruct the primary normal from red
-and green:
+The inspected `ps_5_0` permutations store Y in green. X depends on the texture
+format, and Z is reconstructed:
 
 ```text
-x = red * 2 - 1
+x = red * 2 - 1        DXT1
+x = alpha * 2 - 1      DXT5
 y = green * 2 - 1
 z = sqrt(max(1 - x*x - y*y, 0))
 ```
 
-Cloth-detail normals use DXT5nm-style alpha/green storage. The shaders repeat
+**Verified (PC retail):** in the character shaders of the `MP_001` database, all
+239 uses of a DXT1 normal map read red/green and all 116 uses of a DXT5 one read
+alpha/green. The importer follows the format for primary and detail normals of characters. Earlier
+versions read red from DXT5 primary normals. BF1943 characters use 16 DXT1
+normal maps and one DXT5 detail normal, whose alpha also holds X; that rule is
+**heuristic** there, because Xbox shaders are not decoded.
+
+Cloth-detail normals are usually DXT5. The shaders repeat
 them by surface: 7x for `ArmStandard`, 8x for `LegStandard`, 10x for gloves,
 5x for MOLLE and pouches, and 15x for kits. The importer decodes both packed
 normals, transforms them through Blender normal-map nodes, adds the detail
@@ -1150,7 +1163,7 @@ those, 417 produce a connected Base Color graph. The remaining binding-only
 material is an invisible-wall shader with no texture binding.
 
 Other DXT5 textures classified as normals use an explicitly labeled heuristic
-alpha/green DXT5nm decode at unit UV scale. Non-DXT5 normal candidates use a
+alpha/green DXT5nm decode at full strength, without a repeat of its own. Non-DXT5 normal candidates use a
 standard RGB tangent-normal node. Missing keys, textures, and undecidable
 subset/surface matches are written to the map Diagnostics text.
 
@@ -1251,7 +1264,8 @@ The file layout is in
 
 The blend rules exist only in DXBC, so the importer runs the vertex and pixel
 programs symbolically. Light colors become white or black, shadows become fully
-lit, and what remains is the unlit color and opacity as exact arithmetic on
+lit, [reflections and highlights](#reflections-and-highlights) are removed, and
+what remains is the unlit color and opacity as exact arithmetic on
 textures, masks, and positions. That arithmetic is rebuilt as Blender nodes.
 An instruction, constant, or input outside the known set fails explicitly, and
 the terrain keeps its material-map color.
@@ -1308,7 +1322,8 @@ How the color is recovered:
   shortest pixel program. This choice is **heuristic**. Among four maps, 54
   material and stride groups had differently written programs, and all gave the
   same color.
-- Lighting is neutral. Reflections and highlights are left out.
+- Lighting is neutral. [Reflections and highlights](#reflections-and-highlights)
+  are left out.
 - The surface is viewed straight on, at distance zero, so view-dependent tints
   and distance fades are not reproduced.
 - Some shaders use the surface normal for color. `MP007_Stone` puts snow on faces
@@ -1331,6 +1346,34 @@ the data format and the high byte is the usage.
 
 `boneVectors` holds three matrix rows per bone. `boneMatrices` only selects which
 part is shown.
+
+### PC vertex values
+
+**Verified (PC retail):** two field codes without a usage hold four plain
+numbers per vertex: code `4` is four `float32` and code `8` is four `float16`,
+both little-endian. What they mean depends on the shader. Most Vietnam map
+objects have code `8` at byte 8 and use it to blend texture layers or to tint
+the surface.
+
+**Implemented:** the importer keeps the fields that a decoded shader reads as
+mesh color attributes named `BC2 Vertex Value <byte offset>`. The material lists
+them as `[offset, code]` pairs in `bc2_vertex_values`. Values are stored as
+32-bit floats without conversion, and values that are not finite become 0. Other
+fields are not imported, and only fields in vertex stream 0 are read.
+
+### Reflections and highlights
+
+The decoded color of objects, terrain, and decals leaves out two kinds of light
+that shaders mix into it:
+
+- **Reflections.** A cube map reads as black. Shaders declare it with resource
+  dimension 9 or 10.
+- **Highlights.** Anything that depends on `outdoorLightDir` is removed: sums
+  keep their other terms, and products with it become 0. A shader that uses the
+  sun direction to choose between two different colors is rejected.
+
+Over eight PC levels, no object, terrain, or decal color became darker by
+removing highlights, which confirms that they are only ever added.
 
 A shader is rejected when it reads an unknown constant or vertex field, or when
 its color uses no texture, as with most glass. A mesh may also lack a UV field

@@ -264,6 +264,15 @@ class GzipPayloadReader:
                 f"Invalid FbRB payload gzip stream: {exc}"
             ) from exc
 
+    def verify_end(self):
+        """Check the stored CRC-32 and length once all data has been read.
+
+        The trailer is only compared when the reader reaches the end of the
+        stream, so reading a single entry does not check it.
+        """
+        while self.read(4 << 20):
+            pass
+
 
 def copy_entry(
     archive: BinaryIO,

@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from typing import Callable, Iterable
 
 from .dbx import DbxDocument, DbxElement, float32_from_text, parse_dbx
-from .errors import CorruptDataError, ExtractionError
+from .errors import BC2Error, CorruptDataError, ExtractionError
 from .installed import BASE_PREFIX, PACKAGE_PREFIX
 from .repository import AssetRepository
 from .source import PC_SOURCE_KINDS
@@ -65,6 +65,10 @@ def _discover_levels(
         if filename not in level_filenames | {"terrain-00.fbrb"}:
             continue
         key = parts[3].casefold()
+        if key.endswith("_common"):
+            # Archives shared by several levels. They hold no level of their
+            # own, although some also come with shared terrain.
+            continue
         display_name, files = level_files.setdefault(
             key,
             (parts[3].upper(), set()),
@@ -588,6 +592,10 @@ def index_pc_character_shader_archive(
     return PC_CHARACTER_SHADER_ARCHIVE
 
 
+# What following one reference to a missing or damaged resource can raise.
+_REFERENCE_ERRORS = (BC2Error, OSError, ValueError)
+
+
 class LevelResolver:
     def __init__(
         self,
@@ -774,6 +782,16 @@ class LevelResolver:
         self._meshes[key] = definition
         return definition
 
+    def _skip(self, code: str, reference: str | None, exc: Exception):
+        """Note what a bad reference leaves out, and go on without it."""
+        self._issues.append(
+            LevelIssue(
+                code=code,
+                message=str(exc) or type(exc).__name__,
+                reference=reference,
+            )
+        )
+
     def resolve_mesh(
         self,
         mesh_reference: str,
@@ -813,8 +831,12 @@ class LevelResolver:
                 or instance.attribute("type") != "Entity.ReferenceObjectData"
             ):
                 continue
-            transform = _transform(instance)
             reference = _field_reference(instance, "ReferencedObject")
+            try:
+                transform = _transform(instance)
+            except CorruptDataError as exc:
+                self._skip("reference_unresolved", reference, exc)
+                continue
             if transform is None or reference is None:
                 self._issues.append(
                     LevelIssue(
@@ -824,7 +846,11 @@ class LevelResolver:
                     )
                 )
                 continue
-            blueprint = self._blueprint(reference)
+            try:
+                blueprint = self._blueprint(reference)
+            except _REFERENCE_ERRORS as exc:
+                self._skip("reference_unresolved", reference, exc)
+                continue
             if blueprint.mesh_reference is None:
                 self._issues.append(
                     LevelIssue(
@@ -841,11 +867,15 @@ class LevelResolver:
                 _field_reference(instance, "MeshShaderSet")
                 or blueprint.shader_set_reference
             )
-            mesh = self._mesh(
-                blueprint.mesh_reference,
-                shader_override,
-                blueprint.part_states,
-            )
+            try:
+                mesh = self._mesh(
+                    blueprint.mesh_reference,
+                    shader_override,
+                    blueprint.part_states,
+                )
+            except _REFERENCE_ERRORS as exc:
+                self._skip("mesh_unresolved", blueprint.mesh_reference, exc)
+                continue
             enumeration_text = _field_value(instance, "Enumeration")
             placements.append(
                 LevelPlacement(
@@ -983,11 +1013,16 @@ class LevelResolver:
                     _field_reference(spawn, "MeshShaderSet")
                     or member_shader_set
                 )
-                mesh = self._mesh(
-                    mesh_reference,
-                    shader_override,
-                    part_states,
-                )
+                try:
+                    mesh = self._mesh(
+                        mesh_reference,
+                        shader_override,
+                        part_states,
+                    )
+                except _REFERENCE_ERRORS as exc:
+                    self._skip("mesh_unresolved", mesh_reference, exc)
+                    cursor += 1
+                    continue
                 placements.append(
                     LevelPlacement(
                         guid=(
@@ -1013,6 +1048,13 @@ class LevelResolver:
                 f"Grouped members consumed {cursor} of {len(transforms)} transforms"
             )
         return placements
+
+    def _terrain_or_nothing(self, level_document: DbxDocument):
+        try:
+            return self._terrain(level_document)
+        except _REFERENCE_ERRORS as exc:
+            self._skip("terrain_unresolved", self.level_name, exc)
+            return None, (), None, None, None
 
     def _terrain(
         self,
@@ -1212,9 +1254,16 @@ class LevelResolver:
                         f"{len(groups):,}"
                     ),
                 )
-            placements.extend(
-                self._group_placements(level_document, instance)
-            )
+            try:
+                placements.extend(
+                    self._group_placements(level_document, instance)
+                )
+            except _REFERENCE_ERRORS as exc:
+                self._skip(
+                    "placement_group_unsupported",
+                    instance.attribute("type"),
+                    exc,
+                )
         if progress:
             progress(0.95, "Resolving terrain and water")
         (
@@ -1223,12 +1272,15 @@ class LevelResolver:
             terrain_material_map,
             water,
             visual_terrain,
-        ) = self._terrain(level_document)
+        ) = self._terrain_or_nothing(level_document)
         source_kind = getattr(self.repository, "kind", "PC_ISO")
         shader = None
         weather = None
         if source_kind in PC_SOURCE_KINDS:
-            weather = self._weather(level_document)
+            try:
+                weather = self._weather(level_document)
+            except _REFERENCE_ERRORS as exc:
+                self._skip("weather_unsupported", level_path, exc)
             shader_path = (
                 f"Levels/{self.level_name}/shaders/Dx11_Single.res"
             )

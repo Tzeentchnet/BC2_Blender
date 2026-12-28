@@ -670,7 +670,7 @@ PC_LEVELS = {
         "diagnostics": {
             "missing_shader_reference": 1,
             "non_visual_reference": 3,
-            "object_shader_unsupported": 20,
+            "object_shader_unsupported": 17,
             "shader_alpha_unresolved": 5,
             "shader_uv_route_unavailable": 6,
             "shader_uv_transform_unsupported": 158,
@@ -705,13 +705,13 @@ PC_LEVELS = {
         },
         "diagnostics": {
             "non_visual_reference": 2,
-            "object_shader_unsupported": 23,
+            "object_shader_unsupported": 18,
             "shader_alpha_unresolved": 8,
             "shader_uv_route_unavailable": 4,
             "shader_uv_transform_unsupported": 185,
         },
         "heightfields": 13,
-        "images": 206,
+        "images": 207,
         "mesh_variants": 187,
         "meshes_with_hidden_parts": 30,
         "meshes_with_stored_normals": 187,
@@ -741,7 +741,7 @@ PC_LEVELS = {
         },
         "diagnostics": {
             "non_visual_reference": 27,
-            "object_shader_unsupported": 19,
+            "object_shader_unsupported": 17,
             "shader_alpha_unresolved": 18,
             "shader_uv_route_unavailable": 5,
             "shader_uv_transform_unsupported": 173,
@@ -1061,7 +1061,7 @@ def _validate_saved_scene(root_name, expected):
     if expected["level"] == "MP_001":
         expected_diagnostics = {
             "non_visual_reference": 10,
-            "object_shader_unsupported": 26,
+            "object_shader_unsupported": 19,
             "shader_alpha_unresolved": 8,
             "shader_uv_transform_unsupported": 176,
         }

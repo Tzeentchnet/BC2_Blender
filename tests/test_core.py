@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import gzip
+import os
+import shutil
+import sqlite3
 import struct
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -23,7 +27,11 @@ from bc2_frostbite_importer.core.assembly import (
     vehicle_entity_path_for_mesh_set,
     vehicle_part_state,
 )
-from bc2_frostbite_importer.core.catalog import AssetCatalog
+from bc2_frostbite_importer.core.catalog import (
+    SCHEMA_VERSION,
+    AssetCatalog,
+    delete_catalog,
+)
 from bc2_frostbite_importer.core.dbx import (
     DbxDocument,
     DbxElement,
@@ -77,6 +85,7 @@ from bc2_frostbite_importer.core.mesh import (
     parse_watermesh,
     remove_mesh_parts,
     split_mesh_subset_by_parts,
+    subset_vertex_values,
 )
 from bc2_frostbite_importer.core.records import ArchiveDescriptor
 from bc2_frostbite_importer.core.repository import AssetRepository
@@ -93,6 +102,7 @@ from bc2_frostbite_importer.core.shaderdb import (
     _vertex_layout,
     parse_shader_database,
 )
+from bc2_frostbite_importer.core.source import PcIsoSource
 from bc2_frostbite_importer.core.stfs import (
     StfsPackage,
     _data_block_offset,
@@ -1345,6 +1355,44 @@ class MeshTests(unittest.TestCase):
             )
         )[5]
         self.assertEqual(split.normals, (normals[0], normals[2], normals[3]))
+
+    def test_reads_vertex_values_and_keeps_them_when_splitting(self):
+        subset = parse_meshdata(self._framed_mesh("<"), "pc").subsets[0]
+        stride = 28
+        for endian in "<>":
+            vertices = b"".join(
+                struct.pack(
+                    f"{endian}4x4e4f", i, 0.25, float("nan"), 1, i, 2, 3, 4
+                )
+                for i in range(4)
+            )
+            source = dataclasses.replace(
+                subset,
+                faces=((0, 2, 3),),
+                part_indices=(5, 5, 5, 5),
+                vertex_stride=stride,
+                vertex_data=vertices,
+            )
+            split = dict(split_mesh_subset_by_parts(source))[5]
+            for mesh, rows in ((source, (0, 1, 2, 3)), (split, (0, 2, 3))):
+                self.assertEqual(
+                    subset_vertex_values(mesh, 4, 8, endian),
+                    [value for i in rows for value in (i, 0.25, 0, 1)],
+                )
+                self.assertEqual(
+                    subset_vertex_values(mesh, 12, 4, endian),
+                    [value for i in rows for value in (i, 2, 3, 4)],
+                )
+        for offset, code, message in (
+            (16, 4, "exceeds the stride"),
+            (4, 6, "has no four values"),
+        ):
+            with self.assertRaisesRegex(CorruptDataError, message):
+                subset_vertex_values(source, offset, code, "<")
+        self.assertEqual(
+            len(subset.vertex_data),
+            subset.vertex_stride * len(subset.positions),
+        )
 
     def test_parses_uint32_index_buffer(self):
         metadata = bytearray(struct.pack(">IHB", 0, 0, 1))
@@ -4553,6 +4601,120 @@ class LevelTests(unittest.TestCase):
         ):
             resolver._group_placements(level, group)
 
+    def test_unreadable_group_member_keeps_the_others_in_place(self):
+        level, group, havok = self._group_documents()
+        resolver = LevelResolver(SimpleNamespace(), "TEST")
+        with (
+            mock.patch.object(
+                resolver, "_group_havok_document", return_value=havok
+            ),
+            mock.patch.object(
+                resolver,
+                "_mesh",
+                side_effect=[
+                    ExtractionError("gone"), SimpleNamespace(key="mesh")
+                ],
+            ),
+        ):
+            (placement,) = resolver._group_placements(level, group)
+        self.assertEqual(placement.enumeration, 9)
+        self.assertEqual(placement.transform.translation, (4.0, 5.0, 6.0))
+        self.assertEqual(
+            [(issue.code, issue.message) for issue in resolver.issues],
+            [("mesh_unresolved", "gone")],
+        )
+
+    def test_bad_references_only_leave_out_what_they_name(self):
+        good = "/".join(map(str, self._transform(1.0, 2.0, 3.0)))
+
+        def placed(guid, reference, transform=good):
+            return element(
+                "instance",
+                element("complex", value=transform, name="Transform"),
+                element("field", name="ReferencedObject", ref=reference),
+                guid=guid,
+                type="Entity.ReferenceObjectData",
+            )
+
+        guids = ("A", "B", "C", "D", "GROUP")
+        level = DbxDocument(
+            element(
+                "partition",
+                element(
+                    "instance",
+                    element(
+                        "array",
+                        *(element("item", ref=guid) for guid in guids),
+                        name="Objects",
+                    ),
+                    guid="LEVEL",
+                ),
+                placed("A", "Objects/Gone"),
+                placed("B", "Objects/NoMesh"),
+                placed("C", "Objects/Good"),
+                placed("D", "Objects/Good", "1/x"),
+                element(
+                    "instance",
+                    guid="GROUP",
+                    type="GameSharedResources.StaticModelGroupEntityData",
+                ),
+                guid="PARTITION",
+                primaryInstance="LEVEL",
+            )
+        )
+
+        def blueprint(reference):
+            if reference == "Objects/Gone":
+                raise ExtractionError("no blueprint")
+            return SimpleNamespace(
+                name=reference,
+                entity_type="Static",
+                mesh_reference=reference + "_Mesh",
+                shader_set_reference=None,
+                part_states=(),
+            )
+
+        def mesh(reference, *_):
+            if reference == "Objects/NoMesh_Mesh":
+                raise CorruptDataError("no mesh")
+            return SimpleNamespace(key=reference)
+
+        resolver = LevelResolver(
+            SimpleNamespace(
+                kind="PC_ISO",
+                catalog=SimpleNamespace(find_asset=lambda *_: None),
+            ),
+            "TEST",
+        )
+        with (
+            mock.patch.object(resolver, "_document", return_value=level),
+            mock.patch.object(resolver, "_blueprint", blueprint),
+            mock.patch.object(resolver, "_mesh", mesh),
+            mock.patch.object(
+                resolver, "_terrain", side_effect=CorruptDataError("terrain")
+            ),
+            mock.patch.object(
+                resolver, "_weather", side_effect=ExtractionError("weather")
+            ),
+        ):
+            scene = resolver.resolve()
+        self.assertEqual(
+            [placement.name for placement in scene.placements],
+            ["Objects/Good"],
+        )
+        self.assertEqual(
+            [issue.code for issue in scene.issues],
+            [
+                "reference_unresolved",
+                "mesh_unresolved",
+                "reference_unresolved",
+                "placement_group_unsupported",
+                "terrain_unresolved",
+                "weather_unsupported",
+                "missing_shader_database",
+            ],
+        )
+
 
 class LevelDiscoveryTests(unittest.TestCase):
     def test_collapses_duplicate_virtual_paths_case_insensitively(self):
@@ -4583,6 +4745,15 @@ class LevelDiscoveryTests(unittest.TestCase):
         )
 
         self.assertEqual(levels, ("MP_001", "MP_002"))
+
+    def test_shared_archives_with_terrain_are_not_levels(self):
+        levels = discover_levels(
+            f"Package/levels/{folder}/{name}-00.fbrb"
+            for folder in ("mp2_common", "NAM_Common", "nam_mp_002")
+            for name in ("level", "terrain")
+        )
+
+        self.assertEqual(levels, ("NAM_MP_002",))
 
     def test_discovers_complete_pc_and_bf1943_level_archive_pairs(self):
         levels = discover_levels(
@@ -4667,6 +4838,84 @@ class LevelDiscoveryTests(unittest.TestCase):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_a_catalog_of_another_schema_version_is_emptied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "catalog.sqlite3"
+
+            def filled(version):
+                catalog = AssetCatalog(path)
+                catalog.reset("game", "PC_FOLDER")
+                catalog.upsert_archive(
+                    ArchiveDescriptor("a.fbrb", 4096, "pc", {"path": "a"})
+                )
+                catalog.set_source_fingerprint("fingerprint")
+                with catalog.connection:
+                    catalog.connection.execute(
+                        "UPDATE meta SET value = ? "
+                        "WHERE key = 'schema_version'",
+                        (version,),
+                    )
+                catalog.close()
+
+            for version, archives in ((SCHEMA_VERSION, 1), ("1", 0)):
+                with self.subTest(version=version):
+                    delete_catalog(path)
+                    filled(version)
+                    catalog = AssetCatalog(path)
+                    try:
+                        self.assertEqual(catalog.archive_count(), archives)
+                        self.assertEqual(
+                            catalog.meta("source_fingerprint"),
+                            "fingerprint" if archives else None,
+                        )
+                        self.assertEqual(
+                            catalog.meta("schema_version"), SCHEMA_VERSION
+                        )
+                    finally:
+                        catalog.close()
+
+            # Tables without a version are not ours to interpret either.
+            delete_catalog(path)
+            connection = sqlite3.connect(path)
+            connection.execute("CREATE TABLE archives (name TEXT)")
+            connection.close()
+            catalog = AssetCatalog(path)
+            try:
+                self.assertEqual(catalog.archive_count(), 0)
+            finally:
+                catalog.close()
+
+    def test_a_damaged_catalog_is_reported_and_can_be_deleted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "catalog.sqlite3"
+            path.write_bytes(b"not a database" * 400)
+            with self.assertRaisesRegex(CorruptDataError, "Rebuild Catalog"):
+                AssetCatalog(path)
+            delete_catalog(path)
+            catalog = AssetCatalog(path)
+            try:
+                self.assertEqual(catalog.archive_count(), 0)
+            finally:
+                catalog.close()
+
+    def test_lists_every_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
+            try:
+                with catalog.connection:
+                    catalog.connection.executemany(
+                        "INSERT INTO archives(path, size, platform, locator) "
+                        "VALUES(?, 1, 'pc', '{}')",
+                        ((f"Package/{index:04d}.fbrb",) for index in range(1035)),
+                    )
+                self.assertEqual(len(catalog.archives()), 1035)
+                self.assertEqual(
+                    [row["path"] for row in catalog.archives("1034")],
+                    ["Package/1034.fbrb"],
+                )
+            finally:
+                catalog.close()
+
     def test_finds_the_nearest_mesh_lod_in_any_case(self):
         with tempfile.TemporaryDirectory() as temporary:
             catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
@@ -5777,6 +6026,161 @@ class RepositoryTests(unittest.TestCase):
                 )
             finally:
                 repository.close()
+
+    def test_payload_checksum_is_checked_when_an_archive_is_unpacked(self):
+        path = "Objects/Test/Test_Mesh_lod0_data.res"
+        mesh = make_meshdata("<")
+        good = make_fbrb(path, "MeshData", mesh, compress_payload=True)
+        # The stream ends with its CRC-32 and its uncompressed length.
+        damaged = {
+            "mp_001": good[:-8] + bytes([good[-8] ^ 1]) + good[-7:],
+            "mp_002": good[:-4] + bytes([good[-4] ^ 1]) + good[-3:],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "game"
+            for name, data in {**damaged, "mp_003": good}.items():
+                target = root / f"Dist/win32/levels/{name}/level-00.fbrb"
+                target.parent.mkdir(parents=True)
+                target.write_bytes(data)
+            repository = AssetRepository(str(root), Path(temporary) / "cache")
+            try:
+                repository.scan()
+                for name in damaged:
+                    with self.subTest(name=name), self.assertRaisesRegex(
+                        CorruptDataError, f"{name}.*gzip"
+                    ):
+                        repository.materialize_archive_payload(
+                            f"Dist/win32/levels/{name}/level-00.fbrb"
+                        )
+                self.assertEqual(
+                    list(repository.source_cache.rglob("*.payload*")), []
+                )
+                payload = repository.materialize_archive_payload(
+                    "Dist/win32/levels/mp_003/level-00.fbrb"
+                )
+                self.assertEqual(payload.read_bytes(), mesh)
+            finally:
+                repository.close()
+
+    def test_an_interrupted_or_damaged_scan_can_be_repeated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "game"
+            for name in ("mp_001", "mp_002"):
+                target = root / f"Dist/win32/levels/{name}/level-00.fbrb"
+                target.parent.mkdir(parents=True)
+                target.write_bytes(make_fbrb("a.res", "MeshData", b"data"))
+            cache = Path(temporary) / "cache"
+            repository = AssetRepository(str(root), cache)
+            try:
+                with mock.patch.object(
+                    repository.catalog,
+                    "upsert_archive",
+                    side_effect=(1, OSError("synthetic interruption")),
+                ), self.assertRaisesRegex(OSError, "interruption"):
+                    repository.scan()
+                self.assertTrue(repository.needs_scan())
+                repository.scan()
+                self.assertFalse(repository.needs_scan())
+                self.assertEqual(repository.catalog.archive_count(), 2)
+                self.assertEqual(repository.index_all_archives(), [])
+                catalog_path = repository.catalog.path
+            finally:
+                repository.close()
+
+            catalog_path.write_bytes(b"not a database" * 400)
+            with self.assertRaisesRegex(CorruptDataError, "Rebuild Catalog"):
+                AssetRepository(str(root), cache)
+            repository = AssetRepository(
+                str(root), cache, rebuild_catalog=True
+            )
+            try:
+                self.assertTrue(repository.needs_scan())
+                repository.scan()
+                self.assertEqual(repository.catalog.archive_count(), 2)
+                self.assertEqual(repository.catalog.asset_count(), 0)
+            finally:
+                repository.close()
+
+    @unittest.skipUnless(os.name == "nt", "needs expand.exe and makecab.exe")
+    def test_extracts_cabinets_below_any_cache_folder_name(self):
+        contents = make_fbrb("a.res", "MeshData", b"data")
+        with tempfile.TemporaryDirectory() as temporary:
+            build = Path(temporary) / "build"
+            build.mkdir()
+            (build / "first.bin").write_bytes(contents)
+            (build / "second.bin").write_bytes(b"other")
+            (build / "cabinet.ddf").write_text(
+                ".Set CabinetNameTemplate=data.cab\n"
+                ".Set DiskDirectoryTemplate=.\n"
+                "first.bin\nsecond.bin\n",
+                "ascii",
+            )
+            subprocess.run(
+                ["makecab", "/F", "cabinet.ddf"],
+                cwd=build,
+                check=True,
+                capture_output=True,
+            )
+            # Outside every Windows code page at once.
+            source = object.__new__(PcIsoSource)
+            source.cache_directory = Path(temporary) / "Кэш \u65e5\u672c \xe9"
+            cabinet = source.cache_directory / "cabinets" / "data.cab"
+            cabinet.parent.mkdir(parents=True)
+            shutil.copy(build / "data.cab", cabinet)
+            locator = {
+                "cabinet": "data.cab",
+                "cabinet_size": cabinet.stat().st_size,
+                "cab_entry": "first.bin",
+                "archive_size": len(contents),
+            }
+            with mock.patch.object(
+                source, "_materialize_cabinet", return_value=cabinet
+            ):
+                extracted = source._materialize_archive(locator)
+                self.assertEqual(extracted.read_bytes(), contents)
+
+                extracted.unlink()
+                cabinet.write_bytes(cabinet.read_bytes()[:-20])
+                with self.assertRaisesRegex(
+                    ExtractionError,
+                    "(?s)could not extract first.bin: .*data.cab",
+                ):
+                    source._materialize_archive(locator)
+            self.assertEqual(
+                list(source.cache_directory.glob("bc2-cab-*")), []
+            )
+
+    @unittest.skipUnless(os.name == "nt", "needs the OEM code page")
+    def test_reports_the_console_text_of_a_failed_cabinet(self):
+        source = object.__new__(PcIsoSource)
+        with tempfile.TemporaryDirectory() as temporary:
+            source.cache_directory = Path(temporary)
+            expand = Path(temporary) / "System32" / "expand.exe"
+            expand.parent.mkdir()
+            expand.touch()
+            failed = subprocess.CompletedProcess(
+                [], 1, stdout=b"Can't open C:\\Jos\x82\\data.cab\r\n", stderr=b""
+            )
+            with mock.patch.dict(
+                os.environ, {"SystemRoot": temporary}
+            ), mock.patch.object(
+                source,
+                "_materialize_cabinet",
+                return_value=Path(temporary) / "cabinets" / "data.cab",
+            ), mock.patch(
+                "bc2_frostbite_importer.core.source.subprocess.run",
+                return_value=failed,
+            ), self.assertRaisesRegex(
+                ExtractionError, r"Can't open C:\\Jos.+\\data\.cab$"
+            ):
+                source._materialize_archive(
+                    {
+                        "cabinet": "data.cab",
+                        "cabinet_size": 1,
+                        "cab_entry": "first.bin",
+                        "archive_size": 1,
+                    }
+                )
 
     def test_failed_payload_write_is_not_reported_as_damaged_data(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -152,6 +152,7 @@ def _settings():
             "create_diagnostics": False,
             "import_related_animations": True,
             "import_core_gameplay_animations": True,
+            "match_scene_to_animation": False,
         },
     )()
 
@@ -216,6 +217,19 @@ def _quaternion_angle(left, right):
     return 2.0 * math.acos(max(-1.0, min(1.0, dot)))
 
 
+def _show_clip_time(armature, action, seconds):
+    """Show an action at a time of its source clip.
+
+    The clips of this set are stored at 24 to 120 samples a second. All of
+    them must play at their own speed in one scene.
+    """
+    scene = bpy.context.scene
+    frame = 1.0 + seconds * scene.render.fps / scene.render.fps_base
+    armature.animation_data.action = action
+    scene.frame_set(int(frame), subframe=frame % 1.0)
+    bpy.context.view_layer.update()
+
+
 def _matrix_error(left, right):
     return max(
         abs(left[row][column] - right[row][column])
@@ -254,6 +268,9 @@ def main():
             mesh_asset["platform"],
             include_z_only=False,
         )
+        scene = bpy.context.scene
+        scene.render.fps = 30
+        timeline = scene.frame_start, scene.frame_end, scene.frame_current
         armature, objects, related = blender_addon._create_character(
             bpy.context,
             repository,
@@ -263,6 +280,10 @@ def main():
             _settings(),
         )
 
+        if scene.render.fps != 30 or timeline != (
+            scene.frame_start, scene.frame_end, scene.frame_current
+        ):
+            raise AssertionError("Related animations changed the scene")
         if armature.get("bc2_asset_path") != SKELETON_PATH:
             raise AssertionError(
                 "Japanese infantry did not resolve the ske01 armature"
@@ -383,18 +404,10 @@ def main():
                 f"hips loop={hips_loop_error}"
             )
 
-        armature.animation_data.action = actions["DeltaBlink"]
         blink = actions["DeltaBlink"]
-        middle_frame = (
-            round(
-                float(blink["bc2_duration_seconds"])
-                / float(blink["bc2_time_step_seconds"])
-                / 2.0
-            )
-            + 1
+        _show_clip_time(
+            armature, blink, float(blink["bc2_duration_seconds"]) / 2.0
         )
-        bpy.context.scene.frame_set(middle_frame)
-        bpy.context.view_layer.update()
         eyelids = (
             "LeftLowerLid",
             "LeftUpperLid",
@@ -429,16 +442,9 @@ def main():
             )
 
         dead_pose = actions["dead_pose2_Delta"]
-        armature.animation_data.action = dead_pose
-        dead_pose_frame = (
-            round(
-                float(dead_pose["bc2_duration_seconds"])
-                / float(dead_pose["bc2_time_step_seconds"])
-            )
-            + 1
+        _show_clip_time(
+            armature, dead_pose, float(dead_pose["bc2_duration_seconds"])
         )
-        bpy.context.scene.frame_set(dead_pose_frame)
-        bpy.context.view_layer.update()
         dead_pose_positions = _evaluated_positions(objects)
         displacements = _pose_displacements(
             face_pose_positions,

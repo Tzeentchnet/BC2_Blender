@@ -205,6 +205,8 @@ usable Blender preview:
   triangle topology: a candidate must give nonzero UV area on at least 25% of
   sampled triangles. This prevents a numerically plausible selector, bone
   field, or repeated part ID from outranking a real texture coordinate.
+- Four-value fields that a decoded PC object shader reads are kept as color
+  attributes; see [PC vertex values](../shaders-and-materials.md#pc-vertex-values).
 - The common retail PC 48-byte static declaration stores
   `R16G16B16A16_FLOAT` inputs at bytes 24 and 32. The inspected vertex shaders
   consume their `.zw` halves as the object and repeating coordinates, while

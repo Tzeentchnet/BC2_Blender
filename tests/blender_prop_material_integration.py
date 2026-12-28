@@ -161,7 +161,7 @@ SAMPLES = (
         "images": 6,
         "shader_archive": "levels/sp_006/",
         "diagnostics": {
-            "object_shader_unsupported": 2,
+            "object_shader_unsupported": 1,
             "shader_uv_transform_unsupported": 5,
         },
     },
@@ -287,9 +287,10 @@ def _assert_import(sample, root, objects):
         raise AssertionError(
             f"{sample['name']} did not keep images file-backed"
         )
-    if _diagnostic_counts(root) != sample["diagnostics"]:
+    diagnostics = _diagnostic_counts(root)
+    if diagnostics != sample["diagnostics"]:
         raise AssertionError(
-            f"{sample['name']} material diagnostics changed"
+            f"{sample['name']} material diagnostics changed: {diagnostics}"
         )
 
 

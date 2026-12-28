@@ -37,6 +37,11 @@ _VECTOR_OPERATIONS = {
 _ROW_NODES = 24
 
 
+def vertex_value_attribute(offset: int) -> str:
+    """Name the mesh attribute that holds the vertex field at this byte."""
+    return f"BC2 Vertex Value {offset}"
+
+
 class ExpressionNodes:
     """Turns the expressions of one surface into nodes of one material.
 
@@ -198,6 +203,18 @@ class ExpressionNodes:
             return self._math("SUBTRACT", 1.0, value)
         return value
 
+    def _attribute(self, name: str, component: int):
+        node = self._shared.get(("attribute", name))
+        if node is None:
+            node = self._node("ShaderNodeAttribute")
+            node.attribute_name = name
+            self._shared["attribute", name] = node
+        if component == 3:
+            return node.outputs["Alpha"]
+        return self._components(
+            ("attribute color", name), lambda: node.outputs["Color"]
+        )[component]
+
     def _camera(self):
         geometry = self._node("ShaderNodeNewGeometry")
         distance = self._node("ShaderNodeCameraData").outputs["View Distance"]
@@ -267,17 +284,10 @@ class ExpressionNodes:
             return self._uv(
                 ("mesh uv", args[0]), self.mesh_uv_maps[args[0]], args[1]
             )
+        if op == "mesh_value":
+            return self._attribute(vertex_value_attribute(args[0]), args[2])
         if op == "vertex":
-            node = self._shared.get("vertex")
-            if node is None:
-                node = self._node("ShaderNodeAttribute")
-                node.attribute_name = self.vertex_attribute
-                self._shared["vertex"] = node
-            if args[0] == 3:
-                return node.outputs["Alpha"]
-            return self._components(
-                "vertex color", lambda: node.outputs["Color"]
-            )[args[0]]
+            return self._attribute(self.vertex_attribute, args[0])
         if op == "mask":
             node = self._mask_node()
             if node is None:

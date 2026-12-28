@@ -7,11 +7,20 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable
 
+from .errors import CorruptDataError, ExtractionError
 from .fbrb import FbrbEntry
 from .records import ArchiveDescriptor
 
 
+# Raise this whenever stored rows would no longer mean the same.
 SCHEMA_VERSION = "2"
+_TABLES = (
+    "shader_material_keys",
+    "shader_databases",
+    "assets",
+    "archives",
+    "meta",
+)
 _CONTENT_GROUP_PREFIXES = {
     "CHARACTER": (
         "characters/%",
@@ -142,15 +151,61 @@ def _is_patch_archive(path) -> bool:
     return str(path).casefold().startswith("package/")
 
 
+def delete_catalog(database_path: str | Path):
+    """Remove a catalog, for example a damaged one, with its journal files."""
+    path = Path(database_path)
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
+        except PermissionError as exc:
+            raise ExtractionError(
+                f"The asset catalog is in use by another program: {path}"
+            ) from exc
+
+
 class AssetCatalog:
     def __init__(self, database_path: str | Path):
         self.path = Path(database_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.connection.execute("PRAGMA journal_mode = WAL")
-        self._create_schema()
+        try:
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            self.connection.execute("PRAGMA journal_mode = WAL")
+            self._discard_other_schema()
+            self._create_schema()
+        except sqlite3.OperationalError as exc:
+            # The file itself is fine, but locked or not writable.
+            self.connection.close()
+            raise ExtractionError(
+                f"The asset catalog cannot be opened ({exc}): {self.path}"
+            ) from exc
+        except sqlite3.DatabaseError as exc:
+            self.connection.close()
+            raise CorruptDataError(
+                f"The asset catalog is damaged ({exc}); use Rebuild Catalog: "
+                f"{self.path}"
+            ) from exc
+
+    def _discard_other_schema(self):
+        """Empty a catalog that another schema version wrote.
+
+        Every row can be read from the source again, so the catalog is
+        rebuilt by the next scan instead of being converted.
+        """
+        tables = {
+            row["name"]
+            for row in self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        if not tables:
+            return
+        if "meta" in tables and self.meta("schema_version") == SCHEMA_VERSION:
+            return
+        with self.connection:
+            for table in _TABLES:
+                self.connection.execute(f"DROP TABLE IF EXISTS {table}")
 
     def _create_schema(self):
         self.connection.executescript(
@@ -211,17 +266,29 @@ class AssetCatalog:
     def close(self):
         self.connection.close()
 
-    def reset(self, source_path: str, source_kind: str, fingerprint: str):
+    def reset(self, source_path: str, source_kind: str):
+        """Empty the catalog; it counts as unscanned until the archives of
+        the source are listed and ``set_source_fingerprint`` is called."""
         with self.connection:
             self.connection.execute("DELETE FROM assets")
             self.connection.execute("DELETE FROM archives")
+            self.connection.execute(
+                "DELETE FROM meta WHERE key = 'source_fingerprint'"
+            )
             self.connection.executemany(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                 (
                     ("source_path", source_path),
                     ("source_kind", source_kind),
-                    ("source_fingerprint", fingerprint),
                 ),
+            )
+
+    def set_source_fingerprint(self, fingerprint: str):
+        with self.connection:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) "
+                "VALUES('source_fingerprint', ?)",
+                (fingerprint,),
             )
 
     def meta(self, key: str) -> str | None:
@@ -260,16 +327,14 @@ class AssetCatalog:
             (path,),
         ).fetchone()
 
-    def archives(self, query: str = "", limit: int = 500, offset: int = 0):
-        like = f"%{query}%"
+    def archives(self, query: str = ""):
         return self.connection.execute(
             """
             SELECT * FROM archives
             WHERE path LIKE ?
             ORDER BY path COLLATE NOCASE
-            LIMIT ? OFFSET ?
             """,
-            (like, limit, offset),
+            (f"%{query}%",),
         ).fetchall()
 
     def unindexed_archives(self):

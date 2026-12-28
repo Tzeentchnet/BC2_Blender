@@ -20,7 +20,7 @@ alone and must be verified here before the docs call it **verified**.
 - **Xbox weather:** check whether BF1943 maps use the same weather resources.
 - **Remaining object shaders:** PC object colors are decoded, but some foliage,
   bark, glass, and burning wrecks still use the older approximation. They read
-  runtime constants or vertex fields the importer does not decode.
+  runtime constants the importer does not know, or use no texture for color.
 - **Object colors against the game:** compare decoded rocks, fences, and
   buildings with in-game images.
 - **BF1943 terrain tile gaps:** join outer terrain tiles, which stop one sample
@@ -35,9 +35,8 @@ alone and must be verified here before the docs call it **verified**.
   texture channels stay opaque with a diagnostic.
 - **Xbox render state:** decode the flags in version-117 databases, so BF1943
   stops guessing cutouts from names.
-- **Installed game check:** test the folder source with a real installed and
-  patched copy, including the `Package` load order. Then consider finding EA
-  and Steam installs automatically.
+- **Installed game search:** consider finding EA and Steam installs
+  automatically.
 - **BF1943 map recheck:** the map test passes on all five BF1943 maps. Still
   check the destroyed-part rule, the transform fix, and the map panel there.
 - **One-piece props:** rigid and skinned props have health states but no parts,

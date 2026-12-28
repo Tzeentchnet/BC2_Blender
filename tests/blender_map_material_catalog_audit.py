@@ -770,7 +770,7 @@ def main():
     try:
         levels = discover_pc_levels(
             row["path"]
-            for row in repository.catalog.archives(limit=2000)
+            for row in repository.catalog.archives()
         )
         if len(levels) != EXPECTED_MAPS:
             raise AssertionError(

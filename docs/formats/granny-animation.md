@@ -424,6 +424,19 @@ and a channel bag. Translation, quaternion, and scale F-Curves use linear
 interpolation between native samples, and quaternion signs are made continuous.
 Root motion is retained.
 
+Time zero is frame 1, and a sample at time `t` gets a key at `1 + t * scene
+frame rate`. Clips therefore keep their speed at any frame rate, and keys can fall
+between frames. **Verified (PC retail):** sampled rates include 24, 30, 96, and
+120 per second, even among the clips of one character, so no single scene frame
+rate fits them all. The scene is changed only when **Match scene to imported
+clip** is on.
+
+Bone translations are relative to the parent bone in source units. For an
+armature already in the scene, the importer compares its rest pose with the
+source skeleton to find the scale and axes it was imported with, and applies the
+same ones to the clip. A rest pose is rejected when no uniform scale matches it
+to within 0.1 percent of its size.
+
 The BF1943 stationary-HMG validation resolves the animation's DBX skeleton
 reference, creates a nine-bone armature, decodes all rotation, translation,
 and scale/shear curves as `DaKeyframes32f`, and creates a 61-sample Action.

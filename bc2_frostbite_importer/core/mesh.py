@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from .errors import CorruptDataError
 
@@ -31,6 +31,9 @@ class MeshSubset:
     # single vertex whose stored normal is unusable.
     normals: tuple[tuple[float, float, float], ...] = ()
     normal_offset: int | None = None
+    # The stored vertices, ``vertex_stride`` bytes each. They hold fields that
+    # only a shader gives a meaning to, see ``subset_vertex_values``.
+    vertex_data: bytes = field(default=b"", repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1488,11 +1491,49 @@ def parse_meshdata(
                     else ()
                 ),
                 normal_offset=normal_offset,
+                vertex_data=data[
+                    subset_vertex_start : subset_vertex_start
+                    + header.vertex_count * header.stride
+                ],
             )
         )
     if not subsets:
         raise CorruptDataError("MeshData contains no importable visual subsets")
     return MeshAsset(mesh_type=mesh_type, endian=endian, subsets=tuple(subsets))
+
+
+# Vertex field codes of four floats and of four halves without a usage.
+_VALUE_FORMATS = {4: "4f", 8: "4e"}
+
+
+def subset_vertex_values(
+    subset: MeshSubset, offset: int, code: int, endian: str
+) -> list[float]:
+    """Read one four-value vertex field, as four numbers for each vertex.
+
+    ``code`` is the field code of a shader vertex layout. Values that are not
+    finite become zero.
+    """
+    record = _VALUE_FORMATS.get(code)
+    if record is None:
+        raise CorruptDataError(f"Vertex field code {code} has no four values")
+    rest = subset.vertex_stride - offset - struct.calcsize("<" + record)
+    if offset < 0 or rest < 0:
+        raise CorruptDataError(
+            f"Vertex field at byte {offset} exceeds the stride of "
+            f"{subset.name}"
+        )
+    if len(subset.vertex_data) != subset.vertex_stride * len(
+        subset.positions
+    ):
+        raise CorruptDataError(f"{subset.name} has no stored vertices")
+    return [
+        value if math.isfinite(value) else 0.0
+        for values in struct.iter_unpack(
+            f"{endian}{offset}x{record}{rest}x", subset.vertex_data
+        )
+        for value in values
+    ]
 
 
 def _subset_with_faces(
@@ -1533,6 +1574,17 @@ def _subset_with_faces(
         ),
         part_indices=project(subset.part_indices),
         normals=project(subset.normals),
+        vertex_data=(
+            b"".join(
+                subset.vertex_data[
+                    index * subset.vertex_stride : (index + 1)
+                    * subset.vertex_stride
+                ]
+                for index in source_indices
+            )
+            if subset.vertex_data
+            else b""
+        ),
     )
 
 
