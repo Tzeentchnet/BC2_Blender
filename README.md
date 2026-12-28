@@ -1,5 +1,10 @@
 # Bad Company 2 Frostbite Importer for Blender 5.2
 
+![An M1A2, an AH-64, and Bad Company 2 soldiers charge up the Wake Island beach beside a Sherman, a Corsair, and US infantry from Battlefield 1943](docs/images/hero.jpg)
+
+*Assets from both games on Battlefield 1943's Wake Island, composed and rendered in
+Blender. The lighting, fire, smoke, and wet sand were added for this picture.*
+
 Bring assets from **Battlefield: Bad Company 2** and the Xbox LIVE Arcade
 release of **Battlefield 1943** into Blender from legally owned source media.
 The extension browses the game archives, imports supported assets as native
@@ -30,6 +35,32 @@ No game files are included.
 Support varies by asset and platform. See the
 [detailed support table](docs/user-guide.md#native-blender-import-support)
 before planning a large import.
+
+## Gallery
+
+Everything shown was imported with this extension and rendered in Blender with
+Cycles. The studio lights and backdrops are not from the games.
+
+| Bad Company 2 (PC) | Battlefield 1943 |
+|---|---|
+| ![M1A2, T-90, and AH-64](docs/images/bc2-vehicles.jpg) | ![M4 Sherman, Type 97 Chi-Ha, F4U Corsair, and Zero](docs/images/bf1943-vehicles.jpg) |
+| **Vehicles** with named parts and source materials | **Vehicles**; their tracks import separately and were placed by hand |
+| ![US, Russian, and Vietnam-expansion soldiers with weapons](docs/images/bc2-soldiers.jpg) | ![US and Japanese infantry with weapons](docs/images/bf1943-soldiers.jpg) |
+| **Characters** posed with the game's animation clips | **Characters** posed with the game's animation clips |
+| ![M95, M60, XM8, AEK-971, RPG-7, and Carl Gustav](docs/images/bc2-weapons.jpg) | ![Springfield, Thompson, Type 100, and sword](docs/images/bf1943-weapons.jpg) |
+| **Weapons** | **Weapons** |
+| ![Snowy mountain with a satellite dish in MP_007](docs/images/bc2-map-snow.jpg) | ![Beach with tank traps on Wake Island](docs/images/bf1943-map-wake-island.jpg) |
+| **Complete map** `MP_007` with its own sun and sky | **Complete map** `WAKE_ISLAND_S`, with a sun lamp added |
+| ![Harbor with a cargo ship and a bridge in MP_001](docs/images/bc2-map-harbor.jpg) | ![Lighthouse and palms on Iwo Jima](docs/images/bf1943-map-iwo-jima.jpg) |
+| **Complete map** `MP_001` | **Complete map** `IWO_JIMA_S`, with a sun lamp added |
+
+The Vietnam expansion's maps import too. This is `NAM_MP_005CQ`:
+
+![River village with palms and cliffs](docs/images/bc2-map-vietnam.jpg)
+
+The same building imported **Intact**, **Damaged**, and **Destroyed**:
+
+![One house in three destruction states](docs/images/bc2-destruction.jpg)
 
 ## Requirements
 

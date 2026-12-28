@@ -21,6 +21,7 @@ paths_exclude_pattern = [
     "__pycache__/",
     ".*",
     "/dist/",
+    "/docs/images/",
     "/scripts/",
     "/tests/",
     "/*.zip",

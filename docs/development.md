@@ -25,7 +25,8 @@ If Blender is not on `PATH`:
 The ZIP is written to `dist\` and named after the ID and version in
 `blender_manifest.toml`. The script stops if that file already exists. ZIP files
 are not committed. The package holds the add-on, the documentation, and the
-license, without `dist\`, `scripts\`, `tests\`, and `AGENTS.md`.
+license, without `dist\`, `scripts\`, `tests\`, `AGENTS.md`, and the README
+pictures in `docs\images\`.
 
 For a release, update the version in `blender_manifest.toml` and in
 `bc2_frostbite_importer/__init__.py`, and give the **Unreleased** section of
