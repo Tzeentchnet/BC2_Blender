@@ -13,3 +13,5 @@ __pycache__/
 
 parse_debug.log
 bc2_blender_cache/
+
+AGENTS.local.md

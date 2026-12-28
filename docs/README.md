@@ -9,10 +9,9 @@ behavior implemented in this repository. Frostbite 1 games and builds can
 differ. Do not assume that an observed field is universal without testing more
 samples.
 
-Using the Blender extension? Start with the
-[detailed usage and validation guide](user-guide.md) for the full workflow,
-settings, support matrix, cache behavior, limitations, and contributor
-commands.
+Using the Blender extension? Start with the [user guide](user-guide.md) for the
+workflow, settings, supported assets, cache, troubleshooting, and limitations.
+Changes in each version are in the [changelog](../CHANGELOG.md).
 
 ## Confidence labels
 
@@ -43,6 +42,7 @@ The documents use these terms deliberately:
 | NumPy acceleration and native Blender image loading | [Import performance](import-performance.md) |
 | Import/export architecture, external writer evidence, and round-trip constraints | [Import and export design](import-export-design.md) |
 | Evidence, test coverage, and open questions | [Validation and unknowns](validation-and-unknowns.md) |
+| Building the extension and running its tests | [Development](development.md) |
 | Candidate improvements and suggested order | [Improvement roadmap](roadmap.md) |
 
 ## Data path

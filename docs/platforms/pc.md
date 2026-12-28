@@ -140,11 +140,15 @@ map import, a `Package` copy of an asset is preferred once its archive is
 indexed.
 
 **Validation scope:** one installed and patched copy with the Vietnam expansion was
-read: 1,035 archives and 74 levels. Its manifest has 899 sources and 1,692
-targets, 940 of them in `Package`, and every target exists. Where a bundle names
-its archive in both folders, 176 times, the `Package` copy comes first. `MP_001`
-and `NAM_MP_002CQ` pass Blender import, save, and reopen. The patch changes some
-maps slightly: `MP_005` has 4,811 placements instead of 4,807.
+read. Its `InstallationData.xml` gives version 795745. It has 1,035 archives with
+421,205 active assets, all of which index without an error, and 74 levels. Its
+manifest has 899 sources and 1,692 targets, 940 of them in `Package`, and every
+target exists. Where a bundle names its archive in both folders, 176 times, the
+`Package` copy comes first. `MP_001`, `MP_009CQ`, and all 20 Vietnam maps pass
+Blender import, save, and reopen; see
+[Vietnam maps in Blender](../validation-and-unknowns.md#vietnam-maps-in-blender).
+The patch changes some maps slightly: `MP_005` has 4,811 placements instead of
+4,807.
 
 A folder built from the disc's own archives for `MP_007` and `SP_04` gave the same
 asset lists, level graphs, and placed MeshData bytes as the ISO, and was unchanged

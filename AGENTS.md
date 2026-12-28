@@ -10,6 +10,8 @@ Before completing any change, review its documentation impact.
   export constraints change.
 - Update the root [`README.md`](README.md) when user-facing installation,
   workflow, support, or limitations change.
+- Add every change that users will notice to the **Unreleased** section of
+  [`CHANGELOG.md`](CHANGELOG.md).
 - If no documentation edit is needed, still verify that the change introduces
   no new format fact, heuristic, behavior, or limitation.
 - Keep [`docs/README.md`](docs/README.md) and all relative links current when
@@ -40,8 +42,9 @@ bytecode, caches, or generated game data to the project.
 
 ## Local validation media
 
-- PC retail ISO (local-only; never copy into the workspace):
-  `F:\GitHub\BC2PC\Battlefield.Bad.Company.2.2010.Digital.Illusions.EA.DVD\Disc01\Disc01.iso`
+The paths of game media on a developer's computer do not belong in this
+repository. List them in `AGENTS.local.md`, which Git ignores. Never copy the
+media into the workspace.
 
 ## Validation
 
@@ -58,6 +61,9 @@ For Blender-facing mesh, material, image, or API changes, also run:
 ```powershell
 blender --background --factory-startup --python tests\blender_smoke.py
 ```
+
+Checks with real game files are described in
+[`docs/development.md`](docs/development.md#tests-with-your-own-game-files).
 
 Add synthetic fixtures for newly understood binary behavior. When behavior was
 derived from real media, document the observation but keep proprietary inputs

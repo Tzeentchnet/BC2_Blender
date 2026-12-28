@@ -21,6 +21,7 @@ No game files are included.
 - Build PC and BF1943 map scenes with source-backed material keys, texture
   bindings, placed objects, terrain, and water. PC maps include the game's
   terrain layer blending, roads, ground decals, sun, and sky.
+- Import the maps of the Vietnam expansion from an installed game.
 - Color most PC objects from the game's own pixel shaders, and use the normals,
   cutouts, and transparency stored in the PC game data.
 - Import maps and buildings intact, damaged, or destroyed.
@@ -45,26 +46,14 @@ PC retail ISO extraction currently requires Windows because it uses the disc's
 Windows Installer database and `expand.exe`. Installed game folders, Xbox 360
 XGD2, and STFS reading are platform-independent.
 
-> **BF1943 status:** The verified extensionless Xbox LIVE package exposes 85
-> FbRB archives and 29,850 assets. All 1,209 MeshData resources parse; 1,499
-> of 1,510 Xenon textures convert, and the other 11 remain raw-only.
-> Characters, props, and trees import directly with materials. All five map
-> graphs resolve, all 31 GrannyModel records and all 787 GrannyAnimation
-> records decode, and representative maps and an Action pass Blender save/reopen validation. All
-> seven version-117 Xbox shader databases parse to exact EOF; all-five-map
-> material audits resolve 1,068 keys exactly plus four unique full-partition
-> suffixes, and representative maps retain 90/206 source images after reopen.
-> The Coral Sea carrier's three UV fields and base/AO/palette texture routes
-> are verified from its linked layout, compiled programs, and Japanese/US deck
-> landmarks. Complete Xenos shader arithmetic and general physical UV routing
-> remain unsupported, so other Blender node roles and UV selection are
-> documented preview heuristics rather than a claim of original-renderer
-> parity.
+> **BF1943 status:** Meshes, characters, vehicles, props, animations, and all
+> five maps import from the one package that was tested. Of its 1,510 textures,
+> 11 can only be extracted as raw files. Colors are approximate, because most of
+> the Xbox shader code is not decoded. See the
+> [test results](docs/validation-and-unknowns.md#battlefield-1943-xbox-live-package).
 
-> **PS3 status:** Several parsers recognize PS3-oriented resource variants and
-> byte-order conventions, but PS3 disc images and end-to-end imports are
-> unverified because the maintainer does not own the PS3 release. Treat this
-> as experimental recognition, not supported media.
+> **PS3 status:** Some parsers recognize PS3 resources, but PS3 discs and imports
+> are unverified, because the maintainer does not own that release.
 
 ## Installation
 
@@ -75,28 +64,29 @@ XGD2, and STFS reading are platform-independent.
 
 Developers working from a source checkout can install the repository root as
 an extension. Build and test commands are in
-[Development and validation](docs/user-guide.md#development-and-validation).
+[Development](docs/development.md).
 
 ## Quick start
 
-1. Open **File > Import > Bad Company 2 / Frostbite 1**, or open the
-   **Frostbite** tab in the 3D View sidebar.
+1. Open the **Frostbite** tab in the 3D View sidebar. Press **N** if the sidebar is
+   hidden.
 2. Use **File** to choose the PC/Xbox 360 ISO, BF1943 Xbox LIVE package, or a
    ZIP containing one of those files, or **Folder** to choose an installed PC
-   game. Scanning runs in the background, so Blender
-   remains usable.
-3. For a PC or BF1943 map, select a discovered level and choose **Import Map**.
-   To browse a PC map's individual objects first, choose
-   **Index Map Objects**.
+   game. Scanning runs in the background, so Blender remains usable.
+3. For a PC or BF1943 map, select a level and choose **Import Map**. To browse a PC
+   map's individual objects first, choose **Index Map Objects**.
 4. For other PC content, choose an archive and select
    **Index Selected Archive**. Xbox assets are indexed during the initial scan.
 5. Filter or search the asset list, select an item, and choose
    **Import Selected** or **Extract Raw**.
 
-The default PC scan is intentionally lightweight. Use **Index All (Slow)** only
-when you need complete catalog coverage. Full workflow details, search
-options, material modes, and character or vehicle assembly behavior are in the
-[user guide](docs/user-guide.md#workflow).
+**File > Import > Bad Company 2 / Frostbite 1** can open a source file, import the
+map chosen in the sidebar, and browse indexed assets. Installed games, the list of
+maps, and archive indexing are only in the sidebar.
+
+Search options, material modes, and complete characters and vehicles are explained
+in the [user guide](docs/user-guide.md#workflow). If something does not work, see
+[Troubleshooting](docs/user-guide.md#troubleshooting).
 
 ## Good to know
 
@@ -105,20 +95,12 @@ options, material modes, and character or vehicle assembly behavior are in the
   map imports. **Clean Up Cache** in the add-on preferences shows what uses the
   space and deletes what you choose.
 - Saved `.blend` files load their textures from the cache unless you pack them.
-- A ZIP source is materialized once into the fingerprinted cache so the
-  filesystem readers retain bounded random access. Allow free space for the
-  member's full uncompressed size; later imports reuse that cached copy.
-- Complete-map import supports PC retail and the verified BF1943 Xbox LIVE
-  package. Xbox BC2 whole-map assembly remains unverified and disabled.
-- BF1943 map geometry, placements, terrain, water, material identity, and
-  texture selection are source-backed. The Coral Sea carrier additionally
-  uses verified byte-24/28/32 base, AO, and palette routes. Complete Xbox
-  compiled-shader arithmetic and general physical UV routing remain
-  unsupported; the generated Blender graph records that limitation
-  explicitly.
-- Direct descriptor-backed BF1943 mesh sets can use the same indexed
-  version-117 material databases. Xbox BC2 and PS3 direct materials remain
-  geometry-only and unverified.
+  Deleting the cache breaks those files. On Linux and macOS, the default cache is in
+  the temporary folder, so choose another one.
+- A source inside a ZIP is extracted into the cache once and needs space for its
+  full size.
+- Complete maps import from PC and BF1943. Xbox 360 BC2 maps are disabled, and its
+  meshes come without source materials.
 - Maps can be imported intact, damaged, or destroyed, but one-piece props stay
   whole and collapse is not simulated.
 - Decoded PC colors are unlit and have not been compared with the game. Glass
@@ -136,12 +118,24 @@ Read the [complete limitations](docs/user-guide.md#current-limitations) and
 
 ## Documentation
 
-- [Detailed usage, settings, support, and validation](docs/user-guide.md)
+- [User guide](docs/user-guide.md): workflow, settings, cache, and
+  [troubleshooting](docs/user-guide.md#troubleshooting)
+- [Changelog](CHANGELOG.md)
 - [Format and architecture documentation](docs/README.md)
 - [PC platform notes](docs/platforms/pc.md)
 - [Xbox 360 platform notes](docs/platforms/xbox-360.md)
 - [Validation evidence and open questions](docs/validation-and-unknowns.md)
+- [Building and testing](docs/development.md)
 - [Improvement roadmap](docs/roadmap.md)
+
+## License
+
+Copyright (C) 2026 TzeentchNet
+
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes without any warranty. The full text is in [`LICENSE`](LICENSE).
 
 ## Credits and legal
 

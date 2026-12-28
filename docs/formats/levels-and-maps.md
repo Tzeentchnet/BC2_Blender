@@ -426,7 +426,7 @@ after it keep their own transforms. A group whose counts do not agree is left
 out as a whole, because its transforms can no longer be assigned. Unreadable
 terrain, water, or weather is left out in the same way. The import fails when
 the level document itself cannot be read or when nothing at all could be
-created. The [user guide](../user-guide.md#complete-map-organization) lists the
+created. The [user guide](../user-guide.md#map-diagnostics) lists the
 codes.
 
 An entity or placement can provide a `MeshShaderSet` override. That override is

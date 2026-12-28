@@ -3,18 +3,18 @@
 ## Audit status
 
 The whole document was last audited on 2026-11-02 against the implementation,
-the complete test inventory, and the named integration-runner assertions. PC
-sections added or changed since then were checked with the work they describe.
+the complete test inventory, and the named integration-runner assertions.
+Sections added or changed since then were checked with the work they describe.
 
-- On 2026-12-27, `python -m compileall -q bc2_frostbite_importer`, all 154
-  dependency-free tests, and the Blender 5.2.2 factory-startup smoke test
-  passed. All ten optional PC and BF1943 asset runners passed too: character,
-  Japanese infantry, Scout, Raven, prop, AH60, MI28, vehicle family, tracked
-  vehicles, and the BF1943 Action.
-- On the same day, the map runner passed for `MP_001`, `MP_005`, `MP_007`, and
+- On 2026-12-27, all ten PC and BF1943 asset checks passed: character, Japanese
+  infantry, Scout, Raven, prop, AH60, MI28, vehicle family, tracked vehicles, and
+  the BF1943 Action.
+- On the same day, the map check passed for `MP_001`, `MP_005`, `MP_007`, and
   `SP_04` from the disc, `MP_001`, `MP_009CQ`, and `NAM_MP_002CQ` from an
-  installed copy, and BF1943 `CORAL_SEA` and `WAKE_ISLAND_S`. The BF1943
-  seven-database/five-map shader audit also passed.
+  installed copy, and BF1943 `CORAL_SEA`, `WAKE_ISLAND_S`, and `IWO_JIMA_S`. The
+  BF1943 seven-database/five-map shader audit also passed.
+- On 2026-12-28, the map check passed for all 20 Vietnam maps; see
+  [Vietnam maps in Blender](#vietnam-maps-in-blender).
 - The BF1943 package-wide mesh/UV audit and the direct Japanese-infantry and
   Corsair imports were last run for the 2026-11-02 audit. They have not been
   repeated with later importer changes.
@@ -276,6 +276,26 @@ two fixes: stretched placements caused by
 and `_Occ_RGB` masks shown as color. They also showed bright green rocks and
 tinted fences, because textures such as `MP007_CliffFace_C` hold packed channels
 that the game blends in its pixel shader. The importer now decodes those shaders.
+
+### Vietnam maps in Blender
+
+**Verified (installed PC copy, Blender 5.2.2):** all 20 maps pass import, save, and
+reopen with full materials and 1024-edge terrain. Each of the five maps has four
+versions, ending in `CQ`, `R`, `SDM`, and `SR`; the ranges cover them:
+
+| Map | Placements | Mesh variants | Heightfields | Images | Decal objects | Not decoded | Opacity unresolved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `NAM_MP_002` | 2,996-3,054 | 120-123 | 13 | 167-171 | 1 | 14 | 7-9 |
+| `NAM_MP_003` | 2,811-2,817 | 99-100 | 13 | 107-111 | 1 | 3 | 7 |
+| `NAM_MP_005` | 3,184-3,192 | 137-139 | 1 | 156-161 | 0 | 8 | 1 |
+| `NAM_MP_006` | 4,207-4,225 | 115-117 | 13 | 151-156 | 1 | 2 | 3 |
+| `NAM_MP_007` | 3,010-3,031 | 114-116 | 13 | 143-148 | 1 | 5 | 3 |
+
+"Not decoded" and "Opacity unresolved" count the `object_shader_unsupported` and
+`shader_alpha_unresolved` diagnostics. Every map also reports one missing shader
+key, and all except `NAM_MP_005` report three missing shader references. No object
+was left out because of its mesh. `NAM_MP_003CQ` starts two weather states at once
+(`weather_state_ambiguous`). The maps were not compared with the game.
 
 ### PC object shader colors
 
@@ -763,15 +783,9 @@ for performance unless `--pack-images` is requested.
 
 ## Automated regression coverage
 
-Run:
-
-```powershell
-python -m compileall -q bc2_frostbite_importer
-python -m unittest discover -s tests -v
-```
-
-The 2026-12-27 run of both commands succeeded; `unittest` reported 171 passing
-tests.
+The tests with made-up data need no game. How to run them is in
+[Development](development.md#tests-without-game-files). On 2026-12-28 all 171
+unit tests and the Blender 5.2.2 smoke test passed.
 
 Current tests cover:
 
@@ -904,14 +918,8 @@ See [`tests/test_core.py`](../tests/test_core.py),
 [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), and
 [`tests/test_weather.py`](../tests/test_weather.py).
 
-Blender-facing validation runs separately:
-
-```powershell
-blender --background --factory-startup --python tests\blender_smoke.py
-```
-
-It checks bulk topology transfer, coordinate conversion, modern UV attribute
-assignment, smooth flags, stored normals with their fallbacks and save/reload,
+The [Blender smoke test](../tests/blender_smoke.py) checks bulk topology
+transfer, coordinate conversion, modern UV attribute assignment, smooth flags, stored normals with their fallbacks and save/reload,
 named and numbered vertex weights, native armature
 construction, Armature modifiers, Blender 5.2 layered/slotted Actions, terrain
 creation, shared terrain-partition shader lookup, evidence-backed terrain
@@ -965,182 +973,20 @@ animation-tree clip lists, additive-base composition metadata, deduplication,
 the separate shared-gameplay option, and warnings when unindexed archives make
 discovery incomplete.
 
-The real-media import runners below also choose the source, index, and import
-through the operators. Several Blender processes can share one cache: three
-BF1943 maps imported at the same time (`CORAL_SEA`, `WAKE_ISLAND_S`, and
-`IWO_JIMA_S`) all give their expected counts.
+The checks with real game files are listed in
+[Development](development.md#tests-with-your-own-game-files). The import checks
+also choose the source, index, and import through the operators. Several Blender
+processes can share one cache: three BF1943 maps imported at the same time
+(`CORAL_SEA`, `WAKE_ISLAND_S`, and `IWO_JIMA_S`) all give their expected counts.
 
-An optional real-media integration runner performs a complete import, saves the
-blend, reopens it, and checks placement count, linked mesh count, exact child
-collection counts, terrain contact and water bounds, plausible placement
-extents, Base Color graph coverage, file-backed image availability, surface
-match methods, shader-key aliases, and diagnostics persistence:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_map_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND> --level MP_001
-```
-
-`MP_005`, `MP_007`, and `SP_04` also have recorded counts. Other PC levels run
-the general checks and print a note that no counts are recorded.
-
-The retail-wide material audit produces a detailed local JSON report and
-fails on structural map errors, unresolved assigned materials, non-exact
-shader keys, missing indexed textures, shader-route analysis errors,
-unclassified bindings, or a map with no source-backed terrain class:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_map_material_catalog_audit.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_JSON>
-```
-
-Add `--shard N/M` to audit one part of the map list. When running shards at the
-same time, give each one its own cache directory and output file.
-
-Known source limitations and route classifications remain in the report.
-Generated reports can exceed 70 MB and are local derivatives; they are not
-committed.
-
-The PC character integration runner imports and binds the full US Assault
-body/head/headgear assembly, resolves all 23 visible materials, loads native
-DDS images, adds `StandIdle` and `RunForward`, validates sampled pose matrices,
-and verifies the saved/reopened scene:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_character_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The Raven runner targets `sp_common` and `sp_003_B`, imports the 17-bone
-Raven, verifies its two retained UV layers, checks all six exact-skeleton
-Actions and authored scale metadata, and reopens the saved scene:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_raven_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The Scout runner verifies the 147-bone `ske01` armature, all 11 skinned
-subsets, two exact-folder Actions, four facial deltas baked over the authored
-`FacePose`, eight explicitly selected shared rifle Actions, and persistence of
-all 14 Actions:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_scout_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The Japanese infantry runner verifies the equivalent 14-Action explicit graph,
-eight skinned subsets, additive facial composition against the Japanese
-`FacePose`, eye/lid displacement bounds, the corrected `WalkBackward`
-quadratic endpoint, and save/reopen persistence:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_jap_infantry_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The PC direct prop-material runner imports and reopens seven rigid/tree mesh
-sets across cutscene, building, weapon, wire, and vegetation families. It
-checks source-surface assignment, shader-database provenance, file-backed
-images, diagnostics, and persistence:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_prop_material_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The corresponding catalog audit fills any unscanned DX11 key inventories
-without tracing unrequested variants, resolves every indexed PC rigid/tree
-descriptor, and writes the source paths and explicit limitations to JSON:
-
-```powershell
-python tests\prop_material_catalog_audit.py `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_JSON>
-```
-
-The PC vehicle runner imports AH60, checks its 36 named source parts, 27,388
-triangles, 34-visible/2-hidden part state, 11 hidden double-`Wreck` fragments,
-visible single-`Wreck` collections and healthy fragments, known part
-translations, verified
-WingLeft LOD0 topology and four-channel UV declaration,
-Main/glass/interior/minigun graphs, materials and file-backed images, then
-validates save/reopen persistence:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_vehicle_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The tracked-vehicle runner verifies repeated source components on BMD3, M1A2,
-and T90; imports and reopens independently transformed BMD3 and T90 track
-instances with source-backed local armatures; checks direct `T90_Mesh.res`
-promotion; and confirms that `T90Tracks_Mesh.res` remains focused:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_vehicle_track_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The PC MI28 runner checks the distinct byte-32 composite declaration,
-24/28/36/40 UV layers across all ten LOD0 subsets, 24 parts, 44 surface
-fragments, 21,032 imported triangles, Main/MainMetal material routes and color
-constants, and the transmissive windshield before and after save/reopen. It
-passes in Blender 5.2.2:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_mi28_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The PC vehicle-family runner imports and reopens Zero Fighter, Corsair, and
-UAV. It verifies Zero Fighter's 24 objects, 8,459 triangles, byte-48 selector,
-36/40/44 coordinate declaration, and outer/inner glass; Corsair's 24 objects,
-7,198 triangles, color/cube/decal routes, and repeated normal; and UAV's eight
-objects, 3,107 triangles, byte-28 color/detail route, and repeated detail. It
-also parses representative AH60, AH64, MI28, M1A2, and T90 LOD0 resources to
-lock the recurring declaration families:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_vehicle_family_integration.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_BLEND>
-```
-
-The all-vehicle structural/material audit enumerates the 62 unique indexed
-retail resources. Its JSON report preserves per-subset declarations and
-evidence, surface matches, database provenance, layouts/variants, binding
-paths/roles/dimensions, physical routes and transforms, explicit fallbacks,
-and source limitations:
-
-```powershell
-blender --background --factory-startup `
-  --python tests\blender_vehicle_catalog_audit.py -- `
-  --iso <PC_ISO> --cache <CACHE_DIRECTORY> `
-  --output <OUTPUT_JSON>
-```
+The retail-wide material audit fails on structural map errors, unresolved
+assigned materials, non-exact shader keys, missing indexed textures, shader-route
+analysis errors, unclassified bindings, or a map with no source-backed terrain
+class. The vehicle audit fails on parse errors, unexpected resolver failures,
+unresolved subset assignments without a source explanation, or shader routes to
+absent layers. Material partitions absent from every indexed retail database, and
+source descriptors that omit shader sets or references, are reported separately as
+source limitations.
 
 ## Cross-version evidence boundary
 

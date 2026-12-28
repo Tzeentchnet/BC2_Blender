@@ -11,6 +11,7 @@ type = "add-on"
 tags = ["Import-Export"]
 blender_version_min = "5.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 TzeentchNet"]
 
 [permissions]
 files = "Read game sources/ZIPs and write an extracted asset cache"
@@ -23,7 +24,7 @@ paths_exclude_pattern = [
     "/scripts/",
     "/tests/",
     "/*.zip",
-    "/AGENTS.md",
+    "/AGENTS*.md",
     "/parse_debug.log",
     "*.blend[1-9]",
 ]
