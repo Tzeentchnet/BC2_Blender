@@ -3,7 +3,7 @@
 What changed for users in each version. Downloads and checksums are on the
 [releases page](https://github.com/Tzeentchnet/BC2_Blender/releases).
 
-## Unreleased
+## 0.10.0 (2026-12-28)
 
 ### Before you update
 
