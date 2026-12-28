@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Turn compiled PC shaders into the expressions behind them.
+"""Turn compiled PC and Xbox 360 shaders into the expressions behind them.
 
 How terrain layers, terrain decals, object textures, and the sky blend exists
-only in the PC DXBC programs. Except for the sky, lighting, shadows, and
+only in the compiled programs: DXBC on PC, and Xenos microcode, which is read
+in ``xenos``, on Xbox 360. Except for the sky, lighting, shadows, and
 runtime masks are replaced with neutral constants, and reflections and
 highlights are taken out, so what is left is the unlit surface color.
 """
@@ -12,11 +13,11 @@ from __future__ import annotations
 
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Callable
 
-from . import dxbc
+from . import dxbc, xenos
 from .errors import CorruptDataError
 
 _AND = 1
@@ -83,6 +84,14 @@ class ExpressionGraph:
         self._known: dict[tuple, Expression] = {}
         self.zero = self.constant(0.0)
         self.one = self.constant(1.0)
+        # What cube maps read as. Reflections count as lighting: black.
+        self.reflection = self.zero
+        self.has_reflection = False
+
+    def reflect(self) -> Expression:
+        """Read an image of the surroundings, such as a cube map."""
+        self.has_reflection = True
+        return self.reflection
 
     def node(self, op: str, *args) -> Expression:
         key = (op, args)
@@ -90,6 +99,10 @@ class ExpressionGraph:
         if known is None:
             known = self._known[key] = Expression(op, args)
         return known
+
+    def expressions(self, op: str) -> list[Expression]:
+        """Every expression with this operation, used by the result or not."""
+        return [known for known in self._known.values() if known.op == op]
 
     def constant(self, value: float) -> Expression:
         if not math.isfinite(value):
@@ -161,10 +174,19 @@ class ExpressionGraph:
         return self.node("div", a, b)
 
     def minimum(self, a: Expression, b: Expression) -> Expression:
-        return self.fold("min", min, a, b)
+        return a if a is b else self.fold("min", min, a, b)
 
     def maximum(self, a: Expression, b: Expression) -> Expression:
-        return self.fold("max", max, a, b)
+        return a if a is b else self.fold("max", max, a, b)
+
+    def exponential(self, a: Expression) -> Expression:
+        return self.fold("exp2", lambda x: 2.0 ** min(x, 127.0), a)
+
+    def logarithm(self, a: Expression) -> Expression:
+        # log2(0) is minus infinity; -126 keeps later powers at zero.
+        return self.fold(
+            "log2", lambda x: math.log2(x) if x > 0.0 else -126.0, a
+        )
 
     def saturate(self, a: Expression) -> Expression:
         if self.is_condition(a):
@@ -172,6 +194,16 @@ class ExpressionGraph:
         return self.minimum(self.maximum(a, self.zero), self.one)
 
     def less(self, a: Expression, b: Expression) -> Expression:
+        if "far" in (a.op, b.op):
+            # The depth in an empty shadow map, behind everything else.
+            return self.constant(float(a.op != "far"))
+        if a is self.zero and b.op == "mul" and b.args[1].value == -1.0:
+            # Compilers write 0 as 0 < -|x|, where x can be anything.
+            magnitude = b.args[0]
+            if magnitude.op == "max" and (
+                magnitude.args[1] is self.negate(magnitude.args[0])
+            ):
+                return self.zero
         return self.fold("lt", lambda x, y: float(x < y), a, b)
 
     def equal(self, a: Expression, b: Expression) -> Expression:
@@ -276,7 +308,40 @@ def _variables(data: bytes) -> dict[tuple[int, int], tuple[str, int, int]]:
         raise CorruptDataError("DXBC resource definitions are truncated") from exc
 
 
-def _run(
+def _run(graph: ExpressionGraph, data: bytes, *values):
+    """Follow a program of either platform; see ``_run_dxbc``."""
+    if xenos.is_xenos(data):
+        return xenos.run_shader(graph, data, *values)
+    return _run_dxbc(graph, data, *values)
+
+
+def _interpolated(
+    graph: ExpressionGraph, vertex_shader: bytes, *values
+) -> Callable[[int, int], Expression]:
+    """Follow a vertex program and return the inputs of its pixel program."""
+    outputs = _run(graph, vertex_shader, *values)
+    if not xenos.is_xenos(vertex_shader):
+        registers = {
+            parameter.register: parameter.semantic_index
+            for parameter in dxbc._signature(vertex_shader, b"OSGN")
+            if parameter.semantic.casefold() == "texcoord"
+        }
+        outputs = {
+            (registers[register], component): value
+            for (register, component), value in outputs.items()
+            if register in registers
+        }
+
+    def value(semantic: int, component: int) -> Expression:
+        result = outputs.get((semantic, component))
+        if result is None:
+            raise CorruptDataError("Pixel input has no vertex output")
+        return result
+
+    return value
+
+
+def _run_dxbc(
     graph: ExpressionGraph,
     data: bytes,
     input_value: Callable[[int, int], Expression],
@@ -292,7 +357,7 @@ def _run(
     constants, and ``sample_value(name, register, component, u, v)`` texture
     reads. Shadow lookups count as fully lit, and faces as seen from the
     front. A constant read through a vertex index reports its fixed part.
-    Cube maps are reflections, which count as lighting, so they read as black.
+    Cube maps are reflections and read as ``graph.reflect()``.
     Discarded pixels keep their color, because opacity is handled apart.
     """
     variables = _variables(data)
@@ -381,13 +446,8 @@ def _run(
         dxbc._OPCODE_RSQ: lambda a: graph.divide(
             graph.one, graph.square_root(a)
         ),
-        dxbc._OPCODE_EXP: lambda a: graph.fold(
-            "exp2", lambda x: 2.0 ** min(x, 127.0), a
-        ),
-        # log2(0) is minus infinity; -126 keeps later powers at zero.
-        dxbc._OPCODE_LOG: lambda a: graph.fold(
-            "log2", lambda x: math.log2(x) if x > 0.0 else -126.0, a
-        ),
+        dxbc._OPCODE_EXP: graph.exponential,
+        dxbc._OPCODE_LOG: graph.logarithm,
     }
     binary = {
         dxbc._OPCODE_ADD: graph.add,
@@ -533,7 +593,9 @@ def _run(
         elif opcode in _TEXTURE_OPCODES:
             coordinate, resource = sources[:2]
             if resource.register in cube_maps:
-                write(target, dict.fromkeys(components, graph.zero), False)
+                write(
+                    target, dict.fromkeys(components, graph.reflect()), False
+                )
                 continue
             u, v = read(coordinate, 0), read(coordinate, 1)
             values = {
@@ -591,27 +653,58 @@ class ShaderSurface:
     ``direction(axis)`` is the view direction of a sky.
     """
 
-    color: tuple[Expression, Expression, Expression]
-    alpha: Expression
+    color: tuple[Expression, Expression, Expression] | None
+    alpha: Expression | None
     graph: ExpressionGraph
+    # Parts of an object that cannot be followed are None, and ``problem``
+    # says why there is no color. The rest is only set for objects.
+    problem: str = ""
+    # Components along rising U, along rising V, and out of the surface. Empty
+    # if no normal map bends the light.
+    normal: tuple[Expression, ...] | None = None
+    # The color is that of a reflection; the surface has no other.
+    metallic: bool = False
+    # The shader adds neither highlights nor reflections to the color.
+    matte: bool = False
 
-    def expressions(self) -> set[Expression]:
-        """Every expression the color and opacity are made of."""
-        return _reachable((*self.color, self.alpha))
+    def expressions(self, *parts: str) -> set[Expression]:
+        """Every expression that these parts are made of.
+
+        Parts are "color", "alpha", and "normal"; without names, all of them.
+        """
+        roots = []
+        for name in parts or ("color", "alpha", "normal"):
+            part = getattr(self, name)
+            if part is not None:
+                roots.extend(part if isinstance(part, tuple) else (part,))
+        return _reachable(roots)
 
 
-_WHITE = {"outdoorLightTopColor", "outdoorLightBottomColor"}
+# ``colorScale`` is the exposure of the Xbox 360 frame buffer.
+_WHITE = {"outdoorLightTopColor", "outdoorLightBottomColor", "colorScale"}
 _BLACK = {
     "outdoorLightKeyColor",
     "outdoorLightKeySpecularColorAndHemisphereVisibility",
     "pointLightColor0",
     "time",
 }
+# What the running game stores in the named constants of terrain and decal
+# shaders. Identity values keep every coordinate in world units.
+_TERRAIN_CONSTANTS = {
+    # Scale and offset from the heightfield texture to world X/Z.
+    "heightmapScaleAndOffsetXZ": (1.0, 1.0, 0.0, 0.0),
+    "heightmapWorldScaleY": (1.0, 0.0, 0.0, 0.0),
+    # The distance between height samples, and the factor that turns a height
+    # difference into a slope.
+    "heightmapPixelSizeAndAspect": (1.0, 1.0, 0.0, 0.0),
+}
 
 
 @lru_cache(maxsize=1024)
 def is_lit_program(pixel_shader: bytes) -> bool:
     """True for the main pass; other passes write something else."""
+    if xenos.is_xenos(pixel_shader):
+        return "outdoorLightTopColor" in xenos.constant_names(pixel_shader)
     return any(
         name == "outdoorLightTopColor"
         for name, _, _ in _variables(pixel_shader).values()
@@ -677,16 +770,71 @@ def _without_highlights(
     return [strip(channel) for channel in channels]
 
 
+def _is_matte(graph: ExpressionGraph) -> bool:
+    """True if a followed program has no highlight and no reflection.
+
+    Diffuse light only multiplies and adds the direction of the sun. For a
+    highlight, a program also divides by the length of the sum of sun and view
+    direction, or raises their angle to a power. Such a program counts as
+    glossy even if its highlight is black here.
+    """
+    return not graph.has_reflection and not any(
+        item.op == "light"
+        for operation in ("sqrt", "div", "exp2", "log2")
+        for item in _reachable(graph.expressions(operation))
+    )
+
+
+def _without_cut_pixels(
+    graph: ExpressionGraph, channel: Expression, alpha: Expression
+) -> Expression:
+    """Leave out the color of pixels that have no opacity.
+
+    Xbox 360 shaders skip the last steps for pixels that the alpha test
+    removes, and export whatever is in the register at that point.
+    """
+    known = {alpha: 0.0}
+
+    def value(expression: Expression) -> float | None:
+        if expression not in known:
+            values = [
+                argument.args[0] if argument.op == "const" else value(argument)
+                for argument in expression.args
+                if isinstance(argument, Expression)
+            ]
+            result = None
+            if expression.op in ("lt", "eq", "select") and None not in values:
+                if expression.op == "select":
+                    result = values[1] if values[0] else values[2]
+                else:
+                    a, b = values
+                    result = float(a < b if expression.op == "lt" else a == b)
+            known[expression] = result
+        return known[expression]
+
+    if channel.op == "select" and value(channel.args[0]) == 0.0:
+        return channel.args[1]
+    return channel
+
+
+def _unknown(channels) -> str:
+    """The first unknown value that these expressions depend on, or ""."""
+    # Sets have no fixed order; always report the same value.
+    return min(
+        (
+            repr(expression)
+            for expression in _reachable(channels)
+            if expression.op in ("unknown", "mask_uv", "far")
+        ),
+        default="",
+    )
+
+
 def _reject_unknown(channels):
-    unknown = [
-        repr(expression)
-        for expression in _reachable(channels)
-        if expression.op in ("unknown", "mask_uv")
-    ]
+    unknown = _unknown(channels)
     if unknown:
-        # Sets have no fixed order; always report the same value.
         raise CorruptDataError(
-            f"Shader color depends on an unknown value: {min(unknown)}"
+            f"Shader color depends on an unknown value: {unknown}"
         )
 
 
@@ -696,18 +844,18 @@ def _surface(
     vertex_input,
     vertex_constant,
     graph: ExpressionGraph,
+    pixel_constants,
 ) -> ShaderSurface:
     position = [graph.node("position", axis) for axis in range(3)]
+    # The order of the constants differs from shader to shader.
+    names = {constant.element: constant.name for constant in pixel_constants}
 
     def pixel_constant(element: int, component: int) -> Expression:
-        # Element 0 maps world X/Z to the heightfield. A later element holds
-        # the height scale, or the sample step and slope scale. Identity
-        # values keep every coordinate in world units.
-        if component < 2:
-            return graph.one
-        if element == 0:
-            return graph.zero
-        return graph.node("unknown", "constants", element, component)
+        name = names.get(element, "constants")
+        values = _TERRAIN_CONSTANTS.get(name)
+        if values is None:
+            return graph.node("unknown", name, element, component)
+        return graph.constant(values[component])
 
     def step(value: Expression, axis: int) -> float:
         if value is position[axis]:
@@ -729,25 +877,13 @@ def _surface(
             graph.mul(graph.node("slope", 2), graph.constant(steps[1])),
         )
 
-    outputs = _run(
+    interpolated = _interpolated(
         graph,
         vertex_shader,
         vertex_input,
         vertex_constant,
         lambda name, register, component, u, v: height(u, v),
     )
-    registers = {
-        parameter.semantic_index: parameter.register
-        for parameter in dxbc._signature(vertex_shader, b"OSGN")
-        if parameter.semantic.casefold() == "texcoord"
-    }
-
-    def interpolated(semantic: int, component: int) -> Expression:
-        value = outputs.get((registers.get(semantic, -1), component))
-        if value is None:
-            raise CorruptDataError("Pixel input has no vertex output")
-        return value
-
     masks = {}
 
     def constant_value(name: str, element: int, component: int):
@@ -764,12 +900,14 @@ def _surface(
         return graph.node("unknown", name, element, component)
 
     def sample_value(name, register, component, u, v):
-        if "dynamicMask" in name:
+        # Only the names on PC start with "texture_".
+        name = name.removeprefix("texture_")
+        if name.startswith("dynamicMask"):
             # Written by the running game for craters and tracks.
             return graph.zero
-        if name == "texture_heightmap":
+        if name == "heightmap":
             return height(u, v)
-        if name == "texture_maskTileMap":
+        if name == "maskTileMap":
             if (
                 u.op != "mask_uv"
                 or v.op != "mask_uv"
@@ -788,13 +926,17 @@ def _surface(
         [result.get((0, component), graph.zero) for component in range(4)],
     )
     _reject_unknown(channels)
-    return ShaderSurface(tuple(channels[:3]), channels[3], graph)
+    return ShaderSurface(
+        tuple(channels[:3]), channels[3], graph, matte=_is_matte(graph)
+    )
 
 
 def terrain_surface(
-    vertex_shader: bytes, pixel_shader: bytes
+    vertex_shader: bytes, pixel_shader: bytes, pixel_constants
 ) -> ShaderSurface:
     """Color of one terrain layer combination.
+
+    ``pixel_constants`` are the ``ShaderConstant`` records of the program.
 
     The vertex program turns integer grid coordinates into a world position
     and a heightfield coordinate, and passes four mask coordinates through.
@@ -825,6 +967,7 @@ def terrain_surface(
         vertex_input,
         vertex_constant,
         graph,
+        pixel_constants,
     )
 
 
@@ -832,6 +975,7 @@ def decal_surface(
     vertex_shader: bytes,
     pixel_shader: bytes,
     field_offsets: dict[int, int],
+    pixel_constants=(),
 ) -> ShaderSurface:
     """Color of one terrain decal, with the stored alpha multiply removed.
 
@@ -853,6 +997,7 @@ def decal_surface(
         vertex_input,
         lambda name, element, component: graph.zero,
         graph,
+        pixel_constants,
     )
     color = tuple(
         graph.without_factor(channel, surface.alpha)
@@ -862,7 +1007,7 @@ def decal_surface(
         color = tuple(
             graph.divide(channel, surface.alpha) for channel in surface.color
         )
-    return ShaderSurface(color, surface.alpha, graph)
+    return replace(surface, color=color)
 
 
 # Usages of vertex fields: the second byte of the field code.
@@ -876,58 +1021,284 @@ _ENVIRONMENT_MAP = "texture_outdoorLightReflectionEnvmap"
 # Field codes without a usage that hold four float or half values: vertex
 # colors, layer weights, and the like, as the shader happens to use them.
 VERTEX_VALUE_CODES = (4, 8)
+# Named constants that place an object on the terrain or read the screen. Their
+# defaults are zero and mean nothing.
+_PLACEMENT_CONSTANTS = ("cellScaleAndOffset", "dynamicMask", "g_", "heightmap")
 # Two unrelated (normal, tangent, binormal) sets to look at an object along.
+# Meshes store the binormal, or the sign of tangent x normal.
 _OBJECT_FRAMES = (
-    ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
-    ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)),
+    ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)),
 )
 
 
 # Materials that differ only in their textures share programs.
 @lru_cache(maxsize=256)
 def object_surface(
-    vertex_shader: bytes, pixel_shader: bytes, layout, *, transparent: bool
+    vertex_shader: bytes,
+    pixel_shader: bytes,
+    layout,
+    *,
+    transparent: bool,
+    vertex_constants=(),
+    pixel_constants=(),
 ) -> ShaderSurface:
-    """Color of one object material, seen straight on and without lighting.
+    """Color, opacity, and normal map of one object material, without lighting.
 
-    ``layout`` is the vertex layout of the program. Reflections and highlights
-    count as lighting. The normal still darkens grazing views in most shaders,
-    so the program is first followed with a fixed normal. If another normal
+    ``layout`` is the vertex layout of the program, and the constants are the
+    ``ShaderConstant`` records of its two parameter groups. Values that only
+    the running game knows, such as damage and dirt, keep their default, which
+    is an intact and clean object. Reflections and highlights count as
+    lighting. The normal still darkens grazing views in most shaders,
+    so the color is that of a surface seen straight on, and the program is
+    first followed with a fixed normal. If another normal
     gives another color, the shader really uses it, for example to put snow
     on top of a rock, and the normal becomes part of the expression. It is the
     normal of the mesh: without a tangent, normal maps do not bend it.
 
     ``transparent`` shaders store color times opacity. The opacity is divided
-    out again. It is not returned: ``alpha`` is always one.
+    out again. Glass is more opaque at flat angles, so the opacity depends on
+    the camera if the shader reads its position.
     """
     graph = ExpressionGraph()
 
-    def channels(*frame):
+    def channels(*frame, camera=None):
         return _object_channels(
-            graph, vertex_shader, pixel_shader, layout, *frame
+            graph,
+            vertex_shader,
+            pixel_shader,
+            layout,
+            vertex_constants,
+            pixel_constants,
+            *frame,
+            camera=camera,
         )
 
-    first, second = (
-        channels(*([graph.constant(value) for value in axis] for axis in frame))
+    frames = [
+        [[graph.constant(value) for value in axis] for axis in frame]
         for frame in _OBJECT_FRAMES
+    ]
+    mesh_normal = (
+        [graph.node("normal", axis) for axis in range(3)],
+        [graph.zero] * 3,
+        [graph.zero] * 3,
     )
-    if first[:3] != second[:3]:
-        first = channels(
-            [graph.node("normal", axis) for axis in range(3)],
-            [graph.zero] * 3,
-            [graph.zero] * 3,
-        )
-    color, alpha = first[:3], first[3]
+    first = channels(*frames[0])
+    normal = _tangent_normal(graph)
+    if first[:3] != channels(*frames[1])[:3]:
+        first = channels(*mesh_normal)
+    alpha = first[3]
+    color = tuple(
+        _without_cut_pixels(graph, channel, alpha) for channel in first[:3]
+    )
+    opacity = None if _unknown([alpha]) else alpha
+    metallic = False
     if transparent:
-        divided = tuple(
-            graph.without_factor(channel, alpha) for channel in color
+        if alpha.value:
+            scale = graph.constant(1.0 / alpha.value)
+            color = tuple(graph.mul(channel, scale) for channel in color)
+        else:
+            divided = tuple(
+                graph.without_factor(channel, alpha) for channel in color
+            )
+            if None not in divided:
+                color = divided
+        seen = channels(
+            *mesh_normal,
+            camera=[graph.node("camera", axis) for axis in range(3)],
+        )[3]
+        if not _unknown([seen]) and any(
+            item.op == "camera" for item in _reachable([seen])
+        ):
+            opacity = seen
+    elif all(channel is graph.zero for channel in color):
+        # A mirror: show what it does to the light that it reflects. Without
+        # a reflection the surface is black, with highlights at most.
+        graph.reflection = graph.one
+        color = channels(*frames[0])[:3]
+        metallic = any(channel is not graph.zero for channel in color)
+    problem = ""
+    unknown = _unknown(color)
+    if unknown:
+        problem = f"Shader color depends on an unknown value: {unknown}"
+    return ShaderSurface(
+        color=None if problem else color,
+        alpha=opacity,
+        graph=graph,
+        problem=problem,
+        normal=normal,
+        metallic=metallic and not problem,
+        matte=_is_matte(graph),
+    )
+
+
+def _tangent_normal(
+    graph: ExpressionGraph,
+) -> tuple[Expression, ...] | None:
+    """The normal map of a program that was followed in the first frame.
+
+    Empty if the program uses none for its light, and None if it does so in a
+    way that cannot be followed.
+
+    Every lit program multiplies its normal by the direction of the sun. The
+    factors of the three components are the normal, whatever it is made of.
+    In the first frame the X axis is the tangent, Y the vertex normal, and Z
+    the binormal. Stored tangents point against rising U, and binormals
+    against rising V, which starts at the top of a texture.
+    """
+    factors: dict[Expression, dict[int, Expression] | None] = {}
+
+    def factors_of(expression: Expression) -> dict[int, Expression] | None:
+        """Factors by axis, {} without the sun, None for anything else."""
+        if expression in factors:
+            return factors[expression]
+        inner = [
+            factors_of(argument)
+            for argument in expression.args
+            if isinstance(argument, Expression)
+        ]
+        result: dict[int, Expression] | None = None
+        if expression.op == "light":
+            result = {expression.args[0]: graph.one}
+        elif all(item == {} for item in inner):
+            result = {}
+        elif None in inner:
+            pass
+        elif expression.op == "add" and all(inner):
+            result = {
+                axis: graph.add(
+                    inner[0].get(axis, graph.zero),
+                    inner[1].get(axis, graph.zero),
+                )
+                for axis in inner[0].keys() | inner[1].keys()
+            }
+        elif expression.op == "mul" and {} in inner:
+            sun = inner.index({}) ^ 1
+            result = {
+                axis: graph.mul(factor, expression.args[1 - sun])
+                for axis, factor in inner[sun].items()
+            }
+        factors[expression] = result
+        return result
+
+    sums = [item for item in graph.expressions("add") if factors_of(item)]
+    parts = {argument for item in sums for argument in item.args}
+    found = {
+        tuple(factors[item].get(axis, graph.zero) for axis in range(3))
+        for item in sums
+        if item not in parts
+    }
+    if not found:
+        return ()
+    if len(found) != 1:
+        return None
+    tangent, normal, binormal = found.pop()
+    result = [graph.negate(tangent), graph.negate(binormal), normal]
+    # Blender normalizes the normal anyway.
+    lengths = [
+        {item for item in part.args if _is_length(item)}
+        if part.op == "mul"
+        else set()
+        for part in (tangent, binormal, normal)
+    ]
+    common = set.intersection(*lengths)
+    if common:
+        length = common.pop()
+        result = [graph.without_factor(item, length) for item in result]
+    if _unknown(result):
+        return None
+    if not any(item.op == "texture" for item in _reachable(result)):
+        return ()
+    return tuple(result)
+
+
+def _is_length(expression) -> bool:
+    """One divided by the length of a vector."""
+    return (
+        expression.op == "div"
+        and expression.args[0].value == 1.0
+        and expression.args[1].op == "sqrt"
+    )
+
+
+def _scaled_uv(
+    expression: Expression,
+) -> tuple[int, int, float, float] | None:
+    """Read ``uv * scale + offset`` as (vertex byte, axis, scale, offset)."""
+    if expression.op == "mesh_uv":
+        return *expression.args, 1.0, 0.0
+    if expression.op in ("add", "mul"):
+        inner = _scaled_uv(expression.args[0])
+        value = expression.args[1].value
+        if inner is not None and value is not None:
+            position, axis, scale, offset = inner
+            if expression.op == "add":
+                return position, axis, scale, offset + value
+            return position, axis, scale * value, offset * value
+    return None
+
+
+def texture_mappings(vertex_shader: bytes, pixel_shader: bytes, layout):
+    """Where an object shader reads each texture.
+
+    Returns sorted (register, vertex byte of the UV, scale, offset) tuples,
+    also for normal maps, which leave no trace in the color. Textures that
+    are placed in another way are left out.
+    """
+    graph = ExpressionGraph()
+    _object_channels(
+        graph,
+        vertex_shader,
+        pixel_shader,
+        layout,
+        (),
+        (),
+        *(
+            [graph.constant(value) for value in axis]
+            for axis in _OBJECT_FRAMES[0]
+        ),
+    )
+    mappings = set()
+    for expression in graph.expressions("texture"):
+        register, _, *coordinate = expression.args
+        u, v = map(_scaled_uv, coordinate)
+        if u is not None and v is not None and (*u[:2], v[1]) == (v[0], 0, 1):
+            mappings.add((register, u[0], (u[2], v[2]), (u[3], v[3])))
+    return tuple(sorted(mappings))
+
+
+@lru_cache(maxsize=1024)
+def _sampler_registers(pixel_shader: bytes) -> tuple[tuple[int, int], ...]:
+    """Pairs of texture and sampler registers that a PC shader combines."""
+    return tuple(
+        dict.fromkeys(
+            (instruction.operands[2].register, instruction.operands[3].register)
+            for instruction in dxbc._instructions(
+                pixel_shader, all_operands=True
+            )
+            if instruction.opcode in _TEXTURE_OPCODES - {_LD}
         )
-        if None not in divided:
-            color = divided
-    _reject_unknown(color)
-    if not any(item.op == "texture" for item in _reachable(color)):
-        raise CorruptDataError("Shader color uses no texture")
-    return ShaderSurface(color, graph.one, graph)
+    )
+
+
+def address_modes(pixel_shader: bytes, samplers) -> dict[int, tuple[str, str]]:
+    """Address modes of U and V by texture register.
+
+    ``samplers`` are the ``ShaderSampler`` records of the program. A texture
+    that is read in several ways is left out.
+    """
+    modes = {sampler.register: sampler.address for sampler in samplers}
+    if not modes or xenos.is_xenos(pixel_shader):
+        return modes
+    found: dict[int, set] = {}
+    for texture, sampler in _sampler_registers(pixel_shader):
+        if sampler in modes:
+            found.setdefault(texture, set()).add(modes[sampler])
+    return {
+        texture: next(iter(values))
+        for texture, values in found.items()
+        if len(values) == 1
+    }
 
 
 def _object_channels(
@@ -935,9 +1306,12 @@ def _object_channels(
     vertex_shader: bytes,
     pixel_shader: bytes,
     layout,
+    vertex_constants,
+    pixel_constants,
     normal: list[Expression],
     tangent: list[Expression],
     binormal: list[Expression],
+    camera: list[Expression] | None = None,
 ) -> tuple[Expression, ...]:
     fields = {
         (field.semantic_index, component): (field, lane)
@@ -947,7 +1321,8 @@ def _object_channels(
     position = [graph.node("position", axis) for axis in range(3)]
     vectors = {
         _USAGE_POSITION: [*position, graph.one],
-        _USAGE_BONE_WEIGHTS: [graph.one, *[graph.zero] * 3],
+        # Four bytes that the shader divides by 255: one bone moves it all.
+        _USAGE_BONE_WEIGHTS: [graph.constant(255.0), *[graph.zero] * 3],
         _USAGE_NORMAL: [*normal, graph.one],
         _USAGE_TANGENT: [*tangent, graph.one],
         _USAGE_BINORMAL: [*binormal, graph.one],
@@ -965,18 +1340,40 @@ def _object_channels(
                 )
             if field.code >> 8 in vectors:
                 return vectors[field.code >> 8][lane]
+        elif component == 3 and (semantic, 2) in fields:
+            # What the hardware reads from a field with three values.
+            return graph.one
         return graph.node("unknown", "field", semantic, component)
 
-    def constant_value(name: str, element: int, component: int):
+    def constant_value(
+        name: str, element: int, component: int, named=pixel_constants
+    ):
         if name in _WHITE:
             return graph.one
         if name in _BLACK:
             return graph.zero
         if name == "cameraPos" and component < 3:
+            if camera is not None:
+                return camera[component]
+            # Straight in front of the surface.
             return graph.add(position[component], normal[component])
         if name == "outdoorLightDir":
             return graph.node("light", component)
+        if name == "constants":
+            for constant in named:
+                if constant.element != element:
+                    continue
+                if constant.name == "sunDir":
+                    return graph.node("light", component)
+                if constant.name == "fadeFactor":
+                    # One is an object that is not fading out.
+                    return graph.one
+                if constant.name.startswith(_PLACEMENT_CONSTANTS):
+                    return graph.node("unknown", constant.name, component)
+                return graph.constant(constant.default[component])
         return graph.node("unknown", name, element, component)
+
+    is_xenos = xenos.is_xenos(vertex_shader)
 
     def vertex_constant(name: str, element: int, component: int):
         # With identity matrices, object space is world space.
@@ -986,6 +1383,9 @@ def _object_channels(
             # Despite the names, these are the matrices: three rows a bone.
             return graph.constant(float(element % 3 == component))
         if name == "boneMatrices":
+            if is_xenos:
+                # Three registers a bone, one for each axis of the result.
+                return graph.constant(float(element % 3 == component))
             # Positive for parts that are shown.
             return graph.one
         if name in ("worldViewProjMatrix", "viewProjMatrix") and element == 3:
@@ -993,29 +1393,18 @@ def _object_channels(
             return graph.zero
         if name == "transparentStartAndEndAndClamp":
             return graph.constant((0.0, 1.0, 1.0, 0.0)[component])
-        return constant_value(name, element, component)
+        return constant_value(name, element, component, vertex_constants)
 
     def vertex_sample(name, register, component, u, v):
         return graph.node("unknown", "vertex texture", register, component)
 
-    outputs = _run(
+    interpolated = _interpolated(
         graph, vertex_shader, vertex_input, vertex_constant, vertex_sample
     )
-    registers = {
-        parameter.semantic_index: parameter.register
-        for parameter in dxbc._signature(vertex_shader, b"OSGN")
-        if parameter.semantic.casefold() == "texcoord"
-    }
-
-    def interpolated(semantic: int, component: int) -> Expression:
-        value = outputs.get((registers.get(semantic, -1), component))
-        if value is None:
-            raise CorruptDataError("Pixel input has no vertex output")
-        return value
 
     def pixel_sample(name, register, component, u, v):
         if name == _ENVIRONMENT_MAP:
-            return graph.zero
+            return graph.reflect()
         return graph.node("texture", register, component, u, v)
 
     result = _run(
@@ -1036,6 +1425,29 @@ _SKY_TEXTURES = {
 }
 
 
+def _sky_program_uses(pixel_shader: bytes) -> tuple[set[int] | None, bool]:
+    """Panorama textures of a sky program, and whether it reads the level's
+    constants. The textures are None if it also draws volume clouds."""
+    if xenos.is_xenos(pixel_shader):
+        # Only seen without a panorama, so the names of one are unknown.
+        plain = xenos.sampler_names(pixel_shader) <= {"sampler_DepthBuffer"}
+        return (
+            set() if plain else None,
+            "constants" in xenos.constant_names(pixel_shader),
+        )
+    return (
+        {
+            _SKY_TEXTURES[binding.name]
+            for binding in dxbc.shader_resources(pixel_shader)
+            if binding.name in _SKY_TEXTURES
+        },
+        any(
+            name == "constants"
+            for name, _, _ in _variables(pixel_shader).values()
+        ),
+    )
+
+
 def sky_surface(
     pixel_shaders,
     constants: dict[int, tuple[float, float, float, float]],
@@ -1048,15 +1460,7 @@ def sky_surface(
     """
     graph = ExpressionGraph()
     for pixel_shader in pixel_shaders:
-        found = {
-            _SKY_TEXTURES[binding.name]
-            for binding in dxbc.shader_resources(pixel_shader)
-            if binding.name in _SKY_TEXTURES
-        }
-        if found == textures and any(
-            name == "constants"
-            for name, _, _ in _variables(pixel_shader).values()
-        ):
+        if _sky_program_uses(pixel_shader) == (textures, True):
             break
     else:
         raise CorruptDataError("No sky shader draws this set of textures")
@@ -1065,6 +1469,11 @@ def sky_surface(
         if name == "constants" and element in constants:
             return graph.constant(constants[element][component])
         if name == "cameraPos":
+            return graph.zero
+        if name == "colorScale":
+            return graph.one
+        if name == "xenonTilingScaleAndOffsetNormalized":
+            # Only moves the place where the depth buffer is read.
             return graph.zero
         return graph.node("unknown", name, element, component)
 

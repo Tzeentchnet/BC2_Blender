@@ -18,7 +18,7 @@ from .installed import (
     installed_files,
     parse_bundle_manifest,
 )
-from .io import RangeReader, move_into_cache, safe_cache_name
+from .io import RangeReader, is_cached, move_into_cache, safe_cache_name
 from .iso9660 import Iso9660Image
 from .msi import read_installer_files
 from .records import ArchiveDescriptor
@@ -151,7 +151,7 @@ class PcIsoSource(DiscSource):
         if not entry:
             raise UnsupportedSourceError("PC ISO is missing AUTORUN.DAT")
         destination = self.cache_directory / "AUTORUN.DAT"
-        if not destination.exists() or destination.stat().st_size != entry.size:
+        if not is_cached(destination, entry.size):
             self.image.extract(entry, destination)
         return destination
 
@@ -189,7 +189,7 @@ class PcIsoSource(DiscSource):
         directory = self.cache_directory / "cabinets"
         directory.mkdir(parents=True, exist_ok=True)
         destination = directory / Path(entry.path).name
-        if destination.exists() and destination.stat().st_size == expected_size:
+        if is_cached(destination, expected_size):
             return destination
         self.image.extract(entry, destination)
         return destination
@@ -201,7 +201,7 @@ class PcIsoSource(DiscSource):
         )
         destination.parent.mkdir(parents=True, exist_ok=True)
         expected_size = int(locator["archive_size"])
-        if destination.exists() and destination.stat().st_size == expected_size:
+        if is_cached(destination, expected_size):
             return destination
         cabinet = self._materialize_cabinet(
             str(locator["cabinet"]), int(locator["cabinet_size"])

@@ -93,9 +93,10 @@ The session material mode makes dependency cost explicit:
 
 All three modes parse and create the selected geometry. Directly importing a
 texture remains an image conversion operation regardless of this setting.
-Detailed diagnostics Text datablocks are also optional and disabled by
-default, but diagnostics are still collected and warning/error summaries are
-reported; disabling the Text output is not an error-suppression mode.
+Detailed diagnostics Text datablocks (**Save diagnostics as text**) are also
+optional and disabled by default, but diagnostics are still collected and the
+number of problems is reported; disabling the Text output is not an
+error-suppression mode.
 
 ## Repository and map caches
 
@@ -143,6 +144,18 @@ Each cached file is written under a temporary name of its own and renamed when
 it is complete, so several Blender windows can fill the same cache. If another
 window already wrote the file and is reading it, its copy is used.
 
+The catalog is shared in the same way. Each of these steps is one SQLite transaction, so
+another window sees either all of it or nothing:
+
+- creating the tables of a new catalog;
+- writing the archive list of a source. A window that finds the same list keeps it;
+- indexing one archive. An archive that is already indexed is skipped, so its assets keep
+  their numbers while another window uses them.
+
+A window waits up to 60 seconds for another one. Earlier versions emptied the catalog and
+filled it in many steps. A second window could then lose textures or stop with a database
+error.
+
 Direct PC soldier animation discovery unpacks earlier than the general rule. If
 a preferred archive contains multiple `Objects/Soldiers` descriptor candidates,
 the importer materializes that compressed payload once before testing bounded
@@ -156,8 +169,9 @@ each FbRB. Map choices are derived from
 archive folders that contain both `level-00.fbrb` and `terrain-00.fbrb`.
 **Index Map Objects** then indexes only the selected level's `level-00`
 archive and `mp_common`; textures and other dependencies remain limited to
-those relevant archives until import. **Index All (Slow)** is an explicit
-archive-panel action that reads every archive metadata table.
+those relevant archives until import. **Index All** is an explicit action that
+reads every archive metadata table. For a disc image it is labeled **Index All
+(Slow)**, because it also extracts every archive.
 
 Disc scans, targeted archive indexing, and optional full PC indexing run in a
 worker thread with a worker-owned repository and SQLite connection. Blender's
@@ -199,6 +213,15 @@ old and new side by side, Blender 5.2.2):
 Both versions create the same meshes, materials, objects, and images on `MP_001`,
 `MP_005`, `MP_007`, and `SP_04`.
 
+Reading opacity and normal maps from the shaders later did not slow PC maps down: `MP_001`
+took 14.2 to 14.4 s before and 14.2 s after, on another day. The same holds since matte
+surfaces and named terrain constants were added: 18.0 to 19.1 s before and 18.1 to 19.1 s
+after, alternating both versions on one day.
+
+BF1943 maps used to have simple materials. `WAKE_ISLAND_S` went from 5.2 to 5.7 s to 19.3 to
+19.6 s on that day. Object materials have about 18,600 shader nodes and the ground about
+8,000, and creating and linking them takes most of the added time.
+
 ## Selective shader-database discovery
 
 **Implemented:** direct full-material imports persist the complete material-key
@@ -209,15 +232,24 @@ version-117 Xbox databases. A subsequent lookup considers:
 - indexed databases containing an exact requested key or a unique matching
   shader-partition suffix;
 - unindexed databases whose contents are not known yet;
-- source-archive and duplicate-mesh provenance when ranking those candidates.
+- source-archive and duplicate-mesh provenance when ranking those candidates;
+- on PC, whether a database belongs to a snow map. Those come last, see
+  [Material-database provenance and cache](shaders-and-materials.md#material-database-provenance-and-cache).
+
+An asset from a shared archive whose materials only exist on snow maps is therefore looked up
+on all other maps first. With 107 unread databases, that took 51 seconds, once for each cache.
 
 Known indexed databases that cannot resolve any remaining surface are skipped.
 The shader database parser still validates the complete container structure,
 but it decodes texture bindings only for requested material keys or shader
 partitions. For PC DX11 only, it symbolically traces the DXBC coordinate routes
 of those materials when they are first read.
-Xbox bytecode is never sent through the DXBC analyzer. Missing source keys
-remain explicit diagnostics; they no longer force every known nonmatching
+Xbox bytecode is never sent through the DXBC analyzer. While a database is parsed, a Xenos
+pixel shader is traced for coverage once for all the variants that share it, and only if one
+is cut out or blended; all 3,797 programs of the five BF1943 levels take about two seconds.
+Color, opacity, normal map, and texture coordinates are read when a material first needs
+them, and decoded instructions are reused.
+Missing source keys remain explicit diagnostics; they no longer force every known nonmatching
 database to be parsed again. Catalog records are invalidated automatically
 when their owning archive is reindexed.
 

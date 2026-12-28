@@ -14,11 +14,30 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from blender_operators import OperatorSession, mesh_objects_in
+from blender_operators import (
+    OperatorSession,
+    decoded_problems,
+    mesh_objects_in,
+    sampled_textures,
+)
 
 
 ARCHIVE_PATH = "Dist/win32/levels/mp_common/level-00.fbrb"
 ASSEMBLY_PATH = "Objects/Vehicles/Air/AH60/AH60.dbx"
+EXPECTED_TEXTURES = {
+    "BC2 Main": {
+        "ah60blackhawk_c": {("UV1", (1.0, 1.0))},
+        "ah60blackhawk_d": {("UVMap", (1.0, 1.0))},
+        "dirtmaskrgb": {("UV3", (1.0, 1.0))},
+        "msk_generic": {("UV1", (15.0, 15.0))},
+        "symbols_us": {("UV2", (1.0, 1.0))},
+    },
+    "BC2 Minigun_Main": {
+        "minigun_c": {("UVMap", (1.0, 1.0))},
+        "msk_generic": {("UVMap", (13.0, 13.0))},
+        "symbols_us": {("UV1", (1.0, 1.0))},
+    },
+}
 EXPECTED_TRIANGLES = 27_388
 EXPECTED_PARTS = 36
 EXPECTED_VISIBLE_PARTS = 34
@@ -378,102 +397,21 @@ def main():
             or minigun is None
         ):
             raise AssertionError("AH60 verified material families are missing")
-        glass_shader = next(
-            node
-            for node in glass.node_tree.nodes
-            if node.type == "BSDF_PRINCIPLED"
-        )
-        if (
-            glass.get("bc2_material_family") != "AH60 glass"
-            or not glass_shader.inputs["Alpha"].is_linked
-            or glass_shader.inputs[
-                "Transmission Weight"
-            ].default_value != 1.0
-            or glass.surface_render_method != "DITHERED"
-        ):
-            raise AssertionError("AH60 glass graph is incomplete")
-        interior_shader = next(
-            node
-            for node in interior.node_tree.nodes
-            if node.type == "BSDF_PRINCIPLED"
-        )
-        if (
-            interior.get("bc2_material_family") != "AH60 interior"
-            or not interior_shader.inputs["Base Color"].is_linked
-            or interior_shader.inputs[
-                "Base Color"
-            ].links[0].from_node.name
-            != "BC2 interior albedo scale"
-        ):
-            raise AssertionError("AH60 interior graph is incomplete")
-        main_shader = next(
-            node
-            for node in main.node_tree.nodes
-            if node.type == "BSDF_PRINCIPLED"
-        )
-        main_uvs = {
-            node.get("bc2_binding_index"): node.get("bc2_uv_map")
-            for node in main.node_tree.nodes
-            if node.get("bc2_binding_index") in {1, 2, 3, 4, 5}
+        problems = {
+            name: found
+            for name, material, options in (
+                ("Glass", glass, {"glass": True, "normal": False}),
+                ("Interior", interior, {"normal": False}),
+                ("Main", main, {"normal": False}),
+                ("Minigun_Main", minigun, {"normal": False}),
+            )
+            if (found := decoded_problems(material, **options))
         }
-        generic_main_mask = next(
-            node
-            for node in main.node_tree.nodes
-            if node.get("bc2_binding_index") == 5
-        )
-        if (
-            main.get("bc2_material_family") != "AH60 main"
-            or not main_shader.inputs["Base Color"].is_linked
-            or main_shader.inputs["Base Color"].links[0].from_node.name
-            != "BC2 AH60 main detail modulation"
-            or main_uvs
-            != {
-                1: "UV1",
-                2: "UV2",
-                3: "UV3",
-                4: "UVMap",
-                5: "UV1",
-            }
-            or tuple(generic_main_mask.get("bc2_uv_scale"))
-            != (15.0, 15.0)
-        ):
-            raise AssertionError("AH60 Main graph or UV routing is incomplete")
-        minigun_shader = next(
-            node
-            for node in minigun.node_tree.nodes
-            if node.type == "BSDF_PRINCIPLED"
-        )
-        minigun_color = minigun_shader.inputs["Base Color"]
-        minigun_specular = minigun_shader.inputs["Specular IOR Level"]
-        minigun_control = next(
-            node
-            for node in minigun.node_tree.nodes
-            if node.get("bc2_binding_index") == 4
-        )
-        generic_mask = next(
-            node
-            for node in minigun.node_tree.nodes
-            if node.get("bc2_binding_index") == 3
-        )
-        if (
-            minigun.get("bc2_material_family") != "Minigun main"
-            or not minigun_color.is_linked
-            or minigun_color.links[0].from_node.name
-            != "BC2 minigun base color"
-            or not minigun_specular.is_linked
-            or minigun_control.image.colorspace_settings.name != "Non-Color"
-            or minigun_control.get("bc2_uv_map") != "UVMap"
-            or generic_mask.get("bc2_uv_map") != "UVMap"
-            or tuple(generic_mask.get("bc2_uv_scale")) != (13.0, 13.0)
-        ):
-            raise AssertionError("AH60 minigun graph is incomplete")
-        symbols = next(
-            node
-            for node in minigun.node_tree.nodes
-            if node.get("bc2_binding_index") == 2
-        )
-        if symbols.get("bc2_uv_map") != "UV1":
-            raise AssertionError("AH60 minigun symbols do not use UV1")
+        if problems:
+            raise AssertionError(f"AH60 shaders are not used: {problems}")
+        for name, expected in EXPECTED_TEXTURES.items():
+            if (found := sampled_textures(materials[name])) != expected:
+                raise AssertionError(f"{name} samples its textures as {found}")
         images = _source_images(materials.values())
         if not images:
             raise AssertionError("AH60 loaded no source material images")
@@ -612,36 +550,10 @@ def main():
             raise AssertionError(
                 "Saved scene lost AH60 WingLeft LOD0 or UV data"
             )
-        reopened_main = bpy.data.materials.get("BC2 Main")
-        if reopened_main is None:
-            raise AssertionError("Saved scene lost the AH60 Main material")
-        reopened_main_uvs = {
-            node.get("bc2_binding_index"): node.get("bc2_uv_map")
-            for node in reopened_main.node_tree.nodes
-            if node.get("bc2_binding_index") in {1, 2, 3, 4, 5}
-        }
-        if reopened_main_uvs != main_uvs:
-            raise AssertionError(
-                "Saved scene lost AH60 Main UV routing: "
-                f"{reopened_main_uvs}"
-            )
-        reopened_minigun = bpy.data.materials.get("BC2 Minigun_Main")
-        if reopened_minigun is None:
-            raise AssertionError("Saved scene lost the minigun material")
-        reopened_minigun_uvs = {
-            node.get("bc2_binding_index"): node.get("bc2_uv_map")
-            for node in reopened_minigun.node_tree.nodes
-            if node.get("bc2_binding_index") in {2, 3, 4}
-        }
-        if reopened_minigun_uvs != {
-            2: "UV1",
-            3: "UVMap",
-            4: "UVMap",
-        }:
-            raise AssertionError(
-                "Saved scene lost minigun UV routing: "
-                f"{reopened_minigun_uvs}"
-            )
+        for name, expected in EXPECTED_TEXTURES.items():
+            material = bpy.data.materials.get(name)
+            if material is None or sampled_textures(material) != expected:
+                raise AssertionError(f"Saved scene lost the textures of {name}")
 
         metrics = {
             "assembly_components": component_count,

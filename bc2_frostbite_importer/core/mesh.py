@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
 from .errors import CorruptDataError
+
+
+# Usage codes of the vertex fields that tell layouts of one size apart.
+_USAGE_BONE_INDICES = 2
+_USAGE_NORMAL = 4
 
 
 @dataclass(frozen=True)
@@ -384,6 +389,51 @@ def _tangent_frame_offset(
     return None
 
 
+def _unpack_packed_vectors(
+    data: bytes, start: int, count: int, stride: int, endian: str
+) -> list[tuple[float, float, float]]:
+    """Read signed X, Y, and Z of 11, 11, and 10 bits, lowest bits first."""
+    return [
+        (
+            ((value & 0x7FF) - ((value & 0x400) << 1)) / 1023.0,
+            ((value >> 11 & 0x7FF) - ((value >> 11 & 0x400) << 1)) / 1023.0,
+            ((value >> 22) - ((value >> 22 & 0x200) << 1)) / 511.0,
+        )
+        for (value,) in _unpack_vertices(
+            data, start, count, stride, endian + "I"
+        )
+    ]
+
+
+def _packed_normal_offset(
+    data: bytes, start: int, count: int, stride: int, endian: str
+) -> int | None:
+    """Offset of the packed normal of an Xbox 360 vertex, or None.
+
+    It is the first of two neighboring fields with unit vectors at a right
+    angle. The second one is the binormal or the tangent.
+    """
+    if count < 8:
+        return None
+    step = max(1, count // 256)
+    samples = len(range(0, count, step))
+    previous = None
+    for offset in range(8, stride - 3, 4):
+        vectors = _unpack_packed_vectors(
+            data, start + offset, samples, stride * step, endian
+        )
+        if any(abs(math.hypot(*vector) - 1.0) > 0.03 for vector in vectors):
+            previous = None
+            continue
+        if previous is not None and 10 * sum(
+            abs(a * x + b * y + c * z) < 0.1
+            for (a, b, c), (x, y, z) in zip(previous, vectors)
+        ) > 9 * samples:
+            return offset - 4
+        previous = vectors
+    return None
+
+
 def _uv_block_offset(normal_offset: int) -> int:
     """First byte after the normal, the tangent and a stored binormal.
 
@@ -444,10 +494,15 @@ def _decode_normals(
     stride: int,
     offset: int,
     endian: str,
+    packed: bool = False,
 ) -> tuple[tuple[float, float, float], ...]:
     normals = []
-    for x, y, z in _unpack_vertices(
-        data, start + offset, count, stride, endian + "3e"
+    for x, y, z in (
+        _unpack_packed_vectors(data, start + offset, count, stride, endian)
+        if packed
+        else _unpack_vertices(
+            data, start + offset, count, stride, endian + "3e"
+        )
     ):
         length = math.hypot(x, y, z)
         normals.append(
@@ -991,37 +1046,129 @@ def _read_composite_part_indices(
     return values, min(offsets)
 
 
+def fitting_layouts(subset: MeshSubset, layouts: Iterable, endian: str) -> list:
+    """The vertex layouts that agree with the stored fields of a subset.
+
+    ``layouts`` are ``ShaderVertexLayout`` records. A shader often has several
+    of them for one vertex size: levels of detail with fewer UV maps or bones
+    keep the size, but move the fields. The positions of the normal and of
+    the part index tell them apart, and then which UV fields hold UVs.
+    """
+
+    def best(layouts, score):
+        scores = [score(layout) for layout in layouts]
+        return [
+            layout
+            for layout, value in zip(layouts, scores)
+            if value == max(scores)
+        ]
+
+    def readable_uvs(layout) -> int:
+        found = [
+            _decode_uv_channel(
+                subset.vertex_data,
+                0,
+                len(subset.positions),
+                subset.vertex_stride,
+                offset,
+                endian,
+                max_magnitude=1024.0,
+            )
+            is not None
+            for offset in layout.uv_offsets
+        ]
+        return found.count(True) - found.count(False)
+
+    layouts = [
+        layout
+        for layout in dict.fromkeys(layouts)
+        if layout.stride == subset.vertex_stride
+    ]
+    for usage, offset in (
+        (_USAGE_NORMAL, subset.normal_offset),
+        (_USAGE_BONE_INDICES, subset.part_index_offset),
+    ):
+        if offset is not None:
+            layouts = best(
+                layouts, lambda layout: layout.usage_offset(usage) == offset
+            )
+    if len({layout.uv_offsets for layout in layouts}) > 1:
+        layouts = best(layouts, readable_uvs)
+    return layouts
+
+
+def with_declared_uvs(
+    subset: MeshSubset,
+    layouts: Iterable,
+    endian: str,
+) -> MeshSubset:
+    """Add the UV fields that the vertex layouts of its shaders name.
+
+    Fields that the parser found by itself come first and keep their order,
+    because the first one is the main UV map.
+    """
+    added = []
+    for offset in sorted(
+        {
+            offset
+            for layout in fitting_layouts(subset, layouts, endian)
+            for offset in layout.uv_offsets
+        }
+    ):
+        if (
+            offset in subset.uv_offsets
+            or offset == subset.part_index_offset
+            or offset < 0
+            or offset + 4 > subset.vertex_stride
+        ):
+            continue
+        channel = _decode_uv_channel(
+            subset.vertex_data,
+            0,
+            len(subset.positions),
+            subset.vertex_stride,
+            offset,
+            endian,
+            require_variation=False,
+            # Buildings use coordinates of more than 200 repeats.
+            max_magnitude=None,
+        )
+        if channel is not None:
+            added.append((offset, channel))
+    if not added:
+        return subset
+    found = (subset.uvs, subset.secondary_uvs, *subset.additional_uvs)
+    channels = [
+        *found[: len(subset.uv_offsets)],
+        *(channel for _, channel in added),
+    ]
+    return replace(
+        subset,
+        uvs=channels[0],
+        secondary_uvs=channels[1] if len(channels) > 1 else (),
+        additional_uvs=tuple(channels[2:]),
+        uv_offsets=(*subset.uv_offsets, *(offset for offset, _ in added)),
+        uv_source=(
+            "shader_layout_candidates"
+            if subset.uv_source == "none"
+            else subset.uv_source + "+shader_layout_candidates"
+        ),
+    )
+
+
 def parse_meshdata(
     data: bytes,
     platform: str | None = None,
     include_z_only: bool = False,
     position_format: str = "AUTO",
     retain_pc_vehicle_uv_candidates: bool = False,
-    pc_declared_uv_offsets_by_stride: Mapping[
-        int,
-        tuple[int, ...],
-    ]
-    | None = None,
-    declared_uv_offsets_by_stride: Mapping[
-        int,
-        tuple[int, ...],
-    ]
-    | None = None,
+    shader_layouts: Iterable = (),
 ) -> MeshAsset:
-    if (
-        pc_declared_uv_offsets_by_stride is not None
-        and declared_uv_offsets_by_stride is not None
-        and pc_declared_uv_offsets_by_stride
-        != declared_uv_offsets_by_stride
-    ):
-        raise ValueError(
-            "Conflicting PC and platform-independent declared UV offsets"
-        )
-    shader_declared_uv_offsets = (
-        declared_uv_offsets_by_stride
-        if declared_uv_offsets_by_stride is not None
-        else pc_declared_uv_offsets_by_stride
-    )
+    """Read a mesh.
+
+    ``shader_layouts`` are the ``ShaderVertexLayout`` records of all shaders
+    that draw it, to add UV maps that the mesh alone does not reveal.
+    """
     endian = _detect_endian(data, platform)
     mesh_type, headers, metadata_end = _parse_headers(data, endian)
     vertex_start, vertex_size, index_size, index_width = _find_payload(
@@ -1409,50 +1556,6 @@ def parse_meshdata(
                 else (uv_offset,)
             )
             uv_source = "stride_heuristic"
-        declared_offsets = (
-            shader_declared_uv_offsets.get(header.stride, ())
-            if shader_declared_uv_offsets is not None
-            else ()
-        )
-        declared_channels = []
-        for offset in declared_offsets:
-            if (
-                offset in uv_offsets
-                or offset == part_index_offset
-                or offset < 0
-                or offset + 4 > header.stride
-            ):
-                continue
-            channel = _decode_uv_channel(
-                data,
-                subset_vertex_start,
-                header.vertex_count,
-                header.stride,
-                offset,
-                endian,
-                require_variation=False,
-            )
-            if channel is not None:
-                declared_channels.append((offset, channel))
-        if declared_channels:
-            channels = [uvs] if uv_offsets else []
-            if len(uv_offsets) > 1:
-                channels.append(secondary_uvs)
-            channels.extend(additional_uvs)
-            channels.extend(
-                channel for _, channel in declared_channels
-            )
-            uv_offsets = uv_offsets + tuple(
-                offset for offset, _ in declared_channels
-            )
-            uvs = channels[0]
-            secondary_uvs = channels[1] if len(channels) > 1 else ()
-            additional_uvs = tuple(channels[2:])
-            uv_source = (
-                "shader_layout_candidates"
-                if uv_source == "none"
-                else uv_source + "+shader_layout_candidates"
-            )
         influences = _read_influences(
             data,
             subset_vertex_start,
@@ -1463,40 +1566,49 @@ def parse_meshdata(
             mesh_type,
             encoding,
         )
-        subsets.append(
-            MeshSubset(
-                name=header.name,
-                positions=positions,
-                faces=faces,
-                uvs=uvs,
-                influences=influences,
-                vertex_stride=header.stride,
-                secondary_uvs=secondary_uvs,
-                uv_offsets=uv_offsets,
-                additional_uvs=additional_uvs,
-                palette=header.palette,
-                part_indices=part_indices,
-                part_index_offset=part_index_offset,
-                uv_source=uv_source,
-                normals=(
-                    _decode_normals(
-                        data,
-                        subset_vertex_start,
-                        header.vertex_count,
-                        header.stride,
-                        normal_offset,
-                        endian,
-                    )
-                    if normal_offset is not None
-                    else ()
-                ),
-                normal_offset=normal_offset,
-                vertex_data=data[
-                    subset_vertex_start : subset_vertex_start
-                    + header.vertex_count * header.stride
-                ],
+        packed_normals = endian == ">"
+        if packed_normals:
+            normal_offset = _packed_normal_offset(
+                data,
+                subset_vertex_start,
+                header.vertex_count,
+                header.stride,
+                endian,
             )
+        subset = MeshSubset(
+            name=header.name,
+            positions=positions,
+            faces=faces,
+            uvs=uvs,
+            influences=influences,
+            vertex_stride=header.stride,
+            secondary_uvs=secondary_uvs,
+            uv_offsets=uv_offsets,
+            additional_uvs=additional_uvs,
+            palette=header.palette,
+            part_indices=part_indices,
+            part_index_offset=part_index_offset,
+            uv_source=uv_source,
+            normals=(
+                _decode_normals(
+                    data,
+                    subset_vertex_start,
+                    header.vertex_count,
+                    header.stride,
+                    normal_offset,
+                    endian,
+                    packed=packed_normals,
+                )
+                if normal_offset is not None
+                else ()
+            ),
+            normal_offset=normal_offset,
+            vertex_data=data[
+                subset_vertex_start : subset_vertex_start
+                + header.vertex_count * header.stride
+            ],
         )
+        subsets.append(with_declared_uvs(subset, shader_layouts, endian))
     if not subsets:
         raise CorruptDataError("MeshData contains no importable visual subsets")
     return MeshAsset(mesh_type=mesh_type, endian=endian, subsets=tuple(subsets))

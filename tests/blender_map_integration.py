@@ -20,7 +20,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from blender_operators import OperatorSession
+from blender_operators import OperatorSession, uv_maps_of, uv_scale_of
 from bc2_frostbite_importer.core.source import PC_SOURCE_KINDS
 
 
@@ -194,19 +194,11 @@ def _validate_bf1943_saved_scene(
     diagnostic_counts = collections.Counter(
         issue["code"] for issue in diagnostics["issues"]
     )
-    if diagnostic_counts["unsupported_xbox_shader_bytecode"] != 1:
-        raise AssertionError(
-            "BF1943 map import did not preserve the explicit unsupported "
-            "Xbox shader-bytecode diagnostic"
-        )
     unexpected_codes = set(diagnostic_counts) - {
         "missing_surface_shaders",
         "missing_shader_key",
         "non_visual_reference",
-        "texture_import_failed",
         "unresolved_subset_surface",
-        "unsupported_xbox_shader_bytecode",
-        "unsupported_terrain_visual_decals",
     }
     if unexpected_codes:
         raise AssertionError(
@@ -242,364 +234,117 @@ def _validate_bf1943_saved_scene(
                 f"{bound_materials} binding records, "
                 f"{source_images} source images"
             )
-        expected_evidence = {
-            "CORAL_SEA": (71, 90),
-            "IWO_JIMA_S": (263, 210),
-        }.get(expected["level"])
-        if expected_evidence is not None:
-            observed_evidence = (
-                int(expected["materials"]),
-                source_images,
+        observed_evidence = {
+            "materials": int(expected["materials"]),
+            "images": source_images,
+            **_terrain_observations(root),
+            "weather": _weather_observations(root),
+        }
+        if observed_evidence != BF1943_LEVELS[expected["level"]]:
+            raise AssertionError(
+                "BF1943 source-material evidence changed: "
+                f"{json.dumps(observed_evidence)}, expected "
+                f"{json.dumps(BF1943_LEVELS[expected['level']])}"
             )
-            if observed_evidence != expected_evidence:
-                raise AssertionError(
-                    "BF1943 source-material evidence changed: "
-                    f"{observed_evidence}, expected {expected_evidence}"
-                )
+        fronds = [
+            material
+            for material in bpy.data.materials
+            if str(material.get("bc2_shader_key", ""))
+            .casefold()
+            .endswith("/shaders/palmtree/frond")
+        ]
+        if not fronds or any(
+            material.get("bc2_alpha_mode")
+            != "source alpha test on A"
+            or material.use_backface_culling
+            for material in fronds
+        ):
+            raise AssertionError(
+                "BF1943 palm fronds are not cut out by the alpha of "
+                "their color texture"
+            )
         if expected["level"] == "CORAL_SEA":
             if material_status["resolved bindings without color graph"]:
                 raise AssertionError(
                     "Coral Sea retained source bindings without a color "
                     "graph"
                 )
-            placements_by_enumeration = {
-                int(obj["bc2_enumeration"]): obj
-                for obj in placements
-                if "bc2_enumeration" in obj
-            }
-
-            def binding_rows(obj):
-                return [
-                    (material, binding)
-                    for material in obj.data.materials
-                    if material is not None
-                    for binding in json.loads(
-                        material.get("bc2_texture_bindings", "[]")
-                    )
-                ]
-
-            carrier = placements_by_enumeration[2553]
-            carrier_rows = binding_rows(carrier)
-            if any(
-                material.get("bc2_material_status")
-                != "resolved verified BF1943 carrier graph"
-                for material in carrier.data.materials
-            ):
-                raise AssertionError(
-                    "Coral Sea carrier retained a fallback material"
-                )
-            if any(
-                not any(
-                    binding["role"] == "COLOR"
-                    and binding["path"].casefold().endswith(
-                        ("/hull_metal_02", "/wood")
-                    )
-                    for material, binding in carrier_rows
-                    if material == carrier_material
-                )
-                for carrier_material in carrier.data.materials
-            ):
-                raise AssertionError(
-                    "A Coral Sea carrier surface has no source color"
-                )
-            carrier_expected_roles = {
-                "colorpick": "PALETTE",
-                "combinedaos": "OCCLUSION",
-                "_ao_": "OCCLUSION",
-                "_gm": "MASK",
-            }
-            for path_fragment, role in carrier_expected_roles.items():
-                matching_roles = [
-                    binding["role"]
-                    for _, binding in carrier_rows
-                    if path_fragment in binding["path"].casefold()
-                ]
-                if not matching_roles or any(
-                    observed_role != role
-                    for observed_role in matching_roles
-                ):
-                    raise AssertionError(
-                        "Coral Sea carrier role mismatch for "
-                        f"{path_fragment}: {matching_roles}"
-                    )
-            high_binding_roles = [
-                binding["role"]
-                for _, binding in carrier_rows
-                if int(binding["index"]) >= 256
-            ]
-            if not high_binding_roles or any(
-                role != "ENVIRONMENT" for role in high_binding_roles
-            ):
-                raise AssertionError(
-                    "Coral Sea carrier high bindings are not environments: "
-                    f"{high_binding_roles}"
-                )
-            all_carrier_materials = {
-                material.as_pointer(): material
-                for obj in placements
-                for material in obj.data.materials
-                if material is not None
-                and "/aircraftcarrier/" in str(
-                    material.get("bc2_shader_key", "")
-                ).casefold()
-            }
-            if len(all_carrier_materials) != 14:
-                raise AssertionError(
-                    "Unexpected Coral Sea carrier material count: "
-                    f"{len(all_carrier_materials)}"
-                )
-            expected_carrier_ao_channels = {
-                "japa": "Blue",
-                "japb": "Color",
-                "japc": "Color",
-                "japd": "Blue",
-                "jape": "Green",
-                "japf": "Green",
-                "japg": "Green",
-                "usa": "Alpha",
-                "usb": "Alpha",
-                "usc": "Alpha",
-                "usd": "Alpha",
-                "use": "Red",
-                "usf": "Red",
-                "usg": "Red",
-            }
-            for carrier_material in all_carrier_materials.values():
-                texture_nodes = {
-                    int(node["bc2_binding_index"]): node
-                    for node in carrier_material.node_tree.nodes
-                    if node.type == "TEX_IMAGE"
-                    and "bc2_binding_index" in node
-                }
-                bindings = json.loads(
-                    carrier_material["bc2_texture_bindings"]
-                )
-                for binding in bindings:
-                    # The sky cube map is RGBA16F, which is not decoded on
-                    # Xbox, so an environment binding has no texture node.
-                    if binding["role"] == "ENVIRONMENT":
-                        continue
-                    binding_index = int(binding["index"])
-                    stem = PurePosixPath(
-                        binding["path"]
-                    ).name.casefold()
-                    expected_uv_map = (
-                        "UV1"
-                        if binding["role"] == "OCCLUSION"
-                        else (
-                            "UV2"
-                            if binding["role"] == "PALETTE"
-                            else "UVMap"
-                        )
-                    )
-                    node = texture_nodes.get(binding_index)
-                    if (
-                        node is None
-                        or node.get("bc2_uv_map") != expected_uv_map
+            by_shader = collections.defaultdict(dict)
+            for obj in placements:
+                for material in obj.data.materials:
+                    key = str(material.get("bc2_shader_key", "")).casefold()
+                    for part in (
+                        "/aircraftcarrier/", "/wakes/", "/skydome/", "/jetty"
                     ):
+                        if part in key:
+                            by_shader[part].setdefault(
+                                material.as_pointer(), (material, [])
+                            )[1].append(obj)
+            counts = {part: len(found) for part, found in by_shader.items()}
+            if counts != {
+                "/aircraftcarrier/": 14,
+                "/wakes/": 2,
+                "/skydome/": 1,
+                "/jetty": 3,
+            }:
+                raise AssertionError(
+                    f"Coral Sea material counts changed: {counts}"
+                )
+            wake_placements = {
+                obj.as_pointer()
+                for _, objects in by_shader["/wakes/"].values()
+                for obj in objects
+            }
+            if len(wake_placements) != 40:
+                raise AssertionError(
+                    f"Coral Sea wakes changed: {len(wake_placements)}"
+                )
+            for part, model, method in (
+                ("/aircraftcarrier/", "decoded pixel shader", "DITHERED"),
+                ("/jetty", "decoded pixel shader", "DITHERED"),
+                # Foam and sky glow add their color to what is behind.
+                ("/wakes/", "decoded unlit pixel shader", "BLENDED"),
+                ("/skydome/", "decoded unlit pixel shader", "BLENDED"),
+            ):
+                for material, _ in by_shader[part].values():
+                    observed = (
+                        material.get("bc2_color_model"),
+                        material.surface_render_method,
+                    )
+                    if observed != (model, method):
                         raise AssertionError(
-                            "Coral Sea carrier binding "
-                            f"t{binding_index} did not use "
-                            f"{expected_uv_map}: "
-                            f"{carrier_material.name}"
+                            f"{material.name} is not decoded: {observed}"
                         )
-                if carrier_material.node_tree.nodes.get(
-                    "BC2 color x source palette"
-                ) is None:
-                    raise AssertionError(
-                        "Coral Sea carrier omitted source palette: "
-                        f"{carrier_material.name}"
+            # Color at byte 24, occlusion at 28, and the palette at 32.
+            for material, objects in by_shader["/aircraftcarrier/"].values():
+                offsets = {
+                    PurePosixPath(binding["path"]).name.casefold(): (
+                        binding["route"]["uv_offset"]
                     )
-                surface_name = "".join(
-                    character
-                    for character in str(
-                        carrier_material["bc2_surface_name"]
-                    ).casefold()
-                    if character.isalnum()
-                )
-                expected_channel = expected_carrier_ao_channels.get(
-                    surface_name
-                )
-                occlusion_binding = next(
-                    binding
-                    for binding in bindings
-                    if binding["role"] == "OCCLUSION"
-                )
-                occlusion_node = texture_nodes[
-                    int(occlusion_binding["index"])
-                ]
-                if (
-                    expected_channel is None
-                    or occlusion_node.get("bc2_occlusion_channel")
-                    != expected_channel
-                    or carrier_material.get("bc2_material_family")
-                    != "BF1943 aircraft carrier"
+                    for binding in json.loads(
+                        material["bc2_texture_bindings"]
+                    )
+                    if binding["route"] is not None
+                }
+                expected_offsets = {
+                    "hull_metal_02": 24,
+                    "wood": 24,
+                    "combinedaos": 28,
+                    "jap_version_ao_01": 28,
+                    "colorpick_01": 32,
+                    "colorpick_02": 32,
+                }
+                if any(
+                    expected_offsets.get(name, offset) != offset
+                    for name, offset in offsets.items()
+                ) or any(
+                    tuple(found) != (24, 28, 32)
+                    for obj in objects
+                    for found in json.loads(obj.data["bc2_uv_offsets"])
                 ):
                     raise AssertionError(
-                        "Coral Sea carrier AO channel mismatch: "
-                        f"{carrier_material.name}, expected "
-                        f"{expected_channel}"
+                        f"Coral Sea carrier UVs changed: {offsets}"
                     )
-                shader_variant = json.loads(
-                    carrier_material["bc2_shader_variant"]
-                )
-                if shader_variant["layout_uv_offsets"] != [24, 28, 32]:
-                    raise AssertionError(
-                        "Coral Sea carrier shader declaration changed: "
-                        f"{shader_variant}"
-                    )
-            carrier_meshes = {
-                obj.data.as_pointer(): obj.data
-                for obj in placements
-                if any(
-                    material is not None
-                    and "/aircraftcarrier/" in str(
-                        material.get("bc2_shader_key", "")
-                    ).casefold()
-                    for material in obj.data.materials
-                )
-            }
-            for carrier_mesh in carrier_meshes.values():
-                if any(
-                    tuple(offsets) != (24, 28, 32)
-                    for offsets in json.loads(
-                        carrier_mesh["bc2_uv_offsets"]
-                    )
-                ):
-                    raise AssertionError(
-                        "Coral Sea carrier did not retain byte-24/28/32 UVs"
-                    )
-
-            wake = placements_by_enumeration[2522]
-            wake_material = wake.data.materials[0]
-            wake_materials = {
-                material.as_pointer(): material
-                for obj in placements
-                for material in obj.data.materials
-                if material is not None
-                and "/wakes/" in str(
-                    material.get("bc2_shader_key", "")
-                ).casefold()
-            }
-            wake_placements = [
-                obj
-                for obj in placements
-                if any(
-                    material is not None
-                    and material.as_pointer() in wake_materials
-                    for material in obj.data.materials
-                )
-            ]
-            if (
-                len(wake_materials) != 2
-                or len(wake_placements) != 40
-                or wake_material.as_pointer() not in wake_materials
-            ):
-                raise AssertionError(
-                    "Coral Sea shoreline-wake coverage changed: "
-                    f"{len(wake_materials)} materials, "
-                    f"{len(wake_placements)} placements"
-                )
-            expected_wake_roles = {
-                0: "COLOR",
-                1: "NOISE",
-                2: "MASK",
-            }
-            for source_wake_material in wake_materials.values():
-                bindings = json.loads(
-                    source_wake_material["bc2_texture_bindings"]
-                )
-                observed_roles = {
-                    int(binding["index"]): binding["role"]
-                    for binding in bindings
-                }
-                if observed_roles != expected_wake_roles:
-                    raise AssertionError(
-                        "Coral Sea shoreline-wake roles changed: "
-                        f"{observed_roles}"
-                    )
-                texture_nodes = {
-                    int(node["bc2_binding_index"]): node
-                    for node in source_wake_material.node_tree.nodes
-                    if node.type == "TEX_IMAGE"
-                    and "bc2_binding_index" in node
-                }
-                if (
-                    not source_wake_material.name.startswith(
-                        "BC2 Shoreline Wake"
-                    )
-                    or source_wake_material.get("bc2_material_status")
-                    != "resolved heuristic BF1943 shoreline wake graph"
-                    or source_wake_material.get("bc2_material_family")
-                    != "BF1943 shoreline wake"
-                    or source_wake_material.surface_render_method
-                    != "DITHERED"
-                    or texture_nodes[0].get("bc2_uv_map") != "UV1"
-                    or texture_nodes[2].get("bc2_uv_map") != "UVMap"
-                ):
-                    raise AssertionError(
-                        "Coral Sea shoreline-wake graph or routing is "
-                        "incomplete"
-                    )
-                wake_principled = next(
-                    node
-                    for node in source_wake_material.node_tree.nodes
-                    if node.type == "BSDF_PRINCIPLED"
-                )
-                source_nodes = {
-                    link.to_socket.name: link.from_node.name
-                    for link in source_wake_material.node_tree.links
-                    if link.to_node == wake_principled
-                    and link.to_socket.name in {"Base Color", "Alpha"}
-                }
-                if source_nodes != {
-                    "Base Color": "BC2 shoreline wake color",
-                    "Alpha": "BC2 shoreline wake opacity",
-                }:
-                    raise AssertionError(
-                        "Coral Sea shoreline-wake Principled links changed: "
-                        f"{source_nodes}"
-                    )
-
-            jetty = placements_by_enumeration[3011]
-            if any(
-                material.get("bc2_material_status")
-                != "resolved material graph"
-                for material in jetty.data.materials
-            ) or any(
-                not any(
-                    binding["role"] == "COLOR"
-                    and binding["path"].casefold().endswith("_df")
-                    for material, binding in binding_rows(jetty)
-                    if material == jetty_material
-                )
-                for jetty_material in jetty.data.materials
-            ):
-                raise AssertionError(
-                    "Coral Sea jetty diffuse materials are incomplete"
-                )
-
-            skydome = placements_by_enumeration[2546]
-            skydome_material = skydome.data.materials[0]
-            principled = next(
-                node
-                for node in skydome_material.node_tree.nodes
-                if node.type == "BSDF_PRINCIPLED"
-            )
-            base_color_source = next(
-                link.from_node
-                for link in skydome_material.node_tree.links
-                if link.to_node == principled
-                and link.to_socket.name == "Base Color"
-            )
-            if not str(
-                base_color_source.get("bc2_asset_path", "")
-            ).casefold().endswith(
-                "objects/beach_objects/skydome/textures/sky_cs"
-            ):
-                raise AssertionError(
-                    "Coral Sea skydome did not select sky_CS as Base Color"
-                )
     return {
         "placements": len(placements),
         "linked_meshes": len(unique_meshes),
@@ -613,6 +358,79 @@ def _validate_bf1943_saved_scene(
         "terrain_height_span": terrain_height_span,
     }
 
+
+BF1943_LEVELS = {
+    "CORAL_SEA": {
+        "materials": 71,
+        "images": 94,
+        "layer_materials": 12,
+        "masked_materials": 5,
+        "decal_objects": 0,
+        "decal_materials": 0,
+        "decal_triangles": 0,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/wake_island/states/coral_sea",
+            "sun_direction": [-0.706, 0.62, -0.342],
+        },
+    },
+    "GUADAL_CANAL": {
+        "materials": 237,
+        "images": 215,
+        "layer_materials": 34,
+        "masked_materials": 20,
+        "decal_objects": 1,
+        "decal_materials": 7,
+        "decal_triangles": 8_672,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/wake_island/states/guadal_canal",
+            "sun_direction": [0.807, 0.142, -0.574],
+        },
+    },
+    "IWO_JIMA_S": {
+        "materials": 263,
+        "images": 226,
+        "layer_materials": 30,
+        "masked_materials": 16,
+        "decal_objects": 1,
+        "decal_materials": 7,
+        "decal_triangles": 2_134,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/wake_island/states/iwo_jima",
+            "sun_direction": [0.857, 0.495, -0.148],
+        },
+    },
+    "WAKE_ISLAND_S": {
+        "materials": 228,
+        "images": 215,
+        "layer_materials": 34,
+        "masked_materials": 22,
+        "decal_objects": 1,
+        "decal_materials": 7,
+        "decal_triangles": 7_100,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/wake_island/states/sunny_day",
+            "sun_direction": [0.816, 0.072, -0.574],
+        },
+    },
+    "WAKE_ISLAND_TUTORIAL": {
+        "materials": 232,
+        "images": 222,
+        "layer_materials": 34,
+        "masked_materials": 22,
+        "decal_objects": 1,
+        "decal_materials": 7,
+        "decal_triangles": 7_100,
+        "weather": {
+            "sky": "resolved sky shader",
+            "state": "weather/wake_island/states/sunny_day",
+            "sun_direction": [0.816, 0.072, -0.574],
+        },
+    },
+}
 
 MP_001_TERRAIN = {
     "decal_materials": 3,
@@ -632,21 +450,17 @@ MP_001_WEATHER = {
 PC_LEVELS = {
     "MP_005": {
         "alpha_modes": {
-            "source alpha test on A": 16,
-            "source alpha test on R": 1,
-            "source alpha test without a texture channel; kept opaque": 5,
-            "unresolved source coverage; kept opaque": 5,
+            "source alpha test on A": 3,
+            "source alpha test on decoded opacity": 12,
+            "source alpha test without a texture channel; kept opaque": 7,
+            "source blend on decoded opacity": 4,
         },
         "diagnostics": {
             "missing_shader_reference": 1,
             "non_visual_reference": 3,
-            "object_shader_unsupported": 17,
-            "shader_alpha_unresolved": 5,
-            "shader_uv_route_unavailable": 6,
-            "shader_uv_transform_unsupported": 158,
         },
         "heightfields": 1,
-        "images": 208,
+        "images": 190,
         "mesh_variants": 174,
         "meshes_with_hidden_parts": 20,
         "meshes_with_stored_normals": 174,
@@ -668,20 +482,19 @@ PC_LEVELS = {
     },
     "MP_007": {
         "alpha_modes": {
-            "source alpha test on A": 28,
-            "source alpha test on G": 3,
-            "source alpha test without a texture channel; kept opaque": 10,
-            "unresolved source coverage; kept opaque": 8,
+            "source alpha test hides the surface": 5,
+            "source alpha test on A": 7,
+            "source alpha test on decoded opacity": 20,
+            "source alpha test without a texture channel; kept opaque": 9,
+            "source blend on decoded opacity": 8,
         },
         "diagnostics": {
             "non_visual_reference": 2,
-            "object_shader_unsupported": 18,
-            "shader_alpha_unresolved": 8,
-            "shader_uv_route_unavailable": 4,
-            "shader_uv_transform_unsupported": 185,
+            "object_shader_unsupported": 2,
+            "shader_uv_transform_unsupported": 4,
         },
         "heightfields": 13,
-        "images": 207,
+        "images": 193,
         "mesh_variants": 187,
         "meshes_with_hidden_parts": 30,
         "meshes_with_stored_normals": 187,
@@ -703,21 +516,17 @@ PC_LEVELS = {
     },
     "SP_04": {
         "alpha_modes": {
-            "source alpha test on A": 26,
-            "source alpha test on G": 3,
-            "source alpha test without a texture channel; kept opaque": 8,
-            "source blend on A": 3,
-            "unresolved source coverage; kept opaque": 18,
+            "source alpha test hides the surface": 6,
+            "source alpha test on A": 4,
+            "source alpha test on decoded opacity": 24,
+            "source alpha test without a texture channel; kept opaque": 3,
+            "source blend on decoded opacity": 20,
         },
         "diagnostics": {
             "non_visual_reference": 27,
-            "object_shader_unsupported": 17,
-            "shader_alpha_unresolved": 18,
-            "shader_uv_route_unavailable": 5,
-            "shader_uv_transform_unsupported": 173,
         },
         "heightfields": 37,
-        "images": 212,
+        "images": 197,
         "mesh_variants": 223,
         "meshes_with_hidden_parts": 30,
         "meshes_with_stored_normals": 223,
@@ -1019,8 +828,6 @@ def _validate_saved_scene(root_name, expected):
     )
     unexpected_codes = set(diagnostic_counts) - {
         "non_visual_reference",
-        "object_shader_unsupported",
-        "shader_alpha_unresolved",
         "shader_uv_route_unavailable",
         "shader_uv_transform_unsupported",
     }
@@ -1031,9 +838,6 @@ def _validate_saved_scene(root_name, expected):
     if expected["level"] == "MP_001":
         expected_diagnostics = {
             "non_visual_reference": 10,
-            "object_shader_unsupported": 19,
-            "shader_alpha_unresolved": 8,
-            "shader_uv_transform_unsupported": 176,
         }
         if dict(diagnostic_counts) != expected_diagnostics:
             raise AssertionError(
@@ -1309,10 +1113,11 @@ def _validate_saved_scene(root_name, expected):
                 if "decal_atlas" in binding["path"].casefold()
             ]
             decal_bindings.extend(slot_decals)
-            if slot_decals and not slot.material.get(
-                "bc2_color_model",
-                "",
-            ).startswith(("OcRGB-controlled", "decoded pixel shader")):
+            if (
+                slot_decals
+                and slot.material.get("bc2_color_model")
+                != "decoded pixel shader"
+            ):
                 raise AssertionError(
                     f"Placement {enumeration} samples its decal atlas "
                     "as primary color"
@@ -1454,15 +1259,15 @@ def _validate_saved_scene(root_name, expected):
                     f"Placement {enumeration} has an unlit material"
                 )
             for node in material.node_tree.nodes:
-                if node.type != "TEX_IMAGE" or "bc2_asset_path" not in node:
+                if node.type != "TEX_IMAGE" or node.image is None:
                     continue
                 stem = PurePosixPath(
-                    node["bc2_asset_path"]
+                    node.image["bc2_asset_path"]
                 ).name.casefold().removesuffix(".res")
-                observed_routes[stem].add(node.get("bc2_uv_map"))
-                observed_scales[stem].add(
-                    tuple(node.get("bc2_uv_scale", ()))
-                )
+                if not any(output.is_linked for output in node.outputs):
+                    continue
+                observed_routes[stem] |= uv_maps_of(node)
+                observed_scales[stem].add(uv_scale_of(node))
                 observed_sizes[stem].add(tuple(node.image.size))
         for stem, uv_map in requirement["routes"].items():
             if uv_map not in observed_routes.get(stem, set()):

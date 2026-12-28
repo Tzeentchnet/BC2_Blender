@@ -13,28 +13,28 @@ alone and must be verified here before the docs call it **verified**.
 
 ## Smaller items
 
-- **Terrain against the game:** compare imported PC roads and ground with
-  in-game images, and add the terrain normal maps.
-- **Fog and exposure:** draw the PC fog and offer the game's exposure limits.
+- **Terrain against the game:** compare imported roads and ground of both games
+  with in-game images, and add the terrain normal maps.
+- **Fog and exposure:** draw the fog of PC maps and offer the game's exposure limits.
   The fog values are already read. Compare the result with in-game images.
-- **Xbox weather:** check whether BF1943 maps use the same weather resources.
-- **Remaining object shaders:** PC object colors are decoded, but some foliage,
-  bark, glass, and burning wrecks still use the older approximation. They read
-  runtime constants the importer does not know, or use no texture for color.
-- **Object colors against the game:** compare decoded rocks, fences, and
+- **Remaining object shaders:** brick materials that use integer operations or an unknown
+  vertex value, and billboards that mix several normals. See
+  [What cannot be followed](shaders-and-materials.md#what-cannot-be-followed).
+- **Highlights and reflections:** read strength and sharpness from the shader instead of
+  using Blender's defaults. The formula is
+  [known](shaders-and-materials.md#strength-and-sharpness). It only helps together with the
+  sky reflection, which needs the game's cube maps in the material.
+- **Shaders of a chosen map:** every PC map has its own version of shared shaders. Let the user
+  choose the map when a vehicle or prop is imported alone, for example to get its snowy version.
+  See
+  [Material-database provenance and cache](shaders-and-materials.md#material-database-provenance-and-cache).
+- **Object colors against the game:** compare decoded rocks, fences, vehicles, and
   buildings with in-game images.
 - **BF1943 terrain tile gaps:** join outer terrain tiles, which stop one sample
   short of their bounds. The PC rule does not fit, because BF1943 tiles do not
   repeat their neighbor's first row.
-- **Texture color spaces:** use the PC sRGB flag for object materials whose
-  shader is not decoded. Decoded ones already use it.
-- **`SP_01` cliff grass:** one terrain shader reads an unknown constant.
-- **Xbox normals:** PC normals are decoded, but Xbox 360 and BF1943 layouts
-  need their own evidence.
-- **Combined opacity:** glass and other blended surfaces that multiply several
-  texture channels stay opaque with a diagnostic.
-- **Xbox render state:** decode the flags in version-117 databases, so BF1943
-  stops guessing cutouts from names.
+- **Xbox 360 BC2 normals:** the BF1943 rule already runs on them, but nobody has checked
+  the result.
 - **Installed game search:** consider finding EA and Steam installs
   automatically.
 - **BF1943 map recheck:** the map test passes on all five BF1943 maps. Still
@@ -52,8 +52,8 @@ alone and must be verified here before the docs call it **verified**.
 - **More Granny curve types:** 36 PC clips and eight BF1943 clips still fail,
   mostly delta clips with `DaConstant32f` rotation or translation. See
   [Rejected clips](formats/granny-animation.md#rejected-clips).
-- **BF1943 raw textures:** five code-5 and six code-13 textures stay raw until
-  their channels are verified.
+- **BF1943 mip levels:** find the smaller levels of the RGB565 textures and of the sky
+  cube maps. Only the full size is imported.
 
 ## Not planned
 

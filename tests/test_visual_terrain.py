@@ -4,22 +4,30 @@ from __future__ import annotations
 
 import struct
 import unittest
+from dataclasses import replace
 
 from bc2_frostbite_importer.core.errors import CorruptDataError
 from bc2_frostbite_importer.core.shaderdb import (
+    ShaderConstant,
+    ShaderSampler,
     ShaderVertexField,
     ShaderVertexLayout,
 )
 from bc2_frostbite_importer.core.shadergraph import (
+    ExpressionGraph,
+    address_modes,
     decal_surface,
     is_lit_object_program,
     is_lit_program,
     object_surface,
     terrain_surface,
+    texture_mappings,
 )
 from bc2_frostbite_importer.core.texture import (
+    TextureAsset,
     convert_texture,
     create_rgba_dds,
+    luminance_pixels,
 )
 from bc2_frostbite_importer.core.visualterrain import (
     build_layer_masks,
@@ -41,54 +49,58 @@ def text(value: str) -> bytes:
     return value.encode("latin-1") + b"\0"
 
 
-def make_decal_mesh(shader: str, *, index: int = 2) -> bytes:
+def make_decal_mesh(
+    shader: str, *, index: int = 2, endian: str = "<"
+) -> bytes:
     vertices = b"".join(
-        struct.pack("<5f4e", x, 5.0, z, u, v, 0.0, 0.0, 0.0, opacity)
+        struct.pack(endian + "5f4e", x, 5.0, z, u, v, 0.0, 0.0, 0.0, opacity)
         for x, z, u, v, opacity in (
             (0, 0, 0, 0, 1), (4, 0, 1, 0, 1), (4, 8, 1, 2, 0.5)
         )
     )
     return (
-        struct.pack("<I", 1)
+        struct.pack(endian + "I", 1)
         + text(shader) + text("second") + text("")
-        + struct.pack("<II6fI", 0, 1, 0, 5, 0, 4, 5, 8, 3)
-        + struct.pack("<III", 3, len(vertices), 3)
+        + struct.pack(endian + "II6fI", 0, 1, 0, 5, 0, 4, 5, 8, 3)
+        + struct.pack(endian + "III", 3, len(vertices), 3)
         + vertices
-        + struct.pack("<3I", 0, 1, index)
+        + struct.pack(endian + "3I", 0, 1, index)
     )
 
 
 def make_layer_tile(
-    bounds, *, slots, scales, combinations, grid=2, name="hf0"
+    bounds, *, slots, scales, combinations, grid=2, name="hf0", endian="<"
 ) -> bytes:
     cells = grid * grid
     return (
-        struct.pack("<6f", *bounds)
-        + struct.pack("<5I", PITCH, 1, 2, 1, grid)
-        + struct.pack(f"<{cells * 4}H", *slots)
+        struct.pack(endian + "6f", *bounds)
+        + struct.pack(endian + "5I", PITCH, 1, 2, 1, grid)
+        + struct.pack(f"{endian}{cells * 4}H", *slots)
         + bytes(scales)
-        + struct.pack("<I", grid)
+        + struct.pack(endian + "I", grid)
         + bytes(combinations)
         + text(name)
         + text("Terrains/Test/Test.MaskTileAtlas")
     )
 
 
-def make_visual_terrain(**decal_options) -> bytes:
+def make_visual_terrain(*, endian: str = "<", **decal_options) -> bytes:
     """Two tiles: one with a decal and masked layers, one with neither."""
     empty = bytes(16)
-    decal = make_decal_mesh("Terrains/Test/Shaders/Road", **decal_options)
+    decal = make_decal_mesh(
+        "Terrains/Test/Shaders/Road", endian=endian, **decal_options
+    )
     undergrowth = (
         text("mesh") + text("b") + text("c")
-        + struct.pack("<12f", *range(12)) + b"\1\2"
+        + struct.pack(endian + "12f", *range(12)) + b"\1\2"
     )
     combinations = (
-        struct.pack("<I", 2)
+        struct.pack(endian + "I", 2)
         + text("Terrains/Test/base") + text("")
-        + struct.pack("<III", 1, 0, 0)
+        + struct.pack(endian + "III", 1, 0, 0)
         + text("Terrains/Test/base_rock") + text("grass")
-        + struct.pack("<III", 2, 1, 1)
-        + struct.pack("<I", 1) + undergrowth
+        + struct.pack(endian + "III", 2, 1, 1)
+        + struct.pack(endian + "I", 1) + undergrowth
     )
     # Slot 1 covers all four cells of the first tile; the last cell has no
     # masked layer and its slot must be ignored.
@@ -97,6 +109,7 @@ def make_visual_terrain(**decal_options) -> bytes:
         slots=(1, 0, 0, 0) * 4,
         scales=(2, 0, 0, 0) * 4,
         combinations=(1, 1, 1, 0),
+        endian=endian,
     )
     second = make_layer_tile(
         (16, 0, 0, 32, 100, 16),
@@ -104,12 +117,13 @@ def make_visual_terrain(**decal_options) -> bytes:
         scales=(0,) * 16,
         combinations=(0,) * 4,
         name="hf1",
+        endian=endian,
     )
     return (
-        struct.pack("<I", 2)
+        struct.pack(endian + "I", 2)
         + (decal + empty) * 2
         + combinations
-        + struct.pack("<I", 2) + first + second
+        + struct.pack(endian + "I", 2) + first + second
     )
 
 
@@ -129,6 +143,17 @@ class VisualTerrainTests(unittest.TestCase):
         item = combination.undergrowth[0][0]
         self.assertEqual((item.mesh, item.tail), ("mesh", b"\1\2"))
         self.assertEqual(terrain.tiles[1].heightfield, "hf1")
+
+    def test_reads_the_same_records_in_console_byte_order(self):
+        console = make_visual_terrain(endian=">")
+        self.assertEqual(
+            parse_visual_terrain(console, "xbox360"),
+            parse_visual_terrain(make_visual_terrain(), "pc"),
+        )
+        for platform in ("pc", "ps3"):
+            with self.subTest(platform=platform):
+                with self.assertRaises(CorruptDataError):
+                    parse_visual_terrain(console, platform)
 
     def test_rejects_damaged_records(self):
         data = make_visual_terrain()
@@ -164,6 +189,38 @@ class VisualTerrainTests(unittest.TestCase):
             terrain.tiles[0], [1, 15, 1, 15, 99], [1, 1, 15, 15, 99]
         )
         self.assertEqual(combinations.tolist(), [1, 1, 1, 0, 0])
+
+    @staticmethod
+    def texture(format_name, width, height, payload):
+        return TextureAsset(
+            width, height, 1, 0, format_name, bytes(128) + payload
+        )
+
+    @unittest.skipIf(np is None, "NumPy is not installed")
+    def test_decodes_one_channel_mask_atlases(self):
+        # Eight steps from 210 down to 0 in the first block; the second has
+        # six from 0 up to 250, and then black and white.
+        def block(first, second, codes):
+            bits = sum(code << 3 * index for index, code in enumerate(codes))
+            return bytes((first, second)) + bits.to_bytes(6, "little")
+
+        codes = (0, 2, 3, 4, 5, 6, 7, 1) * 2
+        payload = block(210, 0, codes) + block(0, 250, codes)
+        pixels = luminance_pixels(self.texture("BC4", 8, 4, payload))
+        self.assertEqual(
+            [list(pixels[start : start + 4]) for start in (0, 8, 4, 12)],
+            [
+                [210, 180, 150, 120], [90, 60, 30, 0],
+                [0, 50, 100, 150], [200, 0, 255, 250],
+            ],
+        )
+        self.assertEqual(
+            luminance_pixels(self.texture("L8", 2, 1, b"\1\2\3")), b"\1\2"
+        )
+        for format_name, broken in (("BC4", payload[:-1]), ("DXT1", payload)):
+            with self.subTest(format=format_name):
+                with self.assertRaises(CorruptDataError):
+                    luminance_pixels(self.texture(format_name, 8, 4, broken))
 
     @unittest.skipIf(np is None, "NumPy is not installed")
     def test_filters_mask_slots_across_their_border(self):
@@ -428,7 +485,10 @@ class TerrainShaderTests(unittest.TestCase):
                 {"texture_heightmap": 0, "texture_maskTileMap": 1}, self.LIGHT
             ),
         )
-        surface = terrain_surface(vertex, pixel)
+        spacing = ShaderConstant(
+            "heightmapPixelSizeAndAspect", 1, 2, (1.0, 1.0, 0.0, 0.0)
+        )
+        surface = terrain_surface(vertex, pixel, (spacing,))
         self.assertEqual(repr(surface.alpha), "1")
         self.assertEqual(
             repr(surface.color[0]),
@@ -439,6 +499,25 @@ class TerrainShaderTests(unittest.TestCase):
             repr(surface.color[1]), "select(lt(0.25, mask(1)), 1, 0)"
         )
         self.assertIs(surface.color[0], surface.color[2])
+        # The order of the constants differs, so their names must match.
+        for constants in (
+            (),
+            (replace(spacing, element=0),),
+            (replace(spacing, name="somethingElse"),),
+        ):
+            with self.subTest(constants=constants):
+                with self.assertRaises(CorruptDataError):
+                    terrain_surface(vertex, pixel, constants)
+
+    def test_reads_the_zero_that_compilers_write(self):
+        graph = ExpressionGraph()
+        value = graph.node("input", 0, 0)
+        magnitude = graph.maximum(value, graph.negate(value))
+        self.assertIs(
+            graph.less(graph.zero, graph.negate(magnitude)), graph.zero
+        )
+        for other in (magnitude, graph.negate(value)):
+            self.assertEqual(graph.less(graph.zero, other).op, "lt")
 
 
 class ObjectShaderTests(unittest.TestCase):
@@ -595,7 +674,25 @@ class ObjectShaderTests(unittest.TestCase):
             ("cube map", reflection),
         ):
             with self.subTest(name=name):
-                self.assertEqual(self.color(self.pixel(*instructions)), plain)
+                surface = object_surface(
+                    self.VERTEX, self.pixel(*instructions), self.LAYOUT,
+                    transparent=False,
+                )
+                self.assertEqual(list(map(repr, surface.color)), plain)
+                self.assertFalse(surface.matte)
+
+    def test_diffuse_light_alone_leaves_a_surface_matte(self):
+        pixel = self.pixel(
+            sample(temp(1, 0x7), source(3), 1),
+            op(DP3, temp(2, 0x1), source(2), buffer(2), saturate=True),
+            op(MUL, temp(2, 0x7), temp(2, swizzle=(0,) * 4), buffer(1)),
+            op(ADD, temp(2, 0x7), temp(2), buffer(0)),
+            op(MUL, output(0, 0x7), temp(1), temp(2)),
+        )
+        surface = object_surface(
+            self.VERTEX, pixel, self.LAYOUT, transparent=False
+        )
+        self.assertTrue(surface.matte)
 
     def test_rejects_a_layer_chosen_by_the_sun(self):
         pixel = self.pixel(
@@ -605,8 +702,11 @@ class ObjectShaderTests(unittest.TestCase):
             op(SWAPC, output(0, 0x7), temp(5, 0x7),
                temp(3, swizzle=(0,) * 4), temp(1), temp(2)),
         )
-        with self.assertRaisesRegex(CorruptDataError, "sun direction"):
-            self.color(pixel)
+        surface = object_surface(
+            self.VERTEX, pixel, self.LAYOUT, transparent=False
+        )
+        self.assertIsNone(surface.color)
+        self.assertIn("sun direction", surface.problem)
 
     def test_places_shown_parts_with_identity_bones(self):
         vertex = program(
@@ -636,14 +736,264 @@ class ObjectShaderTests(unittest.TestCase):
             repr(surface.color[0]), "texture(1, 0, position(0), position(2))"
         )
 
-    def test_rejects_unread_fields_and_missing_textures(self):
-        for value, message in (
-            (source(4), "unknown value"),
-            (_dxbc_immediate(0, 0, 0, 0), "no texture"),
-        ):
-            with self.subTest(message=message):
-                with self.assertRaisesRegex(CorruptDataError, message):
-                    self.color(self.pixel(op(MOV, output(0, 0x7), value)))
+    def test_reports_unread_fields_but_not_black_surfaces(self):
+        def surface(value):
+            return object_surface(
+                self.VERTEX,
+                self.pixel(op(MOV, output(0, 0x7), value)),
+                self.LAYOUT,
+                transparent=False,
+            )
+
+        unknown = surface(source(4))
+        self.assertIsNone(unknown.color)
+        self.assertIn("unknown value", unknown.problem)
+        black = surface(_dxbc_immediate(0, 0, 0, 0))
+        self.assertEqual([item.value for item in black.color], [0, 0, 0])
+        self.assertEqual((black.problem, black.metallic), ("", False))
+
+    def test_keeps_the_defaults_of_values_that_the_game_writes(self):
+        def color(name, default=(0.25, 0.5, 0.75, 1.0)):
+            pixel = program(
+                [
+                    sample(temp(1, 0x7), source(3), 1),
+                    op(MUL, output(0, 0x7), temp(1), buffer(1)),
+                    op(RET),
+                ],
+                inputs=tuple((index, index + 1) for index in range(6)),
+                resources=rdef({"texture_A": 1}, {"constants": (0, 2)}),
+            )
+            return object_surface(
+                self.VERTEX,
+                pixel,
+                self.LAYOUT,
+                transparent=False,
+                pixel_constants=(ShaderConstant(name, 1, 4, default),),
+            )
+
+        uv = "mesh_uv(24, 0), mesh_uv(24, 1)"
+        texels = [f"texture(1, {channel}, {uv})" for channel in range(3)]
+        self.assertEqual(
+            [repr(item) for item in color("DirtColor").color],
+            [f"mul({texels[0]}, 0.25)", f"mul({texels[1]}, 0.5)",
+             f"mul({texels[2]}, 0.75)"],
+        )
+        # An object that does not fade out, whatever the default is.
+        self.assertEqual(
+            [repr(item) for item in color("fadeFactor", (0.0,) * 4).color],
+            texels,
+        )
+        # Places the object on a terrain; the default means nothing.
+        self.assertIn(
+            "cellScaleAndOffset", color("cellScaleAndOffset").problem
+        )
+
+    def test_reads_metal_from_a_colored_reflection(self):
+        surface = object_surface(
+            self.VERTEX,
+            self.pixel(
+                sample(temp(1, 0x7), source(2), 3),
+                op(MUL, output(0, 0x7), temp(1),
+                   _dxbc_immediate(0.75, 0.5, 0.25)),
+            ),
+            self.LAYOUT,
+            transparent=False,
+        )
+        self.assertTrue(surface.metallic)
+        self.assertEqual(
+            [item.value for item in surface.color], [0.75, 0.5, 0.25]
+        )
+
+    def test_reads_opacity_from_constants_and_the_viewing_angle(self):
+        texel = sample(temp(1, 0x7), source(3), 1)
+        half = object_surface(
+            self.VERTEX,
+            self.pixel(
+                texel,
+                op(MUL, output(0, 0x7), temp(1),
+                   _dxbc_immediate(0.5, 0.5, 0.5)),
+                op(MOV, output(0, 0x8), _dxbc_immediate(0, 0, 0, 0.5)),
+            ),
+            self.LAYOUT,
+            transparent=True,
+        )
+        self.assertEqual(half.alpha.value, 0.5)
+        self.assertEqual(
+            repr(half.color[0]), "texture(1, 0, mesh_uv(24, 0), mesh_uv(24, 1))"
+        )
+        glass = object_surface(
+            self.VERTEX,
+            self.pixel(
+                texel,
+                op(ADD, temp(2, 0x7), source(1, modifier=1), buffer(1)),
+                op(DP3, temp(2, 0x8), temp(2), source(2)),
+                op(MUL, output(0, 0x7), temp(1), temp(2, swizzle=(3,) * 4)),
+                op(MOV, output(0, 0x8), temp(2)),
+            ),
+            self.LAYOUT,
+            transparent=True,
+        )
+        leaves = {item.op for item in glass.expressions("alpha")}
+        self.assertLessEqual({"camera", "normal"}, leaves)
+        self.assertNotIn(
+            "camera", {item.op for item in glass.expressions("color")}
+        )
+
+    def test_reads_the_normal_map_from_the_sunlight(self):
+        layouts = {
+            # The binormal itself, or the sign of tangent x normal.
+            "binormal": ShaderVertexField(6 << 8 | 8, 36, 8, 4, (0, 1, 2, 3)),
+            "sign": ShaderVertexField(7 << 8 | 1, 36, 4, 4, (0,)),
+        }
+        cross = (
+            op(MUL, temp(6, 0x7), source(4, (1, 2, 0, 3)),
+               source(2, (2, 0, 1, 3))),
+            op(MUL, temp(7, 0x7), source(4, (2, 0, 1, 3)),
+               source(2, (1, 2, 0, 3))),
+            op(ADD, temp(6, 0x7), temp(6), temp(7, modifier=1)),
+            op(MUL, temp(6, 0x7), temp(6), source(5, (0,) * 4)),
+        )
+        for name, binormal in layouts.items():
+            layout = ShaderVertexLayout(
+                b"",
+                32,
+                0,
+                (
+                    ShaderVertexField(263, 0, 6, 0, (0, 1, 2)),
+                    ShaderVertexField(1032, 8, 8, 1, (0, 1, 2, 3)),
+                    ShaderVertexField(6, 24, 4, 2, (0, 1)),
+                    ShaderVertexField(5 << 8 | 8, 28, 8, 3, (0, 1, 2, 3)),
+                    binormal,
+                ),
+            )
+            pixel = program(
+                [
+                    *(cross if name == "sign"
+                      else [op(MOV, temp(6, 0x7), source(5))]),
+                    sample(temp(1, 0x3), source(3), 2),
+                    op(MAD, temp(1, 0x3), temp(1), _dxbc_immediate(2, 2),
+                       _dxbc_immediate(-1, -1)),
+                    op(MUL, temp(2, 0x7), temp(1, swizzle=(0,) * 4),
+                       source(4)),
+                    op(MAD, temp(2, 0x7), temp(1, swizzle=(1,) * 4), temp(6),
+                       temp(2)),
+                    op(ADD, temp(2, 0x7), temp(2), source(2)),
+                    op(DP3, temp(3, 0x1), temp(2), buffer(0)),
+                    op(MAX, temp(3, 0x1), temp(3), _dxbc_immediate(0.0)),
+                    sample(temp(4, 0x7), source(3), 1),
+                    op(MAD, temp(5, 0x7), temp(3, swizzle=(0,) * 4),
+                       buffer(1), buffer(2)),
+                    op(MUL, output(0, 0x7), temp(4), temp(5)),
+                    op(RET),
+                ],
+                inputs=tuple((index, index + 1) for index in range(6)),
+                resources=rdef(
+                    {"texture_A": 1, "texture_B": 2},
+                    {
+                        "outdoorLightDir": (0, 1),
+                        "outdoorLightKeyColor": (1, 1),
+                        "outdoorLightTopColor": (2, 1),
+                    },
+                ),
+            )
+            with self.subTest(name=name):
+                surface = object_surface(
+                    self.VERTEX, pixel, layout, transparent=False
+                )
+                uv = "mesh_uv(24, 0), mesh_uv(24, 1)"
+                self.assertEqual(
+                    repr(surface.color[0]), f"texture(1, 0, {uv})"
+                )
+                # Tangent and binormal point against rising U and V.
+                along_u, along_v, outward = surface.normal
+                self.assertEqual(outward.value, 1.0)
+                for part, channel in ((along_u, 0), (along_v, 1)):
+                    texel = f"texture(2, {channel}, {uv})"
+                    self.assertEqual(
+                        [self.evaluate(part, {texel: value})
+                         for value in (0.0, 0.5, 1.0)],
+                        [1.0, 0.0, -1.0],
+                    )
+
+    def test_tells_a_flat_surface_from_an_unknown_normal(self):
+        # The second texture chooses the color and bends no light.
+        surface = object_surface(
+            self.VERTEX,
+            self.pixel(
+                sample(temp(1, 0x7), source(3), 1),
+                sample(temp(2, 0x7), source(3), 2),
+                op(MUL, temp(1, 0x7), temp(1), temp(2, swizzle=(0,) * 4)),
+                op(MUL, output(0, 0x7), temp(1), buffer(0)),
+            ),
+            self.LAYOUT,
+            transparent=False,
+        )
+        self.assertEqual(surface.normal, ())
+
+    def evaluate(self, expression, texels):
+        """Value of an expression that only adds and multiplies."""
+        if expression.value is not None:
+            return expression.value
+        if repr(expression) in texels:
+            return texels[repr(expression)]
+        a, b = (self.evaluate(item, texels) for item in expression.args)
+        return {"add": a + b, "mul": a * b}[expression.op]
+
+    def test_one_bone_moves_a_vertex_with_its_full_weight(self):
+        weights = ShaderVertexLayout(
+            b"",
+            32,
+            0,
+            (
+                ShaderVertexField(263, 0, 6, 0, (0, 1, 2)),
+                ShaderVertexField(3 << 8 | 12, 12, 4, 1, (0, 1, 2, 3)),
+            ),
+        )
+        vertex = program(
+            [
+                op(MUL, temp(0, 0xF), source(1),
+                   _dxbc_immediate(*[1 / 255] * 4)),
+                op(MUL, temp(1, 0x7), source(0), temp(0, swizzle=(0,) * 4)),
+                op(MAD, output(1, 0x7), source(0), temp(0, swizzle=(1,) * 4),
+                   temp(1)),
+                op(RET),
+            ],
+            inputs=((0, 0), (1, 1)),
+            outputs=((0, 1),),
+        )
+        surface = object_surface(
+            vertex,
+            self.pixel(sample(output(0, 0x7), source(1, (0, 2, 2, 2)), 1)),
+            weights,
+            transparent=False,
+        )
+        for axis, coordinate in zip((0, 2), surface.color[0].args[2:]):
+            position, scale = coordinate.args
+            self.assertEqual(repr(position), f"position({axis})")
+            self.assertAlmostEqual(scale.value, 1.0, places=6)
+
+    def test_finds_texture_placement_and_address_modes(self):
+        pixel = self.pixel(
+            op(MUL, temp(0, 0x3), source(3), _dxbc_immediate(2.0, 0.25)),
+            op(ADD, temp(0, 0x3), temp(0), _dxbc_immediate(0.0, 0.5)),
+            sample(temp(1, 0x7), temp(0), 1),
+            # B reads one component twice and is no plain mapping.
+            sample(temp(2, 0x7), source(3, (0, 0, 0, 0)), 2),
+            op(MUL, output(0, 0x7), temp(1), temp(2)),
+        )
+        self.assertEqual(
+            texture_mappings(self.VERTEX, pixel, self.LAYOUT),
+            ((1, 24, (2.0, 0.25), (0.0, 0.5)),),
+        )
+        clamped = ShaderSampler(0, ("CLAMP", "WRAP"))
+        self.assertEqual(
+            address_modes(pixel, (clamped,)),
+            {1: ("CLAMP", "WRAP"), 2: ("CLAMP", "WRAP")},
+        )
+        self.assertEqual(address_modes(pixel, ()), {})
+        self.assertEqual(
+            address_modes(pixel, (ShaderSampler(3, ("CLAMP", "WRAP")),)), {}
+        )
 
 
 class TextureFlagTests(unittest.TestCase):

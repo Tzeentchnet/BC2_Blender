@@ -23,9 +23,7 @@ if "--installed" in sys.argv:
     LevelResolver = importlib.import_module(
         package + ".core.level"
     ).LevelResolver
-    parse_meshdata = importlib.import_module(
-        package + ".core.mesh"
-    ).parse_meshdata
+    mesh_module = importlib.import_module(package + ".core.mesh")
     AssetRepository = importlib.import_module(
         package + ".core.repository"
     ).AssetRepository
@@ -34,8 +32,15 @@ else:
     from bc2_frostbite_importer import blender_addon
     from bc2_frostbite_importer.core.dbx import parse_dbx
     from bc2_frostbite_importer.core.level import LevelResolver
-    from bc2_frostbite_importer.core.mesh import parse_meshdata
+    from bc2_frostbite_importer.core import mesh as mesh_module
     from bc2_frostbite_importer.core.repository import AssetRepository
+sys.path.insert(0, str(ROOT / "tests"))
+from blender_operators import color_status
+
+
+fitting_layouts = mesh_module.fitting_layouts
+parse_meshdata = mesh_module.parse_meshdata
+with_declared_uvs = mesh_module.with_declared_uvs
 
 
 EXPECTED_VEHICLE_LOD0_RESOURCES = 62
@@ -118,7 +123,7 @@ def _material_sources(
     for candidate in candidates:
         remaining = tuple(unresolved.values())
         if (
-            bool(candidate["shader_scanned"])
+            repository.catalog.shader_database_recorded(int(candidate["id"]))
             and not blender_addon._catalog_shader_database_matches_surfaces(
                 repository.catalog,
                 int(candidate["id"]),
@@ -219,12 +224,6 @@ def _audit_mesh(repository, mesh_data_path: str):
         mesh_set_asset,
     )
     assignments = blender_addon._surface_assignments(parsed, definition)
-    keys = tuple(
-        dict.fromkeys(
-            surface.database_key
-            for surface in definition.surfaces
-        )
-    )
     materials, sources, unresolved_keys = _material_sources(
         repository,
         definition.surfaces,
@@ -234,7 +233,7 @@ def _audit_mesh(repository, mesh_data_path: str):
 
     surfaces = []
     missing_routes = []
-    colorless_opaque = []
+    undecoded_colors = []
     fallback_bindings = []
     for subset, (surface, match) in zip(parsed.subsets, assignments):
         if surface is None:
@@ -257,14 +256,19 @@ def _audit_mesh(repository, mesh_data_path: str):
                 }
             )
             continue
-        roles = blender_addon._surface_binding_roles(
-            surface,
-            shader_material.textures,
+        roles = blender_addon._binding_roles(shader_material.textures)
+        subset = with_declared_uvs(
+            subset,
+            blender_addon._shader_layouts(shader_material),
+            parsed.endian,
+        )
+        layouts = fitting_layouts(
+            subset,
+            blender_addon._shader_layouts(shader_material),
+            parsed.endian,
         )
         variant = blender_addon._shader_variant_for_subset(
-            shader_material,
-            subset.vertex_stride,
-            subset.uv_offsets,
+            shader_material, layouts
         )
         binding_records = []
         for binding, role in zip(shader_material.textures, roles):
@@ -306,17 +310,16 @@ def _audit_mesh(repository, mesh_data_path: str):
                     ),
                 }
             )
-        if (
-            shader_material.textures
-            and not {"COLOR", "DETAIL"}.intersection(roles)
-            and not blender_addon._is_vehicle_glass_surface(surface)
-        ):
-            colorless_opaque.append(
+        color = color_status(
+            blender_addon, shader_material, layouts, variant
+        )
+        if not color.startswith("decoded"):
+            undecoded_colors.append(
                 {
                     "mesh": mesh_set_path,
                     "subset": subset.name,
                     "surface": surface.name,
-                    "roles": list(roles),
+                    "problem": color,
                 }
             )
         surfaces.append(
@@ -378,7 +381,7 @@ def _audit_mesh(repository, mesh_data_path: str):
         ],
         "unresolved_keys": list(unresolved_keys),
         "missing_routes": missing_routes,
-        "colorless_opaque": colorless_opaque,
+        "undecoded_colors": undecoded_colors,
         "fallback_bindings": fallback_bindings,
         "surfaces": surfaces,
     }
@@ -389,7 +392,10 @@ def main():
     output = Path(arguments.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     repository = AssetRepository(arguments.iso, arguments.cache)
+    if repository.needs_scan():
+        repository.scan()
     try:
+        repository.index_all_archives()
         mesh_paths = _vehicle_mesh_paths(repository)
         if len(mesh_paths) != EXPECTED_VEHICLE_LOD0_RESOURCES:
             raise AssertionError(
@@ -457,6 +463,27 @@ def main():
                 f"{len(mesh_paths)} {mesh_path}",
                 flush=True,
             )
+        # Snow maps come last, so tracks are not white, see
+        # AssetRepository.shader_database_candidates.
+        snow_surfaces = [
+            {
+                "code": "snowy_tracks",
+                "mesh": item["mesh_set"],
+                "surface": surface["surface"],
+                "source": surface["shader_source"],
+            }
+            for item in results
+            for surface in item["surfaces"]
+            if any(
+                "snow" in binding["path"].casefold()
+                for binding in surface.get("bindings", ())
+            )
+        ]
+        failures.extend(
+            surface
+            for surface in snow_surfaces
+            if "track" in surface["surface"].casefold()
+        )
         summary = {
             "resources": len(results),
             "mesh_types": dict(
@@ -464,12 +491,13 @@ def main():
             ),
             "subsets": sum(item["subsets"] for item in results),
             "surfaces": sum(len(item["surfaces"]) for item in results),
-            "colorless_opaque": sum(
-                len(item["colorless_opaque"]) for item in results
+            "undecoded_colors": sum(
+                len(item["undecoded_colors"]) for item in results
             ),
             "fallback_bindings": sum(
                 len(item["fallback_bindings"]) for item in results
             ),
+            "snow_surfaces": len(snow_surfaces),
             "source_limitations": len(source_limitations),
             "failures": len(failures),
         }
@@ -477,6 +505,7 @@ def main():
             "summary": summary,
             "failures": failures,
             "source_limitations": source_limitations,
+            "snow_surfaces": snow_surfaces,
             "vehicles": results,
         }
         output.write_text(

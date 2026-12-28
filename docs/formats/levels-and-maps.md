@@ -16,7 +16,7 @@ Both paths import the verified static visual foundation:
 - Forest, Middlegrowth, Rigid, and Static compact model groups;
 - all indexed terrain heightfields;
 - the level WaterMesh;
-- on PC, the sun, ambient light, and sky of the state the map starts in; see
+- the sun, ambient light, and sky of the state the map starts in; see
   [Weather, sun, and sky](weather.md);
 - PC mesh surface sets and texture bindings from the level DX11 shader
   database;
@@ -26,15 +26,14 @@ Both paths import the verified static visual foundation:
 Dynamic game logic, effects, weather changes, collision, AI, destruction state, audio,
 and runtime culling are not reconstructed as Blender scene behavior.
 
-BF1943 material reconstruction is intentionally narrower than PC. Its
-per-level `Dx9ShaderDatabase` supplies verified material keys, source binding
-values, and texture paths. Complete-map import uses those records and reports
-`unsupported_xbox_shader_bytecode` because compiled Xenos arithmetic,
-reflected parameter names/dimensions, physical UV routing, and exact channel
-semantics remain unknown. Geometry, placement transforms, terrain,
-physical-material maps, water, material identity, and texture selection are
-source-backed; Blender role assignment and node arithmetic remain preview
-heuristics and are not exporter-safe.
+BF1943 objects get their materials the same way as PC objects. The per-level
+`Dx9ShaderDatabase` supplies material keys, texture paths, constants, and
+[render states](../shaders-and-materials.md#bf1943-render-state-and-coverage), and the
+importer reads color, opacity, and normal map
+[from the compiled programs](../shaders-and-materials.md#object-shaders). The ground and its
+decals come from the [`VisualTerrain`](terrain-and-dbx.md#visualterrain) and its
+[shaders](../shaders-and-materials.md#terrain-layer-and-decal-shaders), also as on PC. The
+Blender materials are not exporter-safe.
 
 Composite membership is independently verified from BC2 retail data, but it
 remains mesh-local. It does not establish a level placement matrix, compact
@@ -70,23 +69,21 @@ used after source-specific archive selection.
 All five graphs also resolve one terrain material map and one WaterMesh.
 These are structural resolver results, not five claims of visual parity.
 
-Two Blender 5.2.2 factory-startup runs used 128-edge terrain previews and
-**Materials and Textures**, then saved and reopened the scenes:
+Blender 5.2.2 runs with **Materials and Textures** saved and reopened all five maps. Two of
+them in detail:
 
 | BF1943 validation scene | Placements | Linked mesh variants | Terrain tiles | Water | Source materials | Source images |
 |---|---:|---:|---:|---:|---:|---:|
-| `CORAL_SEA` | 2,889 | 29 | 1 | 1 | 71 | 90 |
-| `IWO_JIMA_S` | 3,672 | 111 | 13 | 1 | 263 | 210 |
+| `CORAL_SEA` | 2,889 | 29 | 1 | 1 | 71 | 94 |
+| `IWO_JIMA_S` | 3,672 | 111 | 13 | 1 | 263 | 226 |
 
 The Coral Sea result used 28 unique MeshData paths; Iwo Jima used 109.
 Collection membership, linked mesh reuse, nonempty terrain/water geometry,
 material binding metadata, file-backed source images, diagnostics, and
 persistence after reopen were checked. Iwo Jima retains one
 `missing_surface_shaders` source limitation; its two subsets are
-[matched by name](#direct-placement-chain). Both scenes retain the explicit
-`unsupported_xbox_shader_bytecode` diagnostic and two texture failures, one
-with format code `5` and one with code `13`. The reduced terrain setting validates scene construction and tile
-placement, not full-resolution terrain fidelity. See
+[matched by name](#direct-placement-chain). Neither scene reports a failed texture or a
+shader that could not be followed. See
 [Shaders and materials](../shaders-and-materials.md#bf1943-map-material-coverage)
 for all-five-map key and binding coverage.
 
@@ -176,7 +173,7 @@ This implemented rule is naming- and structure-based, not an arbitrary
 reverse-reference search. It is verified on PC retail `T90_Mesh.res`, whose
 promotion imports both `TrackComponentData` instances. Selecting
 `T90Tracks_Mesh.res` remains focused because `T90Tracks.dbx` is absent.
-**Import linked vehicle assembly** defaults on in both session settings and
+**Import complete vehicles** defaults on in both session settings and
 Add-on Preferences; disabling it restores focused direct
 `CompositeMeshSet` behavior. Other DBX documents still open as XML Text
 datablocks. Character mesh sets remain focused because a body mesh can
@@ -319,8 +316,8 @@ been compared with the game.
 
 In maps, hidden parts are **omitted** from the mesh and listed in its
 `bc2_hidden_parts` property. A fully destroyed object keeps its placement with
-an empty mesh. Reimport to change the state, or set **Composite Visibility**
-to **Show All Imported Parts** to keep every part. A direct import keeps the
+an empty mesh. Reimport to change the state, or set **Part visibility** to
+**Show All Imported Parts** to keep every part. A direct import keeps the
 hidden parts in hidden collections. The map or root collection records the
 choice in `bc2_destruction_state`. The same rule runs for BF1943 maps but has
 not been checked on BF1943 media.
@@ -692,18 +689,13 @@ The saved validation scene reopens with these collection counts:
 
 ## Remaining map work
 
-- PC terrain color and decals come from `VisualTerrain` and the compiled
-  shaders. They have not been compared with in-game images, and terrain normal
-  maps and undergrowth are not imported. BF1943 terrain still uses the
-  physical-material approximation, without decals.
+- Terrain color and decals of PC and BF1943 come from `VisualTerrain` and the
+  compiled shaders. They have not been compared with in-game images, and terrain
+  normal maps and undergrowth are not imported.
 - Water geometry imports with its complete 32-bit topology, including the
   `MP_001` harbor. Its material is an explicit approximation.
-- Shader binding recovery does not yet recover every shader constant,
-  arithmetic operation, UV source, swizzle, or permutation.
-- BF1943 Xbox shader databases provide verified material identity and texture
-  selection. Compiled Xenos arithmetic, physical UV routing, reflected
-  parameter semantics, and original-renderer parity remain unsupported;
-  Blender node roles and UV choices are explicit preview heuristics.
+- Object materials are unlit previews made from the shaders. A few programs
+  [cannot be followed](../shaders-and-materials.md#what-cannot-be-followed).
 - Static cull trees are visibility structures and are not required for the
   verified placement set; importing them as visibility metadata is optional
   future work.

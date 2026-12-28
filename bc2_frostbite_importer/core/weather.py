@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""The weather state a PC level starts in: sun, ambient light, sky, and fog.
+"""The weather state a level starts in: sun, ambient light, sky, and fog.
 
 The chain of weather resources and the start-state rule were worked out by
 openbc2/bc2-exporter (GPL-3.0-or-later).
@@ -138,8 +138,11 @@ def _sky_constants(sky, sun, panorama, direction):
     if angles[0] == angles[1] or angles[2] == angles[3]:
         raise CorruptDataError("Sky panorama covers no area")
     return {
-        # x and y are only used against the screen depth, which is skipped.
-        1: (0.0, 0.0, 1.0, 0.0),
+        # These two only compare the sky with the screen depth. For the empty
+        # depth 1.0, PC programs test z + w >= 1 of element 1, and the Xbox
+        # program tests w / -z / (x + y) between y and x of element 0.
+        0: (1.0, 0.0, 0.0, 0.0),
+        1: (1.0, 0.0, -1.0, 2.0),
         2: (
             number("HorizontalGain"),
             number("HaloAlphaGain"),

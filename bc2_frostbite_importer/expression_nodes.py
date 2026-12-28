@@ -37,6 +37,23 @@ _VECTOR_OPERATIONS = {
 _ROW_NODES = 24
 
 
+# How image nodes treat coordinates outside 0..1.
+_EXTENSIONS = {
+    "WRAP": "REPEAT",
+    "MIRROR": "MIRROR",
+    "CLAMP": "EXTEND",
+    "BORDER": "CLIP",
+}
+
+
+def image_extension(address: tuple[str, str]) -> str:
+    """Extension for the address modes of U and V.
+
+    An image node has one mode for both, so different modes give a repeat.
+    """
+    return _EXTENSIONS[address[0]] if len(set(address)) == 1 else "REPEAT"
+
+
 def vertex_value_attribute(offset: int) -> str:
     """Name the mesh attribute that holds the vertex field at this byte."""
     return f"BC2 Vertex Value {offset}"
@@ -61,10 +78,12 @@ class ExpressionNodes:
         uv_flipped: bool = False,
         uv_map: str = "UVMap",
         mesh_uv_maps: dict[int, str] | None = None,
+        address_modes: dict[int, tuple[str, str]] | None = None,
         vertex_attribute: str = "",
         world_space: bool = False,
     ):
-        """``mesh_uv_maps`` names the UV map of each vertex byte offset.
+        """``mesh_uv_maps`` names the UV map of each vertex byte offset, and
+        ``address_modes`` the modes of U and V of each texture register.
 
         ``world_space`` is for objects that are not placed at the origin.
         """
@@ -79,6 +98,7 @@ class ExpressionNodes:
         self.uv_flipped = uv_flipped
         self.uv_map = uv_map
         self.mesh_uv_maps = mesh_uv_maps or {}
+        self.address_modes = address_modes or {}
         self.vertex_attribute = vertex_attribute
         self.world_space = world_space
         self._scalars: dict[Expression, object] = {}
@@ -91,6 +111,33 @@ class ExpressionNodes:
 
     def alpha_socket(self):
         return self._placed(lambda: self.scalar(self.surface.alpha))
+
+    def normal_socket(self, uv_map: str):
+        """The normal of the surface, bent by its normal map.
+
+        ``uv_map`` is the UV map that the vertex tangents belong to.
+        """
+        return self._placed(lambda: self._normal_map(uv_map))
+
+    def _normal_map(self, uv_map: str):
+        graph = self.graph
+        half = graph.constant(0.5)
+        along_u, along_v, outward = self.surface.normal
+        if self.uv_flipped:
+            along_v = graph.negate(along_v)
+        node = self._node("ShaderNodeNormalMap")
+        node.space = "TANGENT"
+        node.uv_map = uv_map
+        self.connect(
+            self.vector(
+                tuple(
+                    graph.add(graph.mul(component, half), half)
+                    for component in (along_u, along_v, outward)
+                )
+            ),
+            node.inputs["Color"],
+        )
+        return node.outputs["Normal"]
 
     def _placed(self, build):
         """Build nodes, then arrange them in a grid.
@@ -223,9 +270,7 @@ class ExpressionNodes:
         self.links.new(geometry.outputs["Incoming"], offset.inputs[0])
         self.links.new(distance, offset.inputs["Scale"])
         return self._vector_math(
-            "ADD",
-            self._coordinates().outputs["Object"],
-            offset.outputs["Vector"],
+            "ADD", self._position(), offset.outputs["Vector"]
         )
 
     def _leaf(self, expression: Expression):
@@ -319,13 +364,29 @@ class ExpressionNodes:
         self.connect(coordinate, node.inputs["Vector"])
         return node
 
+    def _clamped(self, value: Expression, size: int) -> Expression:
+        """Stop at the center of the first and last texel."""
+        graph = self.graph
+        edge = 0.5 / max(size, 1)
+        return graph.minimum(
+            graph.maximum(value, graph.constant(edge)),
+            graph.constant(1.0 - edge),
+        )
+
     def _texture_node(self, register: int, u: Expression, v: Expression):
         key = ("texture", register, u, v)
         if key not in self._shared:
             image = self.images.get(register)
             node = None
             if image is not None:
+                address = self.address_modes.get(register, ("WRAP", "WRAP"))
+                if address[0] != address[1]:
+                    u, v = (
+                        self._clamped(value, size) if mode == "CLAMP" else value
+                        for value, mode, size in zip((u, v), address, image.size)
+                    )
                 node = self._image_node(image, u, v)
+                node.extension = image_extension(address)
                 node.label = f"t{register} {image.name}"
                 node["bc2_shader_register"] = register
             self._shared[key] = node

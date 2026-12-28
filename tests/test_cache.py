@@ -224,11 +224,49 @@ class CacheOutputTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(self._files(), {"a.dds": b"texture"})
 
+    def test_a_complete_file_is_never_touched_again(self):
+        # Another Blender may open the file right after it appeared, so not
+        # even a replace with the same content is allowed.
+        path = make_file(self.path, 4)
+        before = path.stat()
+        with cache_output(path) as target:
+            target.write(b"same")
+        self.assertEqual(self._files(), {"a.dds": bytes(4)})
+        self.assertEqual(
+            (path.stat().st_ino, path.stat().st_mtime_ns),
+            (before.st_ino, before.st_mtime_ns),
+        )
+
+    def test_a_file_that_appears_while_moving_is_kept(self):
+        def rename(source, destination):
+            make_file(Path(destination), 4)
+            raise FileExistsError(destination)
+
+        with (
+            mock.patch(
+                "bc2_frostbite_importer.core.io.os.rename", side_effect=rename
+            ),
+            mock.patch(
+                "bc2_frostbite_importer.core.io.os.replace",
+                side_effect=AssertionError("replaced"),
+            ),
+            cache_output(self.path) as target,
+        ):
+            target.write(b"same")
+        self.assertEqual(self._files(), {"a.dds": bytes(4)})
+
+    def test_a_damaged_file_is_replaced(self):
+        make_file(self.path, 3)
+        with cache_output(self.path) as target:
+            target.write(b"good")
+        self.assertEqual(self._files(), {"a.dds": b"good"})
+
     def test_a_file_that_another_blender_reads_is_kept(self):
         make_file(self.path, 4)
-        refused = mock.patch(
-            "bc2_frostbite_importer.core.io.os.replace",
-            side_effect=PermissionError("in use"),
+        refused = mock.patch.multiple(
+            "bc2_frostbite_importer.core.io.os",
+            rename=mock.Mock(side_effect=FileExistsError("exists")),
+            replace=mock.Mock(side_effect=PermissionError("in use")),
         )
         with refused:
             with cache_output(self.path) as target:

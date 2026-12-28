@@ -244,9 +244,10 @@ Package-wide resource validation produced:
 | MeshData | 1,209 of 1,209 parsed |
 | Decoded mesh vertices | 2,492,266 |
 | Nondegenerate mesh triangles | 1,851,115 |
-| XenonTexture | 1,499 of 1,510 converted |
+| XenonTexture | 1,510 of 1,510 converted |
 | TerrainHeightfield | 5 of 5 sampled map resources parsed |
 | TerrainMaterialMap | 5 of 5 parsed |
+| VisualTerrain | 4 of 4 distinct files parsed |
 | WaterMesh | 5 of 5 parsed |
 | Binary DBX | 10 cross-archive samples parsed |
 | Complete level graphs | 5 of 5 resolved |
@@ -254,8 +255,7 @@ Package-wide resource validation produced:
 | GrannyAnimation | 787 of 787 parsed |
 | DeltaAnimation, distinct clips | 82 of 90 parsed |
 
-Eleven textures stay raw: five use format code `5`, and six use code `13`,
-which is only verified on PC. The eight delta clips use a curve codec that is
+The eight delta clips use a curve codec that is
 [not implemented](../formats/granny-animation.md#rejected-clips). These observations are verified on one BF1943 Xbox LIVE package;
 PIRS parsing is implemented but has no game-package sample in this project.
 
@@ -272,9 +272,9 @@ Dist/xenon/levels/levels-common-00.fbrb
 
 All five root `GameSharedResources.LevelData` graphs resolve through the
 shared semantic map path. Their placement counts are 2,889, 5,265, 3,672,
-4,328, and 4,419 respectively. Coral Sea and the 13-tile Iwo Jima map both
-pass Blender construction and save/reopen checks with reduced-resolution
-terrain previews.
+4,328, and 4,419 respectively. All five pass Blender construction and
+save/reopen checks. Their [`VisualTerrain`](../formats/terrain-and-dbx.md#visualterrain)
+has the PC layout in big-endian byte order.
 
 Each map contains `Levels/<Name>/Shaders/Single.res` as a
 `Dx9ShaderDatabase`. **Implemented for the verified BF1943 package:** all five
@@ -287,14 +287,17 @@ one-byte zero flag at `0x04`, and the first unaligned big-endian section count
 at `0x05`.
 
 All seven databases parse to exact EOF with every cross-reference in range.
-Complete-map import uses their verified entry names and texture paths to
-create source-backed materials. Compiled Xenos shader arithmetic, reflected
-parameter names/dimensions, and physical UV routing remain unsupported, so
-each map records `unsupported_xbox_shader_bytecode` and uses documented
-Blender role/UV heuristics rather than claiming original-renderer parity.
+Complete-map import uses their verified entry names, texture paths, and render
+states to create source-backed materials, and
+[follow the compiled Xenos programs](../shaders-and-materials.md#object-shaders) for color,
+opacity, and normal maps.
 See [Shaders and materials](../shaders-and-materials.md#bf1943-xbox-shader-database)
 for the eight sections, field widths, database counts, and material coverage.
 Xbox BC2 XGD2 complete maps remain unverified and disabled.
+
+**Verified (BF1943 package):** the maps use the same weather resources as PC, in the same
+byte order. The importer reads their sun, ambient light, and sky; see
+[Weather, sun, and sky](../formats/weather.md). Weather of Xbox 360 BC2 is **unknown**.
 
 ### BF1943 Granny
 
@@ -339,7 +342,9 @@ Observed BC2 conventions, with BF1943 differences called out:
 - Xenon texture headers are big-endian.
 - Texture payloads use Xbox 360 tiled addressing.
 - BC/DXT blocks require a 16-bit byte swap after untile.
-- BF1943 format code `3` is one-channel BC4, not DXT1.
+- BF1943 format code `3` is one-channel BC4, not DXT1. Code `5` is RGB565, and code `13`
+  is a half-float cube map.
+- Normals and tangents are [packed into 11, 11, and 10 bits](../formats/meshes.md#bf1943-packed-normals).
 - Some resources declare many mips but store one padded allocation in the
   first size entry; see [Textures](../formats/textures.md).
 - The tested BF1943 2048 x 2048 terrain header and its `uint16` height samples

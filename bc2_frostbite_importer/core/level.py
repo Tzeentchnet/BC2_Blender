@@ -1161,9 +1161,9 @@ class LevelResolver:
         )
         if (
             visual_terrain is not None
-            and visual_terrain["platform"] != "pc"
+            and visual_terrain["platform"] not in {"pc", "xbox360"}
         ):
-            # Only the PC record layout is known.
+            # The record layout has not been seen on another platform.
             visual_terrain = None
         if visual_terrain is None and any(
             count for _, count in decal_counts
@@ -1324,11 +1324,11 @@ class LevelResolver:
         source_kind = getattr(self.repository, "kind", "PC_ISO")
         shader = None
         weather = None
+        try:
+            weather = self._weather(level_document)
+        except _REFERENCE_ERRORS as exc:
+            self._skip("weather_unsupported", level_path, exc)
         if source_kind in PC_SOURCE_KINDS:
-            try:
-                weather = self._weather(level_document)
-            except _REFERENCE_ERRORS as exc:
-                self._skip("weather_unsupported", level_path, exc)
             shader_path = (
                 f"Levels/{self.level_name}/shaders/Dx11_Single.res"
             )
@@ -1355,18 +1355,6 @@ class LevelResolver:
                     LevelIssue(
                         code="missing_shader_database",
                         message="Xbox DX9 shader database was not found",
-                        reference=shader_path,
-                    )
-                )
-            else:
-                self._issues.append(
-                    LevelIssue(
-                        code="unsupported_xbox_shader_bytecode",
-                        message=(
-                            "Xbox material keys and texture bindings are "
-                            "decoded, but compiled shader arithmetic and "
-                            "physical UV routing remain unsupported"
-                        ),
                         reference=shader_path,
                     )
                 )

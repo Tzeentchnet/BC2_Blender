@@ -22,6 +22,8 @@ paths_exclude_pattern = [
     ".*",
     "/dist/",
     "/docs/images/",
+    "/docs/ui/*.jpg",
+    "/docs/ui/*.png",
     "/scripts/",
     "/tests/",
     "/*.zip",

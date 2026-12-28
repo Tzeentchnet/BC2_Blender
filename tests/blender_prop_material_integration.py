@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -38,8 +39,8 @@ SAMPLES = (
             "TnTShader12",
         },
         "images": 8,
-        "shader_archive": "levels/sp_02/",
-        "diagnostics": {"shader_alpha_unresolved": 1},
+        "shader_level": "sp_02",
+        "diagnostics": {},
     },
     {
         "name": "barrack_objects",
@@ -59,7 +60,7 @@ SAMPLES = (
             "Shadow",
         },
         "images": 3,
-        "shader_archive": "levels/sp_02/",
+        "shader_level": "sp_02",
         "diagnostics": {},
     },
     {
@@ -79,7 +80,7 @@ SAMPLES = (
             "Tables",
         },
         "images": 2,
-        "shader_archive": "levels/sp_02/",
+        "shader_level": "sp_02",
         "diagnostics": {},
     },
     {
@@ -95,8 +96,8 @@ SAMPLES = (
         "source_surfaces": 1,
         "assigned_surfaces": {"plastic"},
         "images": 2,
-        "shader_archive": "levels/mp_001/",
-        "diagnostics": {"object_shader_unsupported": 1},
+        "shader_level": "mp_001",
+        "diagnostics": {},
     },
     {
         "name": "barn_door",
@@ -110,8 +111,8 @@ SAMPLES = (
         "triangles": 206,
         "source_surfaces": 2,
         "assigned_surfaces": {"Wood_Planks", "Metal"},
-        "images": 10,
-        "shader_archive": "levels/mp_003/",
+        "images": 9,
+        "shader_level": "mp_003",
         "diagnostics": {},
     },
     {
@@ -127,8 +128,8 @@ SAMPLES = (
         "source_surfaces": 1,
         "assigned_surfaces": {"BarbWire1"},
         "images": 0,
-        "shader_archive": "levels/sp_02/",
-        "diagnostics": {"object_shader_unsupported": 1},
+        "shader_level": "sp_02",
+        "diagnostics": {},
     },
     {
         "name": "acacia_tree",
@@ -143,11 +144,8 @@ SAMPLES = (
         "source_surfaces": 5,
         "assigned_surfaces": {"Bark", "Cut", "Leaves"},
         "images": 6,
-        "shader_archive": "levels/sp_006/",
-        "diagnostics": {
-            "object_shader_unsupported": 1,
-            "shader_uv_transform_unsupported": 5,
-        },
+        "shader_level": "sp_006",
+        "diagnostics": {},
     },
 )
 
@@ -231,7 +229,8 @@ def _assert_import(sample, root, objects):
             raise AssertionError(
                 f"{sample['name']} has unresolved material {material.name}"
             )
-        if sample["shader_archive"] not in shader_source:
+        # Several levels hold the same shader; the cache may know any of them.
+        if not re.search(r"/levels/\w+/.*\|.*/dx1", shader_source):
             raise AssertionError(
                 f"{sample['name']} used unexpected shader source "
                 f"{shader_source}"
@@ -287,7 +286,12 @@ def main():
     imported = {}
     try:
         session.open(
-            arguments.iso, *(sample["archive"] for sample in SAMPLES)
+            arguments.iso,
+            *(sample["archive"] for sample in SAMPLES),
+            *(
+                f"Dist/win32/levels/{sample['shader_level']}/level-00.fbrb"
+                for sample in SAMPLES
+            ),
         )
         session.options(create_diagnostics=True)
         for sample in SAMPLES:

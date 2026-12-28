@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import CorruptDataError, ExtractionError, UnsupportedSourceError
-from .io import move_into_cache, safe_cache_name
+from .io import is_cached, move_into_cache, safe_cache_name
 
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -127,7 +127,7 @@ def _materialize_member(
     suffix = ".iso" if leaf.casefold().endswith(".iso") else ".bin"
     cache_key = f"{entry.filename}|{entry.CRC:08x}|{entry.file_size}"
     destination = cache_directory / safe_cache_name(cache_key, suffix)
-    if destination.is_file() and destination.stat().st_size == entry.file_size:
+    if is_cached(destination, entry.file_size):
         return MaterializedZipMember(destination, entry.filename, entry.file_size)
 
     available = shutil.disk_usage(cache_directory).free

@@ -15,7 +15,12 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from blender_operators import OperatorSession, mesh_objects_in
+from blender_operators import (
+    OperatorSession,
+    decoded_problems,
+    mesh_objects_in,
+    sampled_textures,
+)
 
 from bc2_frostbite_importer import blender_addon
 from bc2_frostbite_importer.core.granny import parse_granny_animation
@@ -232,12 +237,15 @@ def main():
             raise AssertionError(
                 "A linked character component has an unresolved material"
             )
-        if any(
-            material.get("bc2_material_status")
-            != "resolved character material graph"
-            for material in materials
-        ):
-            raise AssertionError("US_01 has an unresolved source material")
+        problems = {
+            material.name: found
+            for material in all_materials
+            if (found := decoded_problems(material, normal=False))
+        }
+        if problems:
+            raise AssertionError(
+                f"Character shaders are not used: {problems}"
+            )
         if any(
             material.get("bc2_shader_key_match") != "exact"
             for material in materials
@@ -261,77 +269,29 @@ def main():
                     material["bc2_texture_bindings"]
                 )
             }
-            if not shader.inputs["Base Color"].is_linked:
-                raise AssertionError(
-                    f"{material.name} has no source Base Color graph"
-                )
             if "NORMAL" in roles and not shader.inputs["Normal"].is_linked:
                 raise AssertionError(
                     f"{material.name} has no source normal graph"
                 )
-        arm_material = next(
-            material
-            for material in materials
-            if material.get("bc2_surface_name") == "ArmStandard"
-        )
-        arm_roles = {
-            binding["role"]
-            for binding in json.loads(
-                arm_material["bc2_texture_bindings"]
-            )
-        }
-        if not {
-            "BASE_COLOR",
-            "NORMAL",
-            "DETAIL_COLOR",
-            "DETAIL_NORMAL",
-            "CAMO",
-            "DIRT_COLOR",
-            "DIRT_MASK",
-            "OCCLUSION",
-        } <= arm_roles:
-            raise AssertionError("ArmStandard omitted shader texture roles")
-        affected_uv_roles = {
-            "LegStandard": {
-                "CAMO",
-                "DETAIL_COLOR",
-                "DETAIL_NORMAL",
-                "DIRT_MASK",
-            },
-            "MOLLE": {
-                "DETAIL_COLOR",
-                "DETAIL_NORMAL",
-                "DIRT_MASK",
-            },
-            "Pouches": {
-                "DETAIL_COLOR",
-                "DETAIL_NORMAL",
-                "DIRT_MASK",
-            },
-        }
-        for surface_name, expected_roles in affected_uv_roles.items():
+        # Camouflage, detail, and dirt are at the second UV field.
+        for surface_name, shared in {
+            "LegStandard": {"camo_", "detail", "dirtmap"},
+            "MOLLE": {"detail", "dirtmap"},
+            "Pouches": {"detail", "dirtmap"},
+        }.items():
             material = next(
                 material
                 for material in materials
                 if material.get("bc2_surface_name") == surface_name
             )
-            bindings = json.loads(material["bc2_texture_bindings"])
-            roles_by_path = {
-                binding["path"].casefold(): binding["role"]
-                for binding in bindings
-            }
-            routed_roles = {
-                roles_by_path[node.get("bc2_asset_path", "").casefold()]
-                for node in material.node_tree.nodes
-                if node.type == "TEX_IMAGE"
-                and node.get("bc2_uv_map") == "UV1"
-                and node.get("bc2_asset_path", "").casefold()
-                in roles_by_path
-            }
-            if not expected_roles <= routed_roles:
+            routed = " ".join(
+                name
+                for name, uses in sampled_textures(material).items()
+                if any("UV1" in use for use in uses)
+            )
+            if not all(name in routed for name in shared):
                 raise AssertionError(
-                    f"{surface_name} did not route collapsed-coordinate "
-                    "bindings through UV1"
+                    f"{surface_name} does not read UV1: {routed}"
                 )
         source_images = {
             node.image.name: node.image

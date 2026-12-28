@@ -27,7 +27,11 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from bc2_frostbite_importer import blender_addon
 from bc2_frostbite_importer.core.assembly import AssemblyPart
 from bc2_frostbite_importer.core.dbx import DbxDocument, DbxElement
-from bc2_frostbite_importer.core.errors import BC2Error, ExtractionError
+from bc2_frostbite_importer.core.errors import (
+    BC2Error,
+    CorruptDataError,
+    ExtractionError,
+)
 from bc2_frostbite_importer.core.level import (
     FrostbiteTransform,
     LevelPlacement,
@@ -50,6 +54,7 @@ from bc2_frostbite_importer.core.mesh import (
 from bc2_frostbite_importer.core.shaderdb import (
     ShaderDatabase,
     ShaderMaterial,
+    ShaderProgram,
     ShaderRenderState,
     ShaderTextureBinding,
     ShaderRoutes,
@@ -316,8 +321,8 @@ def _test_settings_registration(context):
                     },
                 )
 
-            def archive_count(self, query=""):
-                return 3
+            def archive_index_counts(self):
+                return 1, 3
 
         class SyntheticRepository:
             kind = "PC_ISO"
@@ -453,7 +458,8 @@ def _test_settings_registration(context):
             or len(settings.assets) != 1
             or settings.indexed_asset_count != 1
             or [item.name for item in settings.available_maps] != ["MP_001"]
-            or "existing catalog preserved" not in settings.status
+            or settings.status
+            != "PC disc image: 1 map, 3 archives, 1 indexed asset"
         ):
             raise AssertionError("Scan Disc did not repopulate the cached catalog")
         if (
@@ -467,58 +473,6 @@ def _test_settings_registration(context):
             raise AssertionError(
                 "Indexed asset visibility options were not forwarded"
             )
-
-        class MapPanelLayout:
-            def __init__(self):
-                self.search_call = None
-                self.enabled = True
-
-            def label(self, *, text, icon):
-                pass
-
-            def prop_search(
-                self,
-                data,
-                property_name,
-                search_data,
-                search_property,
-                *,
-                text,
-            ):
-                self.search_call = (
-                    data,
-                    property_name,
-                    search_data,
-                    search_property,
-                    text,
-                )
-
-            def row(self, *, align=False):
-                return self
-
-            def operator(self, operator, *, text, icon):
-                return SimpleNamespace()
-
-        map_layout = MapPanelLayout()
-        original_settings = blender_addon._settings
-        try:
-            blender_addon._settings = lambda _context: settings
-            blender_addon.BC2_PT_map.draw(
-                SimpleNamespace(layout=map_layout),
-                context,
-            )
-        finally:
-            blender_addon._settings = original_settings
-        if (
-            map_layout.search_call is None
-            or map_layout.search_call[1:] != (
-                "map_name",
-                settings,
-                "available_maps",
-                "Level",
-            )
-        ):
-            raise AssertionError("Discovered-map search control was not drawn")
     finally:
         blender_addon.unregister()
     if hasattr(bpy.types.WindowManager, "bc2_settings"):
@@ -589,8 +543,14 @@ def _test_background_scan(context):
         ):
             for rebuild in (False, True):
                 job = start(rebuild_catalog=rebuild)
-                if blender_addon._watch_scan() is None:
-                    raise AssertionError("The scan was given up")
+                job.events.put(("progress", "Listing archives", 1, 2, "Test"))
+                with patch.object(
+                    blender_addon, "_redraw_sidebars"
+                ) as redraw:
+                    if blender_addon._watch_scan() is None:
+                        raise AssertionError("The scan was given up")
+                if not redraw.called or (job.current, job.total) != (1, 2):
+                    raise AssertionError("The scan progress is not shown")
                 release.set()
                 _finish_scan()
                 if job.reports != [({"INFO"}, "Applied")]:
@@ -806,7 +766,7 @@ def _test_import_policies(context):
         vertex_stride=12,
     )
     parsed = MeshAsset(mesh_type=1, endian="<", subsets=(subset,))
-    materials, issues, summary = blender_addon._resolve_mesh_subset_materials(
+    _, materials, issues, summary = blender_addon._resolve_mesh_subset_materials(
         None,
         None,
         parsed,
@@ -937,8 +897,8 @@ def _test_direct_mesh_set_dispatch(context):
         installed = ("PC_FOLDER", "pc")
         bf1943 = ("XBOX360_STFS", "xbox360")
         xbox_bc2 = ("XBOX360_ISO", "xbox360")
-        no_descriptor = "no same-name source descriptor"
-        unsupported = "supports the PC game and Battlefield 1943 only"
+        no_descriptor = "its .dbx file is not indexed"
+        unsupported = "materials are only supported for the PC game"
         cases = (
             ("RigidMeshSet", pc, True, "source", ""),
             ("TreeMeshSet", installed, True, "source", ""),
@@ -1569,11 +1529,16 @@ def _test_expression_nodes():
             node("mesh_value", 8, 8, 3),
             graph.mul(node("mesh_value", 20, 4, 0), constant(0.5)),
         ),
-        # Object shaders: the mesh is moved before this one is drawn.
+        # Object shaders: the mesh is moved before these are drawn.
         (
             graph.mul(x, constant(0.1)),
             node("normal", 2),
             node("mesh_uv", 28, 1),
+        ),
+        (
+            graph.mul(camera, constant(0.01)),
+            graph.mul(graph.subtract(node("camera", 0), x), constant(0.1)),
+            graph.mul(graph.subtract(node("camera", 2), z), constant(0.1)),
         ),
     )
     scene = bpy.data.scenes.new("Expression test")
@@ -1656,7 +1621,7 @@ def _test_expression_nodes():
             material.node_tree.links.new(
                 emission.outputs[0], target.inputs["Surface"]
             )
-            moved = index == len(surfaces) - 1
+            moved = index >= len(surfaces) - 2
             if moved:
                 test_object.location.x = 0.5
             builder = ExpressionNodes(
@@ -1686,7 +1651,8 @@ def _test_expression_nodes():
                         if op == "position":
                             return position[args[0]]
                         if op == "camera":
-                            return 20.0
+                            # An orthographic view comes from right above.
+                            return (px, 20.0, pz)[args[0]]
                         if op == "normal":
                             return (-0.5, 1, 0.25)[args[0]] / 1.3125**0.5
                         if op == "mesh_uv":
@@ -2012,7 +1978,7 @@ def _test_visual_terrain():
     surface = ShaderSurface(
         (graph.constant(0.5),) * 3, graph.one, graph
     )
-    program = SimpleNamespace(textures=())
+    program = SimpleNamespace(textures=(), samplers=(), pixel=b"")
     for flags, linked in ((0x2001, "BSDF_TRANSPARENT"), (0x401, "BSDF_PRINCIPLED")):
         material = builder._decal_nodes(
             "Terrains/Test/Puddle",
@@ -2027,6 +1993,32 @@ def _test_visual_terrain():
         )
         if output.inputs["Surface"].links[0].from_node.type != linked:
             raise AssertionError("Decal blend mode was not applied")
+
+    # Only shaders with a highlight or a reflection get a sheen.
+    for matte, level in ((True, 0.0), (False, 0.5)):
+        material = builder._decal_nodes(
+            "Terrains/Test/Road", program, replace(surface, matte=matte), None
+        )
+        shader = material.node_tree.nodes["Principled BSDF"]
+        if shader.inputs["Specular IOR Level"].default_value != level:
+            raise AssertionError("Sheen does not follow the decal shader")
+
+    # Ground without a lit pass takes its color, not its white depth pass.
+    passes = {
+        "depth": replace(surface, color=(graph.one,) * 3),
+        "color": replace(surface, color=(graph.zero,) * 3),
+    }
+    builder.shader_database = SimpleNamespace(
+        material=lambda key: SimpleNamespace(
+            programs=[
+                SimpleNamespace(pixel=name, textures=()) for name in passes
+            ]
+        )
+    )
+    with patch.object(blender_addon, "is_lit_program", lambda pixel: False):
+        chosen, _ = builder._surface("Black", lambda item: passes[item.pixel])
+    if chosen.pixel != "color":
+        raise AssertionError("Black ground uses its depth pass")
 
 
 def _test_native_image(context):
@@ -2919,57 +2911,9 @@ def _test_standalone_destruction_state():
         raise AssertionError("The sibling blueprint path is wrong")
 
 
-def _test_verified_normal_graph():
-    material = bpy.data.materials.new("BC2 Normal Graph")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    image = nodes.new("ShaderNodeTexImage")
-    output = blender_addon._dxt5nm_output(
-        nodes,
-        links,
-        image,
-        uv_scale=8.0,
-        detail_weight=0.4,
-    )
-    links.new(output, shader.inputs["Normal"])
-    if not any(node.type == "NORMAL_MAP" for node in nodes):
-        raise AssertionError("DXT5nm graph has no tangent-space transform")
-    if not any(
-        node.type == "VECT_MATH"
-        and node.operation == "NORMALIZE"
-        for node in nodes
-    ):
-        raise AssertionError("DXT5nm graph does not normalize the final normal")
-    if not any(
-        node.type == "VECT_MATH"
-        and node.operation == "MULTIPLY"
-        and tuple(node.inputs[1].default_value)[:2] == (8.0, 8.0)
-        for node in nodes
-    ):
-        raise AssertionError("DXT5nm graph does not repeat UVs by eight")
-    if not any(
-        node.type == "VECT_MATH"
-        and node.operation == "SCALE"
-        and abs(node.inputs["Scale"].default_value - 0.4) < 1e-6
-        for node in nodes
-    ):
-        raise AssertionError("DXT5nm graph does not apply detail weight 0.4")
-
-    detail = "Textures/_GENERAL/Nm_General_001"
-    for shader_key, path, expected in (
-        ("A_Mesh/Objects/Weapons/Handheld/MedKit/Shaders/plastic", detail, True),
-        ("A_Mesh/Objects/Weapons/Handheld/AmmoBox/Shaders/Plastic", detail, True),
-        ("A_Mesh/Objects/Weapons/Handheld/Knife/Shaders/Plastic", detail, False),
-        ("A_Mesh/Objects/Weapons/Handheld/MedKit/Shaders/plastic", "Other", False),
-    ):
-        if (
-            blender_addon._has_weighted_detail_normal(shader_key, path)
-            is not expected
-        ):
-            raise AssertionError(f"Wrong detail normal for {shader_key}")
-
+def _test_fallback_normal_graph():
     for build in (
         blender_addon._dxt5nm_output,
-        blender_addon._rg_normal_output,
         blender_addon._standard_normal_output,
     ):
         for uv_map in ("UV3", None):
@@ -2978,7 +2922,7 @@ def _test_verified_normal_graph():
             image = nodes.new("ShaderNodeTexImage")
             if uv_map:
                 image["bc2_uv_map"] = uv_map
-            build(nodes, links, image)
+            output = build(nodes, links, image)
             normal_map = next(
                 node for node in nodes if node.type == "NORMAL_MAP"
             )
@@ -2986,6 +2930,11 @@ def _test_verified_normal_graph():
                 raise AssertionError(
                     f"{build.__name__} ignores the texture's UV layer"
                 )
+            if output.node != normal_map and not (
+                output.node.type == "VECT_MATH"
+                and output.node.operation == "NORMALIZE"
+            ):
+                raise AssertionError(f"{build.__name__} is not normalized")
 
 
 def _test_shader_key_alias():
@@ -3163,10 +3112,10 @@ def _test_shader_driven_vehicle_routes():
         (variant,),
     )
     selected = blender_addon._shader_variant_for_subset(
-        shader_material,
-        48,
-        (24, 28, 32, 40),
+        shader_material, [layout]
     )
+    if blender_addon._shader_variant_for_subset(shader_material, []):
+        raise AssertionError("A shader variant for another mesh was used")
     color_route = blender_addon._shader_binding_route(
         selected,
         bindings[0],
@@ -3193,33 +3142,30 @@ def _test_shader_driven_vehicle_routes():
         shader_material.key,
     )
     cache = {}
-    first = blender_addon._surface_material(
-        None,
-        surface,
-        ShaderDatabase((shader_material,), 0, (layout,)),
-        (),
-        cache,
-        {},
-        [],
-        False,
-        settings=None,
-        vertex_stride=48,
-        uv_offsets=(24, 28),
-    )
-    second = blender_addon._surface_material(
-        None,
-        surface,
-        ShaderDatabase((shader_material,), 0, (layout,)),
-        (),
-        cache,
-        {},
-        [],
-        False,
-        settings=None,
-        vertex_stride=48,
-        uv_offsets=(28, 24),
-    )
-    if first is second:
+
+    def material_of(uv_offsets, normal_offset=8):
+        return blender_addon._surface_material(
+            None,
+            surface,
+            ShaderDatabase((shader_material,), 0, (layout,)),
+            (),
+            cache,
+            {},
+            [],
+            False,
+            settings=None,
+            subset=SimpleNamespace(
+                vertex_stride=48,
+                uv_offsets=uv_offsets,
+                normal_offset=normal_offset,
+                part_index_offset=None,
+            ),
+        )
+
+    first = material_of((24, 28))
+    if first is not material_of((24, 28)):
+        raise AssertionError("Equal mesh subsets do not share a material")
+    if first in (material_of((28, 24)), material_of((24, 28), 16)):
         raise AssertionError("Material cache is not declaration-aware")
     definition = MeshDefinition(
         key="test",
@@ -3229,14 +3175,14 @@ def _test_shader_driven_vehicle_routes():
         shader_set_reference=None,
         surfaces=(surface,),
     )
-    declared_offsets = blender_addon._shader_uv_offsets_by_mesh(
+    layouts = blender_addon._shader_layouts_by_mesh(
         (definition,),
         ShaderDatabase((shader_material,), 0, (layout,)),
     )
-    if declared_offsets != {
-        definition.mesh_data_path.casefold(): {48: (24, 28)}
+    if {path: list(found) for path, found in layouts.items()} != {
+        definition.mesh_data_path.casefold(): [layout]
     }:
-        raise AssertionError("Shader layout UV candidates were not collected")
+        raise AssertionError("Shader vertex layouts were not collected")
 
 
 def _test_reflected_material_roles():
@@ -3304,1243 +3250,390 @@ def _test_reflected_material_roles():
         "DECAL",
     ):
         raise AssertionError("Layered material roles are incorrect")
-    layered_surface = SurfaceShader(
-        "Layered",
-        "objects/test/shaders/layered/reference",
-        "Objects/Test/Mesh/Objects/Test/Shaders/Layered",
-    )
-    uv_maps = tuple(
-        blender_addon._surface_binding_uv_map(
-            layered_surface,
-            binding,
-            role,
-            layered_static=True,
-        )
-        for binding, role in zip(layered, roles)
-    )
-    if uv_maps != ("UVMap", "UV1", "UV1", "UVMap", "UV2"):
-        raise AssertionError("Layered static UV routing is incorrect")
-    repeated_detail = ShaderTextureBinding(
-        5,
-        "Textures/_GENERAL/Dt_Rust_001",
-        ("texture_Layer2_Detail3",),
-    )
-    selector_detail = ShaderTextureBinding(
-        5,
-        "Textures/_GENERAL/Dt_ConcreteEdgecracks",
-        ("texture_Texture4",),
-    )
-    if (
-        blender_addon._surface_binding_uv_map(
-            layered_surface,
-            repeated_detail,
-            "DETAIL",
-            layered_static=True,
-        )
-        != "UV1"
-        or blender_addon._surface_binding_uv_map(
-            layered_surface,
-            selector_detail,
-            "DETAIL",
-            layered_static=True,
-        )
-        != "UV2"
-    ):
-        raise AssertionError("Layered t5 coordinate routing is incorrect")
-    truck_color = ShaderTextureBinding(
-        2,
-        "Textures/Vehicles/Truck/Truck_c",
-        ("texture_Texture7",),
-    )
-    if (
-        blender_addon._surface_binding_uv_map(
-            layered_surface,
-            truck_color,
-            "COLOR",
-        )
-        != "UV1"
-    ):
-        raise AssertionError("Reflected vehicle color does not use UV1")
-    for texture, scale in (
-        ("Textures/_GENERAL/Dt_WireFence_001", 15.0),
-        ("Textures/_GENERAL/Dt_RazorWire", 10.0),
-    ):
-        binding = ShaderTextureBinding(
-            1,
-            texture,
-            ("texture_Texture",),
-        )
-        if (
-            blender_addon._surface_binding_uv_map(
-                layered_surface,
-                binding,
-                "DETAIL",
+
+    # Without a shader that can be followed, a role chooses the color.
+    material = bpy.data.materials.new("BC2 Fallback Color")
+    nodes, _, _ = blender_addon._material_nodes(material)
+
+    def fallback(*found):
+        texture_nodes = []
+        for path, role in found:
+            node = nodes.new("ShaderNodeTexImage")
+            node.label = path
+            texture_nodes.append(
+                (ShaderTextureBinding(1, path), role, node)
             )
-            != "UV1"
-            or blender_addon._surface_binding_uv_scale(
-                layered_surface,
-                binding,
-            )
-            != (scale, scale)
-        ):
-            raise AssertionError(
-                f"Verified cutout repeat is incorrect for {texture}"
-            )
+        node, model = blender_addon._fallback_color_node(texture_nodes)
+        return node.label if node is not None else None, model
 
-    material = bpy.data.materials.new("BC2 Layered Graph")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    texture_nodes = []
-    for binding, role in zip(layered, roles):
-        node = nodes.new("ShaderNodeTexImage")
-        texture_nodes.append((binding, role, node))
-    output, _, model = blender_addon._layered_color_output(
-        nodes,
-        links,
-        texture_nodes,
-    )
-    links.new(output, shader.inputs["Base Color"])
-    if not shader.inputs["Base Color"].is_linked:
-        raise AssertionError("Layered material has no Base Color graph")
-    if "OcRGB-controlled" not in model:
-        raise AssertionError("Layered material did not use OcRGB controls")
-    if not any(
-        node.type == "MIX_RGB" and node.blend_type == "MULTIPLY"
-        for node in nodes
-    ):
-        raise AssertionError("Layered material omitted source occlusion")
-
-    decal_material = bpy.data.materials.new("BC2 Decal Color Graph")
-    decal_nodes, decal_links, _ = blender_addon._material_nodes(
-        decal_material
-    )
-    decal_binding = ShaderTextureBinding(
-        1,
-        "Objects/Test/Textures/Decal1",
-        ("texture_Texture",),
-    )
-    decal_node = decal_nodes.new("ShaderNodeTexImage")
-    decal_output, _, decal_model = blender_addon._layered_color_output(
-        decal_nodes,
-        decal_links,
-        ((decal_binding, "DECAL", decal_node),),
-    )
-    if decal_output is None or "non-atlas decal" not in decal_model:
-        raise AssertionError("Sole source decal was not used as color")
-    atlas_binding = ShaderTextureBinding(
-        1,
-        "Textures/_ATLAS/Decal_Atlas_001",
-        ("texture_Texture",),
-    )
-    atlas_node = decal_nodes.new("ShaderNodeTexImage")
-    atlas_output, _, _ = blender_addon._layered_color_output(
-        decal_nodes,
-        decal_links,
-        ((atlas_binding, "DECAL", atlas_node),),
-    )
-    if atlas_output is not None:
-        raise AssertionError("Decal atlas was promoted to primary color")
-
-    dock_bindings = (
-        ShaderTextureBinding(2, "Textures/Wood/PilePlanks_t03v01_Nm"),
-        ShaderTextureBinding(3, "Textures/Wood/PilePlanks_t03v01_Df"),
-        ShaderTextureBinding(4, "Textures/Masks/1024/3Channel_t01_Gm"),
-        ShaderTextureBinding(5, "Textures/Objects/Jetty_Oc"),
-    )
-    if blender_addon._binding_roles(dock_bindings) != (
-        "NORMAL",
-        "COLOR",
-        "MASK",
-        "OCCLUSION",
-    ):
-        raise AssertionError("BF1943 dock texture roles are incorrect")
-
-    carrier_surface = SurfaceShader(
-        "Jap_G",
-        "Objects/Vehicles/Beach/AircraftCarrier/Shaders/Jap_G/GUID",
-        "Objects/Vehicles/Beach/AircraftCarrier/Jap_Carrier_Mesh/"
-        "Objects/Vehicles/Beach/AircraftCarrier/Shaders/Jap_G",
-    )
-    carrier_bindings = (
-        ShaderTextureBinding(1, "Textures/Metal/MetalPaint_t02_Nm"),
-        ShaderTextureBinding(
-            2,
-            "Objects/Vehicles/Beach/AircraftCarrier/Textures/"
-            "Hull_Metal_02",
-        ),
-        ShaderTextureBinding(
-            3,
-            "Objects/Vehicles/Beach/AircraftCarrier/Textures/"
-            "colorpick_01",
-        ),
-        ShaderTextureBinding(
-            4,
-            "Objects/Vehicles/Beach/AircraftCarrier/Textures/"
-            "CombinedAOs",
-        ),
-        ShaderTextureBinding(
-            261,
-            "Textures/Sky/Sky_Beach_Generic_RGBA16f",
-        ),
-        ShaderTextureBinding(
-            6,
-            "Textures/Masks/1024/Generic_t03_Gm",
-        ),
-    )
-    carrier_roles = blender_addon._surface_binding_roles(
-        carrier_surface,
-        carrier_bindings,
-    )
-    if carrier_roles != (
-        "NORMAL",
-        "COLOR",
-        "PALETTE",
-        "OCCLUSION",
-        "ENVIRONMENT",
-        "MASK",
-    ):
-        raise AssertionError(
-            f"BF1943 carrier texture roles are incorrect: {carrier_roles}"
-        )
-    carrier_uv_maps = tuple(
-        blender_addon._surface_binding_uv_map(
-            carrier_surface,
-            binding,
-            role,
-        )
-        for binding, role in zip(carrier_bindings, carrier_roles)
-    )
-    if carrier_uv_maps != (
-        "UVMap",
-        "UVMap",
-        "UV2",
-        "UV1",
-        "UVMap",
-        "UVMap",
-    ):
-        raise AssertionError(
-            f"BF1943 carrier UV routing is incorrect: {carrier_uv_maps}"
-        )
-    carrier_detail_bindings = (
-        ShaderTextureBinding(
-            1,
-            "Objects/Vehicles/Beach/AircraftCarrier/Textures/"
-            "US_details_512",
-        ),
-        ShaderTextureBinding(
-            2,
-            "Objects/Vehicles/Beach/AircraftCarrier/Textures/"
-            "colorpick_02",
-        ),
-        ShaderTextureBinding(
-            3,
-            "Objects/Vehicles/Beach/AircraftCarrier/Textures/"
-            "CombinedAOs",
-        ),
-        ShaderTextureBinding(
-            260,
-            "Textures/Sky/Sky_Beach_Generic_RGBA16f",
-        ),
-        ShaderTextureBinding(5, "Textures/Masks/1024/Generic_t03_Gm"),
-    )
-    carrier_detail_roles = blender_addon._surface_binding_roles(
-        carrier_surface,
-        carrier_detail_bindings,
-    )
-    if carrier_detail_roles != (
-        "DETAIL",
-        "PALETTE",
-        "OCCLUSION",
-        "ENVIRONMENT",
-        "MASK",
-    ):
-        raise AssertionError(
-            "BF1943 carrier detail roles are incorrect: "
-            f"{carrier_detail_roles}"
-        )
-    carrier_detail_uv_maps = tuple(
-        blender_addon._surface_binding_uv_map(
-            carrier_surface,
-            binding,
-            role,
-        )
-        for binding, role in zip(
-            carrier_detail_bindings,
-            carrier_detail_roles,
-        )
-    )
-    if carrier_detail_uv_maps != (
-        "UVMap",
-        "UV2",
-        "UV1",
-        "UVMap",
-        "UVMap",
-    ):
-        raise AssertionError(
-            "BF1943 carrier detail routing is incorrect: "
-            f"{carrier_detail_uv_maps}"
-        )
-    carrier_material = bpy.data.materials.new("BC2 Carrier Color Graph")
-    carrier_nodes, carrier_links, _ = blender_addon._material_nodes(
-        carrier_material
-    )
-    carrier_texture_nodes = tuple(
+    for found, expected in (
         (
-            binding,
-            role,
-            carrier_nodes.new("ShaderNodeTexImage"),
-        )
-        for binding, role in zip(carrier_bindings, carrier_roles)
-    )
-    carrier_output, _, carrier_model = (
-        blender_addon._layered_color_output(
-            carrier_nodes,
-            carrier_links,
-            carrier_texture_nodes,
-            carrier_surface,
-        )
-    )
-    carrier_ao_node = carrier_texture_nodes[3][2]
-    if (
-        carrier_output is None
-        or "source palette" not in carrier_model
-        or "ambient occlusion" not in carrier_model
-        or not carrier_nodes.get("BC2 color x source palette")
-        or carrier_ao_node.get("bc2_occlusion_channel") != "Green"
-        or not carrier_nodes.get("BC2 carrier AO Green")
-    ):
-        raise AssertionError(
-            "BF1943 carrier palette/AO graph is incomplete"
-        )
-    carrier_channels = {
-        name: blender_addon._bf1943_carrier_occlusion_channel(
-            SurfaceShader(
-                name,
-                "Objects/Vehicles/Beach/AircraftCarrier/Shaders/"
-                f"{name}/GUID",
-                "Objects/Vehicles/Beach/AircraftCarrier/Carrier_Mesh/"
-                "Objects/Vehicles/Beach/AircraftCarrier/Shaders/"
-                f"{name}",
-            ),
-            (
-                "jap_version_ao_01"
-                if name in {"Jap_B", "Jap_C"}
-                else "combinedaos"
-            ),
-        )
-        for name in (
-            "Jap_A",
-            "Jap_B",
-            "Jap_C",
-            "Jap_D",
-            "Jap_E",
-            "Jap_F",
-            "Jap_G",
-            "US_A",
-            "US_B",
-            "US_C",
-            "US_D",
-            "US_E",
-            "US_F",
-            "US_G",
-        )
-    }
-    if carrier_channels != {
-        "Jap_A": "Blue",
-        "Jap_B": "Color",
-        "Jap_C": "Color",
-        "Jap_D": "Blue",
-        "Jap_E": "Green",
-        "Jap_F": "Green",
-        "Jap_G": "Green",
-        "US_A": "Alpha",
-        "US_B": "Alpha",
-        "US_C": "Alpha",
-        "US_D": "Alpha",
-        "US_E": "Red",
-        "US_F": "Red",
-        "US_G": "Red",
-    }:
-        raise AssertionError(
-            f"BF1943 carrier AO channels are incorrect: {carrier_channels}"
-        )
-
-    wake_surface = SurfaceShader(
-        "TnTShader1",
-        "Objects/Beach_Objects/Wakes/Shaders/iwo_scroll/GUID",
-        "Objects/Beach_Objects/Wakes/wake_2/wake_2_Mesh/"
-        "Objects/Beach_Objects/Wakes/Shaders/iwo_scroll",
-    )
-    wake_bindings = (
-        ShaderTextureBinding(0, "Textures/Terrain/Test/Test_seabed2"),
-        ShaderTextureBinding(
-            1, "Textures/Terrain/Mud/mudslide_01_RGBM"
+            (("Mud", "DETAIL"), ("Hull_C", "COLOR"), ("Hull_Nm", "NORMAL")),
+            ("Hull_C", "heuristic: first color texture"),
         ),
-        ShaderTextureBinding(
-            2, "Objects/Beach_Objects/Wakes/textures/wake"
-        ),
-    )
-    if blender_addon._surface_binding_roles(
-        wake_surface,
-        wake_bindings,
-    ) != ("COLOR", "NOISE", "MASK"):
-        raise AssertionError("BF1943 shoreline-wake roles are incorrect")
-    wake_roles = blender_addon._surface_binding_roles(
-        wake_surface,
-        wake_bindings,
-    )
-    wake_uv_maps = tuple(
-        blender_addon._surface_binding_uv_map(
-            wake_surface,
-            binding,
-            role,
-        )
-        for binding, role in zip(wake_bindings, wake_roles)
-    )
-    if wake_uv_maps != ("UV1", "UV1", "UVMap"):
-        raise AssertionError(
-            f"BF1943 shoreline-wake UV routing is incorrect: {wake_uv_maps}"
-        )
-    wake_material = bpy.data.materials.new("BC2 Shoreline Wake Graph")
-    wake_nodes, wake_links, wake_shader = blender_addon._material_nodes(
-        wake_material
-    )
-    wake_texture_nodes = tuple(
         (
-            binding,
-            role,
-            wake_nodes.new("ShaderNodeTexImage"),
-        )
-        for binding, role in zip(wake_bindings, wake_roles)
-    )
-    if not blender_addon._configure_verified_surface_material(
-        wake_material,
-        wake_surface,
-        wake_nodes,
-        wake_links,
-        wake_shader,
-        wake_texture_nodes,
-    ):
-        raise AssertionError("BF1943 shoreline-wake graph was not created")
-    if (
-        not wake_material.name.startswith("BC2 Shoreline Wake")
-        or wake_material.get("bc2_material_family")
-        != "BF1943 shoreline wake"
-        or wake_material.get("bc2_material_status")
-        != "resolved heuristic BF1943 shoreline wake graph"
-        or wake_material.surface_render_method != "DITHERED"
-        or not wake_shader.inputs["Base Color"].is_linked
-        or not wake_shader.inputs["Alpha"].is_linked
-        or not wake_nodes.get("BC2 shoreline wake opacity")
-    ):
-        raise AssertionError("BF1943 shoreline-wake graph is incomplete")
-
-    skydome_bindings = (
-        ShaderTextureBinding(
-            1, "Objects/Beach_Objects/skydome/textures/sky_CS"
+            (("Hull_Oc", "OCCLUSION"), ("Mud", "DETAIL")),
+            ("Mud", "heuristic: first detail texture"),
         ),
-        ShaderTextureBinding(2, "Textures/Water/WavesMedium_02_C"),
-    )
-    skydome_roles = blender_addon._binding_roles(skydome_bindings)
-    if skydome_roles != ("COLOR", "COLOR"):
-        raise AssertionError("BF1943 skydome texture roles are incorrect")
-    sky_material = bpy.data.materials.new("BC2 Skydome Color Graph")
-    sky_nodes, sky_links, _ = blender_addon._material_nodes(sky_material)
-    sky_texture_nodes = [
-        sky_nodes.new("ShaderNodeTexImage")
-        for _ in skydome_bindings
-    ]
-    sky_output, sky_node, _ = blender_addon._layered_color_output(
-        sky_nodes,
-        sky_links,
-        tuple(
-            zip(skydome_bindings, skydome_roles, sky_texture_nodes)
+        (
+            (("Decals/Letter", "DECAL"),),
+            ("Decals/Letter", "heuristic: only decal texture"),
         ),
-    )
-    if (
-        sky_output != sky_texture_nodes[0].outputs["Color"]
-        or sky_node != sky_texture_nodes[0]
+        (
+            (("Decals/Decal_Atlas_001", "DECAL"),),
+            (None, "no color-producing binding"),
+        ),
     ):
-        raise AssertionError("BF1943 skydome did not select sky_CS")
+        if fallback(*found) != expected:
+            raise AssertionError(f"Fallback color of {found} is wrong")
 
 
-def _test_verified_vehicle_material_graphs():
-    main_surface = SurfaceShader(
-        "Main",
-        (
-            "objects/vehicles/air/ah60/shaders/main/"
-            "0ff8511e-ef09-4249-a360-f1c598aed430"
-        ),
-        (
-            "Objects/Vehicles/Air/AH60/AH60_Mesh/"
-            "Objects/Vehicles/Air/AH60/Shaders/Main"
-        ),
-    )
-    main_bindings = (
-        ShaderTextureBinding(
-            1,
-            "Textures/Vehicles/AH60/Ah60Blackhawk_C",
-            ("texture_Texture7",),
-        ),
-        ShaderTextureBinding(
-            2,
-            "Textures/Vehicles/UsSymbols/Symbols_Us",
-            ("texture_Texture4",),
-        ),
-        ShaderTextureBinding(
-            3,
-            "Textures/Vehicles/Dirt/DirtMaskRGB",
-            ("texture_Texture2",),
-        ),
-        ShaderTextureBinding(
-            4,
-            "Textures/Vehicles/AH60/Ah60Blackhawk_D",
-            ("texture_Texture3",),
-        ),
-        ShaderTextureBinding(
-            5,
-            "Textures/_MASK/Msk_Generic",
-            ("texture_Texture6",),
-        ),
-    )
-    main_roles = blender_addon._surface_binding_roles(
-        main_surface,
-        main_bindings,
-    )
-    if main_roles != ("COLOR", "COLOR", "MASK", "DETAIL", "MASK"):
-        raise AssertionError("Verified AH60 Main roles are incorrect")
-    main_uv_maps = tuple(
-        blender_addon._surface_binding_uv_map(
-            main_surface,
-            binding,
-            role,
-        )
-        for binding, role in zip(main_bindings, main_roles)
-    )
-    if main_uv_maps != ("UV1", "UV2", "UV3", "UVMap", "UV1"):
-        raise AssertionError("Verified AH60 Main UV routing is incorrect")
-    if blender_addon._surface_binding_uv_scale(
-        main_surface,
-        main_bindings[4],
-    ) != (15.0, 15.0):
-        raise AssertionError("AH60 Main generic mask is not repeated by 15")
-
-    material = bpy.data.materials.new("BC2 Verified AH60 Main")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    texture_nodes = []
-    for binding, role in zip(main_bindings, main_roles):
-        node = nodes.new("ShaderNodeTexImage")
-        node.name = f"t{binding.index}"
-        texture_nodes.append((binding, role, node))
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        main_surface,
-        nodes,
-        links,
-        shader,
-        texture_nodes,
-    ):
-        raise AssertionError("Verified AH60 Main graph was not created")
-    if (
-        shader.inputs["Base Color"].links[0].from_node.name
-        != "BC2 AH60 main detail modulation"
-    ):
-        raise AssertionError("AH60 Main source color relationship is missing")
-
-    mi28_main_surface = SurfaceShader(
-        "Main",
-        (
-            "objects/vehicles/air/mi28/shaders/main/"
-            "63828a0f-3a58-410d-9a88-bc44018637eb"
-        ),
-        (
-            "Objects/Vehicles/Air/Mi28/Mi28_Mesh/"
-            "Objects/Vehicles/Air/Mi28/Shaders/Main"
-        ),
-    )
-    mi28_main_bindings = (
-        ShaderTextureBinding(
-            1,
-            "Textures/Vehicles/Mi28/Mi28Havoc_N",
-            ("texture_Texture",),
-        ),
-        ShaderTextureBinding(
-            2,
-            "Textures/Vehicles/Mi28/Mi28Havoc_C",
-            ("texture_Texture7",),
-        ),
-        ShaderTextureBinding(
-            3,
-            "Textures/Vehicles/RussianSymbols/Symbols_Rus",
-            ("texture_Texture4",),
-        ),
-        ShaderTextureBinding(
-            4,
-            "Textures/Vehicles/Dirt/DirtMaskRGB",
-            ("texture_Texture2",),
-        ),
-        ShaderTextureBinding(
-            5,
-            "Textures/Vehicles/Mi28/Mi28Havoc_D",
-            ("texture_Texture3",),
-        ),
-        ShaderTextureBinding(
-            6,
-            "Textures/_MASK/Msk_Generic",
-            ("texture_Texture6",),
-        ),
-    )
-    mi28_roles = blender_addon._surface_binding_roles(
-        mi28_main_surface,
-        mi28_main_bindings,
-    )
-    if mi28_roles != (
-        "NORMAL",
-        "COLOR",
-        "COLOR",
-        "MASK",
-        "DETAIL",
-        "MASK",
-    ):
-        raise AssertionError("Verified MI28 Main roles are incorrect")
-    mi28_uv_maps = tuple(
-        blender_addon._surface_binding_uv_map(
-            mi28_main_surface,
-            binding,
-            role,
-        )
-        for binding, role in zip(mi28_main_bindings, mi28_roles)
-    )
-    if mi28_uv_maps != (
-        "UVMap",
-        "UV1",
-        "UV2",
-        "UV3",
-        "UVMap",
-        "UV1",
-    ):
-        raise AssertionError("Verified MI28 Main UV routing is incorrect")
-    if blender_addon._surface_binding_uv_scale(
-        mi28_main_surface,
-        mi28_main_bindings[5],
-    ) != (10.0, 10.0):
-        raise AssertionError("MI28 Main generic mask is not repeated by 10")
-
-    material = bpy.data.materials.new("BC2 Verified MI28 Main")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    texture_nodes = []
-    for binding, role in zip(mi28_main_bindings, mi28_roles):
-        node = nodes.new("ShaderNodeTexImage")
-        node.name = f"t{binding.index}"
-        texture_nodes.append((binding, role, node))
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        mi28_main_surface,
-        nodes,
-        links,
-        shader,
-        texture_nodes,
-    ):
-        raise AssertionError("Verified MI28 Main graph was not created")
-    if (
-        shader.inputs["Base Color"].links[0].from_node.name
-        != "BC2 MI28 main detail modulation"
-        or material.get("bc2_material_family") != "MI28 main"
-    ):
-        raise AssertionError("MI28 Main source color relationship is missing")
-
-    mi28_metal_surface = SurfaceShader(
-        "MainMetal",
-        (
-            "objects/vehicles/air/mi28/shaders/mainmetal/"
-            "2b16b6b2-602f-4eb8-942a-06465d70f59b"
-        ),
-        (
-            "Objects/Vehicles/Air/Mi28/Mi28_Mesh/"
-            "Objects/Vehicles/Air/Mi28/Shaders/MainMetal"
-        ),
-    )
-    mi28_metal_bindings = tuple(
-        ShaderTextureBinding(
-            binding.index + 1,
-            binding.path,
-            binding.parameters,
-        )
-        for binding in mi28_main_bindings
-    )
-    mi28_metal_roles = blender_addon._surface_binding_roles(
-        mi28_metal_surface,
-        mi28_metal_bindings,
-    )
-    mi28_metal_uv_maps = tuple(
-        blender_addon._surface_binding_uv_map(
-            mi28_metal_surface,
-            binding,
-            role,
-        )
-        for binding, role in zip(
-            mi28_metal_bindings,
-            mi28_metal_roles,
-        )
-    )
-    if (
-        mi28_metal_roles != mi28_roles
-        or mi28_metal_uv_maps != mi28_uv_maps
-        or blender_addon._surface_binding_uv_scale(
-            mi28_metal_surface,
-            mi28_metal_bindings[5],
-        )
-        != (20.0, 20.0)
-    ):
-        raise AssertionError(
-            "Verified MI28 MainMetal routing is incorrect"
-        )
-
-    material = bpy.data.materials.new("BC2 Verified MI28 MainMetal")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    texture_nodes = []
-    for binding, role in zip(mi28_metal_bindings, mi28_metal_roles):
-        node = nodes.new("ShaderNodeTexImage")
-        node.name = f"t{binding.index}"
-        texture_nodes.append((binding, role, node))
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        mi28_metal_surface,
-        nodes,
-        links,
-        shader,
-        texture_nodes,
-    ):
-        raise AssertionError("Verified MI28 MainMetal graph was not created")
-    # MainMetal has its own dirt bias and applies the detail in full.
-    dirt_bias = nodes["BC2 MI28 main metal dirt bias"].inputs[1]
-    detail_factor = nodes["BC2 MI28 main metal detail modulation"].inputs[
-        "Fac"
-    ]
-    if (
-        abs(dirt_bias.default_value - 0.04) > 1e-6
-        or abs(detail_factor.default_value - 1.0) > 1e-6
-    ):
-        raise AssertionError("MI28 MainMetal color constants are incorrect")
-
-    minigun_surface = SurfaceShader(
-        "Minigun_Main",
-        (
-            "objects/weapons/stationary/minigun/shaders/main/"
-            "44665ec2-1eb9-4d51-a6fe-531a694395ca"
-        ),
-        (
-            "Objects/Vehicles/Air/AH60/AH60_Mesh/"
-            "Objects/Weapons/Stationary/Minigun/Shaders/Main"
-        ),
-    )
-    minigun_bindings = (
-        ShaderTextureBinding(
-            2,
-            "Textures/Vehicles/UsSymbols/Symbols_Us",
-            ("texture_Texture",),
-        ),
-        ShaderTextureBinding(
-            3,
-            "Textures/_MASK/Msk_Generic",
-            ("texture_Texture10",),
-        ),
-        ShaderTextureBinding(
-            4,
-            "Textures/Weapons/Stationary/MiniGun/MiniGun_C",
-            ("texture_Color",),
-        ),
-    )
-    roles = blender_addon._surface_binding_roles(
-        minigun_surface,
-        minigun_bindings,
-    )
-    if roles != ("COLOR", "MASK", "SPECULAR"):
-        raise AssertionError("Verified minigun binding roles are incorrect")
-    if blender_addon._surface_binding_uv_map(
-        minigun_surface,
-        minigun_bindings[0],
-        roles[0],
-    ) != "UV1":
-        raise AssertionError("Minigun symbols do not use UV1")
-    if blender_addon._surface_binding_uv_map(
-        minigun_surface,
-        minigun_bindings[1],
-        roles[1],
-    ) != "UVMap":
-        raise AssertionError("Minigun generic mask does not use UVMap")
-    if blender_addon._surface_binding_uv_map(
-        minigun_surface,
-        minigun_bindings[2],
-        roles[2],
-    ) != "UVMap":
-        raise AssertionError("Minigun control map does not use UVMap")
-    if blender_addon._surface_binding_uv_scale(
-        minigun_surface,
-        minigun_bindings[1],
-    ) != (13.0, 13.0):
-        raise AssertionError("Minigun generic mask is not repeated by 13")
-
-    material = bpy.data.materials.new("BC2 Verified Minigun")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    texture_nodes = []
-    for binding, role in zip(minigun_bindings, roles):
-        node = nodes.new("ShaderNodeTexImage")
-        node.name = f"t{binding.index}"
-        texture_nodes.append((binding, role, node))
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        minigun_surface,
-        nodes,
-        links,
-        shader,
-        texture_nodes,
-    ):
-        raise AssertionError("Verified minigun graph was not created")
-    if not shader.inputs["Base Color"].is_linked:
-        raise AssertionError("Verified minigun graph has no Base Color")
-    if not shader.inputs["Specular IOR Level"].is_linked:
-        raise AssertionError("MiniGun_C is not used as a specular mask")
-    if (
-        shader.inputs["Base Color"].links[0].from_node.name
-        != "BC2 minigun base color"
-    ):
-        raise AssertionError("MiniGun_C was promoted to minigun Base Color")
-
-    interior_surface = SurfaceShader(
-        "Interior",
-        (
-            "objects/vehicles/air/ah60/shaders/interior/"
-            "56ff07f2-c5d8-4e5c-ade3-731e43bfe4fe"
-        ),
-        (
-            "Objects/Vehicles/Air/AH60/AH60_Mesh/"
-            "Objects/Vehicles/Air/AH60/Shaders/Interior"
-        ),
-    )
-    material = bpy.data.materials.new("BC2 Verified Interior")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    binding = ShaderTextureBinding(
-        1,
-        "Textures/Vehicles/Common/Interior_D",
-        ("texture_Texture",),
-    )
-    image_node = nodes.new("ShaderNodeTexImage")
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        interior_surface,
-        nodes,
-        links,
-        shader,
-        ((binding, "COLOR", image_node),),
-    ):
-        raise AssertionError("Verified interior graph was not created")
-    if (
-        shader.inputs["Base Color"].links[0].from_node.name
-        != "BC2 interior albedo scale"
-    ):
-        raise AssertionError("Interior source diffuse scale is missing")
-    scale_node = nodes["BC2 interior albedo scale"]
-    if any(
-        abs(value - 0.2) >= 1e-6
-        for value in scale_node.inputs["Color2"].default_value[:3]
-    ):
-        raise AssertionError("Interior source diffuse scale is incorrect")
-
-    glass_surface = SurfaceShader(
-        "Glass",
-        (
-            "objects/vehicles/air/ah60/shaders/glass/"
-            "b962700c-79cf-40a0-8f39-1c4850dad51f"
-        ),
-        (
-            "Objects/Vehicles/Air/AH60/AH60_Mesh/"
-            "Objects/Vehicles/Air/AH60/Shaders/Glass"
-        ),
-    )
-    material = bpy.data.materials.new("BC2 Verified Glass")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    binding = ShaderTextureBinding(
-        2,
-        "Textures/Vehicles/Dirt/DirtMaskRGB",
-        ("texture_Texture2",),
-    )
-    dirt_node = nodes.new("ShaderNodeTexImage")
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        glass_surface,
-        nodes,
-        links,
-        shader,
-        ((binding, "MASK", dirt_node),),
-    ):
-        raise AssertionError("Verified glass graph was not created")
-    if not shader.inputs["Alpha"].is_linked:
-        raise AssertionError("Verified glass graph has no opacity input")
-    if shader.inputs["Transmission Weight"].default_value != 1.0:
-        raise AssertionError("Verified glass graph is not transmissive")
-
-    mi28_glass_surface = SurfaceShader(
-        "Glass",
-        (
-            "objects/vehicles/air/mi28/shaders/glass/"
-            "1e88c644-f51a-42eb-a179-6d66d5893d9b"
-        ),
-        (
-            "Objects/Vehicles/Air/Mi28/Mi28_Mesh/"
-            "Objects/Vehicles/Air/Mi28/Shaders/Glass"
-        ),
-    )
-    material = bpy.data.materials.new("BC2 Verified MI28 Glass")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        mi28_glass_surface,
-        nodes,
-        links,
-        shader,
-        (),
-    ):
-        raise AssertionError("Verified MI28 glass graph was not created")
-    if (
-        material.get("bc2_material_family") != "MI28 glass"
-        or not shader.inputs["Alpha"].is_linked
-        or shader.inputs["Transmission Weight"].default_value != 1.0
-        or material.surface_render_method != "DITHERED"
-    ):
-        raise AssertionError("Verified MI28 glass graph is incomplete")
-
-    generic_glass_surface = SurfaceShader(
-        "Glass",
-        (
-            "objects/vehicles/beach/willys-mb/shaders/"
-            "willys-mb_glass/guid"
-        ),
-        (
-            "Objects/Vehicles/Beach/Test/Test_Mesh/"
-            "Objects/Vehicles/Beach/Willys-MB/Shaders/Willys-MB_Glass"
-        ),
-    )
-    generic_bindings = (
-        ShaderTextureBinding(
-            257,
-            "Textures/Sky/Sky_Beach_Generic_RGBA16f",
-        ),
-        ShaderTextureBinding(0, "Textures/_MASK/Msk_Generic"),
-    )
-    roles = blender_addon._surface_binding_roles(
-        generic_glass_surface,
-        generic_bindings,
-    )
-    if roles != ("ENVIRONMENT", "MASK"):
-        raise AssertionError(
-            f"Semantic vehicle glass roles are incorrect: {roles}"
-        )
-    material = bpy.data.materials.new("BC2 Semantic Vehicle Glass")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    texture_nodes = tuple(
-        (
-            binding,
-            role,
-            nodes.new("ShaderNodeTexImage"),
-        )
-        for binding, role in zip(generic_bindings, roles)
-    )
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        generic_glass_surface,
-        nodes,
-        links,
-        shader,
-        texture_nodes,
-    ):
-        raise AssertionError("Semantic vehicle glass graph was not created")
-    if (
-        material.get("bc2_material_family") != "vehicle glass"
-        or material.get("bc2_material_status")
-        != "resolved semantic vehicle glass graph"
-        or not shader.inputs["Alpha"].is_linked
-        or shader.inputs["Transmission Weight"].default_value != 1.0
-        or material.surface_render_method != "DITHERED"
-        or nodes["BC2 glass opacity"].operation != "ADD"
-    ):
-        raise AssertionError("Semantic vehicle glass graph is incomplete")
-    window_surface = SurfaceShader(
-        "Interior_Windows",
-        "objects/vehicles/land/test/shaders/windows/guid",
-        (
-            "Objects/Vehicles/Land/Test/Test_Mesh/"
-            "Objects/Vehicles/Land/Test/Shaders/Windows"
-        ),
-    )
-    if not blender_addon._is_vehicle_glass_surface(window_surface):
-        raise AssertionError("Vehicle window surface was not classified as glass")
-
-    inside_surface = SurfaceShader(
-        "GlassInside",
-        (
-            "objects/vehicles/beach/willys-mb/shaders/"
-            "willys-mb_glassinside/guid"
-        ),
-        (
-            "Objects/Vehicles/Beach/Test/Test_Mesh/"
-            "Objects/Vehicles/Beach/Willys-MB/Shaders/"
-            "Willys-MB_GlassInside"
-        ),
-    )
-    material = bpy.data.materials.new("BC2 Semantic Interior Glass")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    if not blender_addon._configure_verified_surface_material(
-        material,
-        inside_surface,
-        nodes,
-        links,
-        shader,
-        (),
-    ):
-        raise AssertionError("Semantic interior glass graph was not created")
-    if (
-        material.get("bc2_material_family") != "vehicle interior glass"
-        or nodes.get("BC2 glass opacity scale") is None
-    ):
-        raise AssertionError("Interior glass opacity policy is missing")
-
-
-def _test_character_material_graph():
-    surface = SurfaceShader(
-        "ArmStandard",
-        "Characters/US/Shaders/ArmStandard/GUID",
-        (
-            "Characters/US/US_Models/US_01_Body_Mesh/"
-            "Characters/US/US_Models/Shaders/US_01_Mesh_ArmStandard"
-        ),
+def _test_decoded_materials():
+    """Materials take color, opacity, and normal from the shader program."""
+    graph = ExpressionGraph()
+    layout = ShaderVertexLayout(
+        b"L" * 16, 32, 0, (ShaderVertexField(6, 24, 4, 0, (0, 1)),)
     )
     bindings = (
-        ShaderTextureBinding(
-            1, "Characters/US/US_Textures/ArmStandard_01_Nm"
-        ),
-        ShaderTextureBinding(
-            2, "Characters/US/US_Textures/Cloth_Detail_01_Nm"
-        ),
-        ShaderTextureBinding(
-            3, "Characters/US/US_Textures/DirtMap_01_C"
-        ),
-        ShaderTextureBinding(
-            4, "Characters/US/US_Textures/ArmStandard_01"
-        ),
-        ShaderTextureBinding(
-            5, "Characters/US/US_Textures/Camo_Digital"
-        ),
-        ShaderTextureBinding(
-            6, "Characters/US/US_Textures/Cloth_Detail_01"
-        ),
-        ShaderTextureBinding(
-            7, "Characters/US/US_Textures/DirtMap_01"
-        ),
-        ShaderTextureBinding(
-            8, "Characters/US/US_Textures/Occlusion/Occlusion_Assault"
-        ),
+        ShaderTextureBinding(1, "Textures/Test/Hull_C"),
+        ShaderTextureBinding(2, "Textures/Test/Hull_Nm"),
     )
-    roles = blender_addon._character_binding_roles(surface, bindings)
-    if roles != (
-        "NORMAL",
-        "DETAIL_NORMAL",
-        "DIRT_COLOR",
-        "BASE_COLOR",
-        "CAMO",
-        "DETAIL_COLOR",
-        "DIRT_MASK",
-        "OCCLUSION",
-    ):
-        raise AssertionError(f"Character binding roles are incorrect: {roles}")
-    if (
-        blender_addon._character_binding_uv_map(surface, "CAMO") != "UV1"
-        or blender_addon._character_binding_uv_map(
-            surface, "OCCLUSION"
-        )
-        != "UV2"
-        or blender_addon._character_binding_uv_scale(
-            surface, "DETAIL_NORMAL"
-        )
-        != (7.0, 7.0)
-    ):
-        raise AssertionError("Character shader UV mapping is incorrect")
+    uv = tuple(graph.node("mesh_uv", 24, axis) for axis in range(2))
 
-    bf1943_surface = SurfaceShader(
-        "Body",
-        "Characters/Beach/3P/Jap_Infantry/Shaders/"
-        "Jap_Infantry_Body/GUID",
-        "Characters/Beach/3P/Jap_Infantry/Jap_Infantry_Mesh/"
-        "Characters/Beach/3P/Jap_Infantry/Shaders/"
-        "Jap_Infantry_Body",
-    )
-    bf1943_bindings = (
-        ShaderTextureBinding(
-            1, "Characters/Beach/3P/Jap_Shared/Jap_Body_Normal"
-        ),
-        ShaderTextureBinding(
-            2, "Characters/Beach/3P/Jap_Shared/Jap_Body_AO"
-        ),
-        ShaderTextureBinding(
-            3, "Characters/Beach/3P/Jap_Shared/Jap_Body_Color"
-        ),
-        ShaderTextureBinding(
-            262, "Textures/Sky/Sky_Beach_Generic_RGBA16f"
-        ),
-    )
-    bf1943_roles = blender_addon._character_binding_roles(
-        bf1943_surface,
-        bf1943_bindings,
-    )
-    if bf1943_roles != (
-        "NORMAL",
-        "OCCLUSION",
-        "BASE_COLOR",
-        "ENVIRONMENT",
-    ):
-        raise AssertionError(
-            f"BF1943 character binding roles are incorrect: {bf1943_roles}"
+    def texel(slot, channel):
+        return graph.node("texture", slot, channel, *uv)
+
+    picture = tuple(texel(1, channel) for channel in range(3))
+    white = (graph.one,) * 3
+    bump = (texel(2, 0), texel(2, 1), graph.one)
+    half = graph.constant(0.5)
+    by_angle = graph.node("camera", 0)
+    images = {
+        path: bpy.data.images.new(path, 4, 4)
+        for path in ("Textures/Test/Hull_C", "Textures/Test/Hull_Nm")
+    }
+
+    def build(*surfaces, flags=0, lit=True, missing=()):
+        """The material of a shader whose programs draw these surfaces."""
+        diagnostics = []
+        programs = {bytes([index]): item for index, item in enumerate(surfaces)}
+        shader_material = ShaderMaterial(
+            "Objects/Test/Shaders/Hull",
+            bindings,
+            (
+                ShaderVariant(
+                    0, 0, 0, 0, layout, None, ShaderRenderState(flags, 51)
+                ),
+            ),
+            (),
+            tuple(
+                ShaderProgram(b"", pixel, bindings, layout)
+                for pixel in programs
+            ),
         )
 
-    corsair_surface = SurfaceShader(
-        "main",
-        "Objects/Vehicles/Beach/US_Corsair/Shaders/"
-        "corsair_main/GUID",
-        "Objects/Vehicles/Beach/US_Corsair/US_corsair_Mesh/"
-        "Objects/Vehicles/Beach/US_Corsair/Shaders/corsair_main",
-    )
-    corsair_bindings = (
-        ShaderTextureBinding(
-            1,
-            "Objects/Vehicles/Beach/US_Corsair/textures/corsair_nm",
-        ),
-        ShaderTextureBinding(2, "Textures/Metal/MetalPaint_t02_Nm"),
-        ShaderTextureBinding(
-            3, "Objects/Vehicles/Beach/Shared/VehicleDecals"
-        ),
-        ShaderTextureBinding(
-            4,
-            "Objects/Vehicles/Beach/US_Corsair/textures/corsair_cm",
-        ),
-        ShaderTextureBinding(
-            261, "Textures/Sky/Sky_Beach_Generic_RGBA16f"
-        ),
-        ShaderTextureBinding(6, "Textures/Masks/1024/Generic_t03_Gm"),
-    )
-    corsair_roles = blender_addon._surface_binding_roles(
-        corsair_surface,
-        corsair_bindings,
-    )
-    if corsair_roles != (
-        "NORMAL",
-        "NORMAL",
-        "DECAL",
-        "COLOR",
-        "ENVIRONMENT",
-        "MASK",
-    ):
-        raise AssertionError(
-            f"BF1943 Corsair binding roles are incorrect: {corsair_roles}"
-        )
-    if (
-        blender_addon._surface_binding_uv_map(
-            corsair_surface,
-            corsair_bindings[2],
-            corsair_roles[2],
-        )
-        != "UV1"
-        or blender_addon._surface_binding_uv_scale(
-            corsair_surface,
-            corsair_bindings[1],
-        )
-        != (128.0, 64.0)
-    ):
-        raise AssertionError("BF1943 Corsair fallback routing is incorrect")
+        def follow(vertex, pixel, *_, **__):
+            item = programs[pixel]
+            if isinstance(item, str):
+                raise CorruptDataError(item)
+            return item
 
-    for surface_name, roles_to_check in (
-        (
-            "LegStandard",
-            ("CAMO", "DETAIL_COLOR", "DETAIL_NORMAL", "DIRT_MASK"),
-        ),
-        ("MOLLE", ("DETAIL_COLOR", "DETAIL_NORMAL", "DIRT_MASK")),
-        ("Pouches", ("DETAIL_COLOR", "DETAIL_NORMAL", "DIRT_MASK")),
-    ):
-        affected_surface = SurfaceShader(
-            surface_name,
-            f"Characters/US/Shaders/{surface_name}/GUID",
-            f"Characters/US/Shaders/{surface_name}",
-        )
-        if any(
-            blender_addon._character_binding_uv_map(
-                affected_surface,
-                role,
-            )
-            != "UV1"
-            for role in roles_to_check
+        def load(repository, path, archives, cache, report, use=""):
+            if path in missing:
+                report("missing_texture", path, "Not there")
+                return None
+            return images[path]
+
+        with patch.multiple(
+            blender_addon,
+            object_surface=follow,
+            is_lit_object_program=lambda vertex, pixel: lit,
+            address_modes=lambda pixel, samplers: {1: ("CLAMP", "CLAMP")},
+            _shader_image=load,
         ):
-            raise AssertionError(
-                f"{surface_name} retained the collapsed character coordinate"
+            material = blender_addon._surface_material(
+                None,
+                SurfaceShader("Hull", "", shader_material.key),
+                ShaderDatabase((shader_material,), 0, (layout,)),
+                (),
+                {},
+                {},
+                diagnostics,
+                True,
+                settings=SimpleNamespace(
+                    axis_conversion=True, unit_scale=1.0, flip_v=True
+                ),
+                subset=SimpleNamespace(
+                    vertex_stride=32,
+                    uv_offsets=(24,),
+                    normal_offset=None,
+                    part_index_offset=None,
+                    positions=(),
+                    vertex_data=b"",
+                ),
             )
+        nodes = material.node_tree.nodes
+        shader = next(node for node in nodes if node.type == "BSDF_PRINCIPLED")
+        output = next(node for node in nodes if node.type == "OUTPUT_MATERIAL")
+        drawn = output.inputs["Surface"].links[0].from_node
+        return material, shader, drawn, [item["code"] for item in diagnostics]
 
-    material = bpy.data.materials.new("BC2 Character Graph")
-    nodes, links, shader = blender_addon._material_nodes(material)
-    texture_nodes = []
-    for binding, role in zip(bindings, roles):
-        node = nodes.new("ShaderNodeTexImage")
-        node.image = bpy.data.images.new(f"BC2 Character {role}", 4, 4)
-        node.image["bc2_texture_format"] = (
-            "DXT5" if role == "DETAIL_NORMAL" else "DXT1"
-        )
-        texture_nodes.append((binding, role, node))
-    color_output, _, model = blender_addon._character_color_output(
-        nodes,
-        links,
-        texture_nodes,
+    def expect(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    material, shader, drawn, codes = build(
+        ShaderSurface(picture, None, graph, normal=bump)
     )
-    normal_output, normal_model = blender_addon._character_normal_output(
-        nodes,
-        links,
-        texture_nodes,
+    expect(
+        not codes
+        and drawn == shader
+        and shader.inputs["Base Color"].is_linked
+        and shader.inputs["Normal"].links[0].from_node.type == "NORMAL_MAP"
+        and not shader.inputs["Alpha"].is_linked
+        and material["bc2_color_model"] == "decoded pixel shader"
+        and material["bc2_normal_model"] == "decoded pixel shader"
+        and material["bc2_material_status"] == "resolved material graph",
+        "An opaque shader was not used for color and normal",
     )
-    links.new(color_output, shader.inputs["Base Color"])
-    links.new(normal_output, shader.inputs["Normal"])
-    if not shader.inputs["Base Color"].is_linked:
-        raise AssertionError("Character material has no Base Color graph")
-    if not shader.inputs["Normal"].is_linked:
-        raise AssertionError("Character material has no normal graph")
-    if "camouflage" not in model or "dirt" not in model:
-        raise AssertionError("Character color graph omitted shader layers")
-    if "red/green" not in normal_model or "alpha/green" not in normal_model:
-        raise AssertionError("Character normal packing is incorrect")
-    for texture_format, x_socket in (("DXT1", "Red"), ("DXT5", "Alpha")):
-        image = nodes.new("ShaderNodeTexImage")
-        image.image = bpy.data.images.new("BC2 Character Normal", 4, 4)
-        image.image["bc2_texture_format"] = texture_format
-        output, _ = blender_addon._character_packed_normal(
-            nodes, links, image
+    extensions = {
+        node.image.name: node.extension
+        for node in material.node_tree.nodes
+        if node.type == "TEX_IMAGE"
+    }
+    expect(
+        extensions
+        == {"Textures/Test/Hull_C": "EXTEND", "Textures/Test/Hull_Nm": "REPEAT"},
+        f"Sampler addresses were not used: {extensions}",
+    )
+
+    _, shader, _, _ = build(
+        ShaderSurface(picture, None, graph, metallic=True)
+    )
+    expect(
+        shader.inputs["Metallic"].default_value == 1.0
+        and shader.inputs["Base Color"].is_linked,
+        "A colored reflection is not metallic",
+    )
+
+    # Alpha test: the opacity goes through the source cutoff.
+    material, shader, _, codes = build(
+        ShaderSurface(picture, texel(1, 3), graph), flags=0x190
+    )
+    cutoff = shader.inputs["Alpha"].links[0].from_node
+    expect(
+        not codes
+        and cutoff.operation == "GREATER_THAN"
+        and abs(cutoff.inputs[1].default_value - 0.2) < 1e-6
+        and material["bc2_alpha_mode"]
+        == "source alpha test on decoded opacity",
+        "The decoded opacity has no alpha test",
+    )
+
+    # An opaque decal hides what is behind it, whatever its opacity says.
+    material, shader, _, codes = build(
+        ShaderSurface(picture, half, graph), flags=0x2
+    )
+    expect(
+        not codes
+        and shader.inputs["Alpha"].default_value == 1.0
+        and "bc2_alpha_mode" not in material,
+        "An opaque decal became see-through",
+    )
+
+    material, shader, _, _ = build(
+        ShaderSurface(picture, half, graph), flags=0x581
+    )
+    expect(
+        abs(shader.inputs["Alpha"].default_value - 0.5) < 1e-6
+        and material.surface_render_method == "DITHERED"
+        and shader.inputs["Roughness"].default_value > 0.2,
+        "A constant opacity was not used",
+    )
+
+    material, shader, _, _ = build(
+        ShaderSurface(picture, by_angle, graph), flags=0x581
+    )
+    expect(
+        shader.inputs["Alpha"].is_linked
+        and shader.inputs["Roughness"].default_value < 0.2
+        and material.diffuse_color[3] < 0.5,
+        "Opacity by viewing angle did not make glass",
+    )
+
+    # The first program of a lamp only draws its depth in white.
+    material, shader, _, codes = build(
+        ShaderSurface(white, None, graph),
+        ShaderSurface(picture, None, graph),
+        lit=False,
+    )
+    expect(
+        not codes
+        and shader.inputs["Emission Color"].is_linked
+        and shader.inputs["Emission Strength"].default_value == 1.0
+        and not shader.inputs["Base Color"].is_linked
+        and tuple(shader.inputs["Base Color"].default_value)[:3] == (0, 0, 0)
+        and material["bc2_color_model"] == "decoded unlit pixel shader",
+        "An unlit shader does not glow",
+    )
+
+    # A lamp of one color. Its program is not the one that draws white.
+    green = tuple(map(graph.constant, (0.0, 0.5, 0.0)))
+    material, shader, _, codes = build(
+        ShaderSurface(white, None, graph),
+        ShaderSurface(green, None, graph),
+        lit=False,
+    )
+    expect(
+        not codes
+        and tuple(shader.inputs["Emission Color"].default_value)[:3]
+        == (0.0, 0.5, 0.0),
+        "A lamp without a texture has no color",
+    )
+
+    # Occluders and invisible walls have a constant opacity of zero.
+    for flags in (0x190, 0x581):
+        material, shader, _, codes = build(
+            ShaderSurface(white, graph.zero, graph), flags=flags, lit=False
         )
-        sources, seen = [output], set()
-        while sources:
-            for socket in sources.pop().node.inputs:
-                for link in socket.links:
-                    if link.from_socket not in seen:
-                        seen.add(link.from_socket)
-                        sources.append(link.from_socket)
-        used = {
-            socket.name
-            for socket in seen
-            if socket.node.type in ("SEPARATE_COLOR", "TEX_IMAGE")
-        } - {"Color"}
-        if used != {x_socket, "Green"}:
-            raise AssertionError(
-                f"{texture_format} character normal reads {used}"
-            )
-    if not any(
-        node.type == "VECT_MATH"
-        and node.operation == "NORMALIZE"
-        and node.name.startswith("BC2 character normalized normal")
-        for node in nodes
+        expect(
+            not codes
+            and shader.inputs["Alpha"].default_value == 0.0
+            and material.surface_render_method == "DITHERED",
+            f"A surface that the game hides is shown: {flags:#x}",
+        )
+    material, shader, _, _ = build(
+        ShaderSurface(picture, graph.one, graph), flags=0x190
+    )
+    expect(
+        shader.inputs["Alpha"].default_value == 1.0
+        and material["bc2_alpha_mode"].endswith("kept opaque"),
+        "An alpha test that everything passes is not opaque",
+    )
+
+    # This normal map only decides where snow lies; it bends no light.
+    material, shader, _, codes = build(
+        ShaderSurface(picture, None, graph, normal=())
+    )
+    expect(
+        not codes
+        and not shader.inputs["Normal"].is_linked
+        and material["bc2_normal_model"].endswith("no normal map"),
+        "A normal map was used although the shader does not use it",
+    )
+    connected = sorted(
+        (node.image.name, any(output.is_linked for output in node.outputs))
+        for node in material.node_tree.nodes
+        if node.type == "TEX_IMAGE"
+    )
+    expect(
+        connected
+        == [("Textures/Test/Hull_C", True), ("Textures/Test/Hull_Nm", False)],
+        f"Only textures that the shader ignores stay unconnected: {connected}",
+    )
+
+    for flags, method, kinds in (
+        (0x801, "BLENDED", {"BSDF_TRANSPARENT", "EMISSION"}),
+        (0x2001, "DITHERED", {"BSDF_TRANSPARENT"}),
+        (0x4001, "DITHERED", {"BSDF_TRANSPARENT"}),
     ):
-        raise AssertionError("Character detail normal was not combined")
+        material, shader, drawn, _ = build(
+            ShaderSurface(picture, None, graph), flags=flags
+        )
+        sources = (
+            {
+                socket.links[0].from_node.type
+                for socket in drawn.inputs
+                if socket.is_linked
+            }
+            if drawn.type == "ADD_SHADER"
+            else {drawn.type}
+        )
+        expect(
+            sources == kinds and material.surface_render_method == method,
+            f"Blend mode {flags:#x} draws {sources}",
+        )
+
+    # Without a usable program, the texture roles decide.
+    for surface, codes_expected, missing in (
+        ("Unsupported opcode", ["object_shader_unsupported"], ()),
+        (
+            ShaderSurface(None, None, graph, problem="Only highlights"),
+            ["object_shader_unsupported"],
+            (),
+        ),
+    ):
+        material, shader, _, codes = build(surface, missing=missing)
+        expect(
+            codes == codes_expected
+            and shader.inputs["Base Color"].links[0].from_node.type
+            == "TEX_IMAGE"
+            and material["bc2_color_model"] == "heuristic: first color texture"
+            and material["bc2_normal_model"].startswith("heuristic"),
+            f"The fallback of {surface} is wrong: {codes}",
+        )
+
+    # A missing normal map does not cost the color.
+    material, shader, _, codes = build(
+        ShaderSurface(picture, None, graph, normal=bump),
+        missing=("Textures/Test/Hull_Nm",),
+    )
+    expect(
+        codes == ["missing_texture", "object_shader_unsupported"]
+        and shader.inputs["Base Color"].is_linked
+        and not shader.inputs["Normal"].is_linked
+        and material["bc2_color_model"] == "decoded pixel shader",
+        f"A missing normal map was not handled: {codes}",
+    )
+
+
+def _test_normal_socket():
+    """Decoded normals are along rising stored U and V."""
+    graph = ExpressionGraph()
+    normal = tuple(map(graph.constant, (0.6, 0.0, 0.8)))
+    for flipped in (False, True):
+        for axis, sign in ((0, 1.0), (1, -1.0 if flipped else 1.0)):
+            material = bpy.data.materials.new("BC2 Decoded Normal")
+            blender_addon._material_nodes(material)
+            lanes = normal if axis == 0 else (normal[1], normal[0], normal[2])
+            builder = ExpressionNodes(
+                material.node_tree,
+                ShaderSurface(None, None, graph, normal=lanes),
+                images={},
+                axis_conversion=True,
+                unit_scale=1.0,
+                uv_flipped=flipped,
+            )
+            node = builder.normal_socket("UV2").node
+            if node.type != "NORMAL_MAP" or node.uv_map != "UV2":
+                raise AssertionError("The normal is not in tangent space")
+            expected = [0.5, 0.5, 0.9]
+            expected[axis] += 0.3 * sign
+            _assert_vector(node.inputs["Color"].default_value[:3], expected)
+
+
+def _test_character_principled():
+    for name, roughness, metallic in (
+        ("Buckles", 0.3, 0.35),
+        ("Boots", 0.48, 0.0),
+        ("ArmStandard", 0.62, 0.0),
+    ):
+        material = bpy.data.materials.new("BC2 Character")
+        nodes, links, shader = blender_addon._material_nodes(material)
+        image = nodes.new("ShaderNodeTexImage")
+        blender_addon._configure_character_principled(
+            SurfaceShader(name, "", f"Characters/US/Shaders/{name}"),
+            nodes,
+            links,
+            shader,
+            [(ShaderTextureBinding(1, "Arm_Spec"), "SPECULAR", image)],
+        )
+        if (
+            abs(shader.inputs["Roughness"].default_value - roughness) > 1e-6
+            or abs(shader.inputs["Metallic"].default_value - metallic) > 1e-6
+            or not shader.inputs["Specular IOR Level"].is_linked
+        ):
+            raise AssertionError(f"Character surface {name} is wrong")
 
 
 def _test_direct_bf1943_shader_discovery():
@@ -5107,7 +4200,7 @@ def _test_armature_and_action(context):
     if armature["bc2_related_animation_count"] != 3:
         raise AssertionError("Related animation metadata is incorrect")
     warning = blender_addon._related_animation_warning(related)
-    if "1 archive(s) remain unindexed" not in warning:
+    if "1 archive not indexed" not in warning:
         raise AssertionError("Partial related animation coverage was not reported")
 
     # With the option on, the scene takes over the rate and range of the clip.
@@ -5121,6 +4214,299 @@ def _test_armature_and_action(context):
         raise AssertionError(f"The scene does not match the clip: {timeline()}")
 
 
+class _OperatorOptions:
+    """The options of a drawn button; Blender rejects any it does not know."""
+
+    def __init__(self, name: str):
+        properties = getattr(bpy.ops.bc2, name).get_rna_type().properties
+        self.__dict__["known"] = set(properties.keys())
+
+    def __setattr__(self, name, value):
+        if name not in self.known:
+            raise AssertionError(f"Unknown operator option {name}")
+        self.__dict__[name] = value
+
+
+class _RecordingLayout:
+    """What a panel draws, checked against Blender's definitions.
+
+    Blender draws no panel without a window.
+    """
+
+    _FUNCTIONS = bpy.types.UILayout.bl_rna.functions
+    _ICONS = set(_FUNCTIONS["label"].parameters["icon"].enum_items.keys())
+
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.enabled = True
+        self.texts = parent.texts if parent else []
+        self.properties = parent.properties if parent else {}
+        self.operators = parent.operators if parent else {}
+
+    def _is_enabled(self):
+        return self.enabled and (
+            self.parent is None or self.parent._is_enabled()
+        )
+
+    def _check(self, function: str, options: dict):
+        unknown = options.keys() - self._FUNCTIONS[function].parameters.keys()
+        if unknown or options.get("icon", "NONE") not in self._ICONS:
+            raise AssertionError(f"Wrong {function} options: {options}")
+
+    def _part(self, **_options):
+        return _RecordingLayout(self)
+
+    row = column = box = _part
+
+    def panel(self, _idname, *, default_closed):
+        return self._part(), self._part()
+
+    def separator(self):
+        pass
+
+    def label(self, **options):
+        self._check("label", options)
+        self.texts.append(options["text"])
+
+    def progress(self, **options):
+        self._check("progress", options)
+        self.texts.append(options["text"])
+
+    def prop(self, data, name, **options):
+        self._check("prop", options)
+        self.properties[name] = getattr(data, name)
+
+    def prop_search(self, data, name, search_data, search_name, **options):
+        self._check("prop_search", options)
+        self.properties[name] = getattr(data, name)
+        self.properties[search_name] = getattr(search_data, search_name)
+
+    def template_list(self, kind, _list_id, data, name, *_active, **options):
+        self._check("template_list", options)
+        self.properties[name] = getattr(data, name)
+        for item in getattr(data, name):
+            getattr(blender_addon, kind).draw_item(
+                None, bpy.context, self._part(), data, item, 0, data, "", 0
+            )
+
+    def operator(self, name, **options):
+        self._check("operator", options)
+        chosen = _OperatorOptions(name.removeprefix("bc2."))
+        chosen.__dict__["enabled"] = self._is_enabled()
+        self.operators.setdefault(name, []).append(chosen)
+        return chosen
+
+
+def _drawn(owner, context=None):
+    """Draw a panel, menu, or dialog, or return nothing if it is hidden."""
+    context = context or SimpleNamespace(
+        preferences=bpy.context.preferences,
+        window_manager=bpy.context.window_manager,
+        region=SimpleNamespace(width=300),
+    )
+    if hasattr(owner, "poll") and not owner.poll(context):
+        return None
+    layout = _RecordingLayout()
+    owner.draw(
+        SimpleNamespace(
+            layout=layout,
+            **{
+                name: getattr(owner, name)
+                for name in ("_ICONS", "_WIDTH")
+                if hasattr(owner, name)
+            },
+        ),
+        context,
+    )
+    internal = {*blender_addon.SOURCE_LABELS, "<non-resource>"}
+    for text in layout.texts:
+        if any(name in text for name in internal):
+            raise AssertionError(f"An internal name is shown: {text}")
+    return layout
+
+
+def _drawn_sidebar():
+    return {
+        name: _drawn(getattr(blender_addon, f"BC2_PT_{name}"))
+        for name in (
+            "tools",
+            "source",
+            "map",
+            "archives",
+            "assets",
+            "import_settings",
+        )
+    }
+
+
+def _test_wrapped_text():
+    def lines(text, length):
+        return blender_addon._wrapped_lines(
+            text, lambda line: len(line) <= length
+        )
+
+    text = "Extracted to C:/Cache/assets/a_very_long_name.res"
+    for length in (10, 14, 200):
+        wrapped = lines(text, length)
+        if "".join(wrapped).replace(" ", "") != text.replace(" ", ""):
+            raise AssertionError(f"Wrapping lost text: {wrapped}")
+        if any(
+            len(line) > length and line != "a_very_long_name.res"
+            for line in wrapped
+        ):
+            raise AssertionError(f"A line is too long: {wrapped}")
+    if lines(text, 200) != [text]:
+        raise AssertionError("Text that fits was wrapped")
+    labels = [
+        blender_addon._archive_label(path)
+        for path in (
+            "Dist/win32/levels/mp_001/level-00.fbrb",
+            "Package/levels/mp_001/level-00.fbrb",
+        )
+    ]
+    if labels != ["levels/mp_001/level-00", "Package/levels/mp_001/level-00"]:
+        raise AssertionError(f"Wrong archive names: {labels}")
+
+
+def _test_first_sidebar():
+    """Only what can be used before a source is open is shown."""
+    panels = _drawn_sidebar()
+    hidden = {name for name, layout in panels.items() if layout is None}
+    if hidden != {"map", "archives", "assets"}:
+        raise AssertionError(f"Wrong panels without a source: {hidden}")
+    if panels["source"].operators.keys() != {
+        "bc2.choose_folder",
+        "bc2.choose_source",
+    }:
+        raise AssertionError("Wrong buttons without a source")
+    menu = _drawn(blender_addon.BC2_MT_import)
+    enabled = {
+        name
+        for name, buttons in menu.operators.items()
+        if any(button.enabled for button in buttons)
+    }
+    if enabled != {"bc2.choose_folder", "bc2.choose_source"}:
+        raise AssertionError(f"Wrong menu without a source: {enabled}")
+
+
+def _test_scanned_sidebar(settings):
+    """A PC scan lists maps and archives, and offers to index them."""
+    panels = _drawn_sidebar()
+    if not settings.status.startswith("Installed PC game: 1 map, 3 archives"):
+        raise AssertionError(f"Wrong scan message: {settings.status}")
+    if panels["source"].texts != ["game"]:
+        raise AssertionError(f"Unnamed source: {panels['source'].texts}")
+    if panels["map"].properties["available_maps"] != settings.available_maps:
+        raise AssertionError("The maps are not listed")
+    (index_map,) = panels["map"].operators["bc2.scan_source"]
+    if index_map.target_level != synthetic_sources.LEVEL:
+        raise AssertionError("Index Map Objects has no map")
+    (index_all,) = panels["assets"].operators["bc2.scan_source"]
+    if not index_all.index_all or "assets" in panels["assets"].properties:
+        raise AssertionError("An empty catalog does not offer to index")
+
+
+def _test_filters(session):
+    """Changing a filter changes the list, without another click."""
+    source = synthetic_sources
+    settings = session.settings
+
+    def paths():
+        return {item.path for item in settings.assets}
+
+    bpy.ops.bc2.set_filters()
+    everything = paths()
+    if source.SOUND not in everything:
+        raise AssertionError(f"Clear Filters hides assets: {everything}")
+    settings.category = "MESH"
+    if paths() != {f"{source.CRATE_MESH}.res", f"{source.SOLDIER_MESH}.res"}:
+        raise AssertionError(f"Wrong meshes: {paths()}")
+    settings.hide_lod_variants = False
+    if f"{source.CRATE_MESH}_lod0_data.res" not in paths():
+        raise AssertionError("The LOD data stays hidden")
+    settings.hide_lod_variants = True
+    settings.active_asset_index = 1
+    selected = settings.assets[1].path
+    settings.search = "crate"
+    if paths() != {f"{source.CRATE_MESH}.res"} or settings.active_asset_index:
+        raise AssertionError(f"Wrong search result: {paths()}")
+    settings.search = ""
+    settings.active_asset_index = 1
+    settings.category = "ALL"
+    if settings.assets[settings.active_asset_index].path != selected:
+        raise AssertionError("The selected asset changed with the filter")
+
+    settings.archive_search = "terrain"
+    if [item.path for item in settings.archives] != [source.TERRAIN_ARCHIVE]:
+        raise AssertionError("The archive search does not apply")
+    settings.archive_search = ""
+
+    settings.search = "missing"
+    assets = _drawn(blender_addon.BC2_PT_assets)
+    if (
+        "Only 1 of 3 archives" not in " ".join(assets.texts)
+        or "bc2.set_filters" not in assets.operators
+        or any(
+            button.enabled for button in assets.operators["bc2.import_selected"]
+        )
+    ):
+        raise AssertionError(f"No help for an empty list: {assets.texts}")
+    settings.search = ""
+
+
+def _test_import_hints(session):
+    """The sidebar tells what an import creates before it is started."""
+    source = synthetic_sources
+    for path, expected in (
+        (f"{source.CRATE_MESH}.res", "Imports as: Object"),
+        (f"{source.SOLDIER_MESH}.res", "Imports as: Rigged mesh"),
+        (f"{source.CRATE}.dbx", "Imports as: Text for reading"),
+        (source.SOUND, "Blender cannot show this type."),
+    ):
+        session.select(path)
+        shown = " ".join(_drawn(blender_addon.BC2_PT_assets).texts)
+        if expected not in shown or path not in shown.replace("/ ", "/"):
+            raise AssertionError(f"Wrong hint for {path}: {shown}")
+
+
+def _test_browser_dialog(session):
+    """The button of the dialog imports what its list has selected."""
+    session.select(f"{synthetic_sources.CRATE_MESH}.res")
+    dialog = _drawn(blender_addon.BC2_OT_open_browser)
+    if not dialog.properties["assets"]:
+        raise AssertionError("The dialog lists no assets")
+    session.run_import(bpy.ops.bc2.open_browser).only("mesh_objects")
+    if "UNDO" not in blender_addon.BC2_OT_open_browser.bl_options:
+        raise AssertionError("An import from the dialog cannot be undone")
+
+
+def _test_scan_progress(settings):
+    """A running scan shows its progress and blocks what would disturb it."""
+    job = blender_addon._ScanJob("Synthetic.iso", "SyntheticCache", False)
+    job.phase, job.current, job.total = "Indexing archives", 1, 4
+    job.item = synthetic_sources.LEVEL_ARCHIVE
+    with patch.object(blender_addon, "_active_scan", job):
+        panels = _drawn_sidebar()
+        if panels["tools"].texts != [
+            "Indexing archives: 25%",
+            "levels/mp_001/level-00",
+        ]:
+            raise AssertionError(f"Wrong progress: {panels['tools'].texts}")
+        for name in ("source", "map"):
+            if any(
+                button.enabled
+                for buttons in panels[name].operators.values()
+                for button in buttons
+            ):
+                raise AssertionError(f"The {name} panel can be used in a scan")
+        job.cancel_event.set()
+        (cancel,) = _drawn(blender_addon.BC2_PT_tools).operators[
+            "bc2.cancel_scan"
+        ]
+        if cancel.enabled:
+            raise AssertionError("A scan can be cancelled twice")
+
+
 def _cached_names(folder: Path) -> set[str]:
     return {path.name for path in folder.iterdir() if any(path.glob("*"))}
 
@@ -5132,6 +4518,7 @@ def _test_operator_workflows():
         folder = Path(temporary)
         session = OperatorSession(folder / "cache")
         try:
+            _test_first_sidebar()
             game = source.make_installed_game(folder / "game")
             package = source.make_battlefield_1943_package(folder / "package")
             _test_installed_game_workflow(session, game)
@@ -5184,6 +4571,40 @@ def _test_single_imports(session):
         raise AssertionError("Extract Raw did not write the asset")
 
 
+def _test_animation_report(session):
+    """Every clip that cannot be added is counted and listed in a report."""
+    source = synthetic_sources
+
+    def reject(*_args):
+        raise blender_addon.BC2Error("Synthetic rejection")
+
+    session.options(create_diagnostics=True)
+    try:
+        with patch.object(
+            blender_addon, "_create_animation_action_for_resource", reject
+        ):
+            soldier = session.import_asset(f"{source.SOLDIER_MESH}.res")
+    finally:
+        session.options(create_diagnostics=False)
+    armature = soldier.only("armature_objects")
+    issue = f"{source.ANIMATION}.res: Synthetic rejection"
+    name = f"BC2_{armature.name}_Animation_Diagnostics"
+    # The materials of the mesh have problems of their own.
+    problems = armature["bc2_diagnostic_count"] + 1
+    reports = [
+        json.loads(text.as_string())
+        for text in soldier.texts
+        if text.name.startswith(name)
+    ]
+    if (
+        reports != [{"issues": [issue]}]
+        or f"; {problems} problems" not in soldier.status
+    ):
+        raise AssertionError(
+            f"Wrong animation report: {reports}; {soldier.status}"
+        )
+
+
 def _test_installed_game_workflow(session, game: Path):
     source = synthetic_sources
     session.open(game)
@@ -5195,11 +4616,17 @@ def _test_installed_game_workflow(session, game: Path):
         or settings.indexed_asset_count
     ):
         raise AssertionError(f"Wrong scan of a game folder: {settings.status}")
+    _test_scanned_sidebar(settings)
     session.index_archive(source.LEVEL_ARCHIVE)
     if [item.indexed for item in settings.archives] != [True, False, False]:
-        raise AssertionError("Index Selected Archive indexed something else")
+        raise AssertionError("Index Selected indexed something else")
+    _test_filters(session)
+    _test_import_hints(session)
+    _test_browser_dialog(session)
+    _test_scan_progress(settings)
 
     _test_single_imports(session)
+    _test_animation_report(session)
     text = session.import_asset(f"{source.CRATE}.dbx").only("texts")
     if 'type="Entity.StaticModelEntityData"' not in text.as_string():
         raise AssertionError("A DBX asset was not imported as text")
@@ -5212,18 +4639,14 @@ def _test_installed_game_workflow(session, game: Path):
     if (
         len(level.mesh_objects) != 2
         or tuple(crate.matrix_world.translation) != (x, -z, y)
-        or not all(item.indexed for item in _refreshed_archives(session))
+        # The import refreshes the lists without a click.
+        or not all(item.indexed for item in settings.archives)
+        or settings.indexed_archive_count != 3
     ):
         raise AssertionError(f"Wrong map import: {level.status}")
     terrain = session.import_asset(f"{source.TERRAIN}.Heightfield-0.res")
     if len(terrain.only("mesh_objects").data.vertices) != 16:
         raise AssertionError(f"Wrong terrain import: {terrain.status}")
-
-
-def _refreshed_archives(session):
-    if bpy.ops.bc2.refresh_archives() != {"FINISHED"}:
-        raise AssertionError("The archive list was not refreshed")
-    return session.settings.archives
 
 
 def _test_cache_cleanup(session, game: Path, package: Path):
@@ -5301,15 +4724,17 @@ def main():
     _test_failed_import(bpy.context)
     _test_destroyed_map_parts()
     _test_standalone_destruction_state()
-    _test_verified_normal_graph()
+    _test_fallback_normal_graph()
     _test_shader_key_alias()
     _test_shader_driven_vehicle_routes()
     _test_reflected_material_roles()
-    _test_verified_vehicle_material_graphs()
-    _test_character_material_graph()
+    _test_decoded_materials()
+    _test_normal_socket()
+    _test_character_principled()
     _test_direct_bf1943_shader_discovery()
     _test_degenerate_subset_materials()
     _test_armature_and_action(bpy.context)
+    _test_wrapped_text()
     _test_operator_workflows()
     print(
         "PASS Blender mesh, composite, rig, action, terrain, map, material, "

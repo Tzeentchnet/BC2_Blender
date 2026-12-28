@@ -35,12 +35,15 @@ else:
         repository as repository_module,
         terrain as terrain_module,
     )
+sys.path.insert(0, str(ROOT / "tests"))
+from blender_operators import color_status
 
 
 AssetRepository = repository_module.AssetRepository
 LevelResolver = level_module.LevelResolver
 discover_pc_levels = level_module.discover_pc_levels
 index_pc_level_archives = level_module.index_pc_level_archives
+fitting_layouts = mesh_module.fitting_layouts
 parse_meshdata = mesh_module.parse_meshdata
 parse_material_map = terrain_module.parse_material_map
 
@@ -121,7 +124,7 @@ def _parsed_mesh(
     definition,
     preferred_archives,
     cache,
-    shader_uv_offsets,
+    shader_layouts,
 ):
     asset = repository.catalog.find_asset(
         definition.mesh_data_path,
@@ -146,34 +149,21 @@ def _parsed_mesh(
                     "objects/vehicles/"
                 )
             ),
-            declared_uv_offsets_by_stride=shader_uv_offsets.get(
-                definition.mesh_data_path.casefold(),
+            shader_layouts=shader_layouts.get(
+                definition.mesh_data_path.casefold(), ()
             ),
         )
         cache[cache_key] = parsed
     return asset, parsed
 
 
-def _is_layered_static(shader_material, roles):
-    return any(
-        role == "OCCLUSION"
-        and any(
-            marker in PurePosixPath(binding.path).name.casefold()
-            for marker in ("ocrgb", "oc_rgb", "oc-rgb")
-        )
-        for binding, role in zip(shader_material.textures, roles)
-    )
-
-
 def _binding_record(
     repository,
     preferred_archives,
-    surface,
     subset,
     binding,
     role,
     route,
-    layered_static,
 ):
     routed_uv_map = (
         blender_addon._uv_map_for_offset(
@@ -183,14 +173,8 @@ def _binding_record(
         if route is not None
         else None
     )
-    fallback_uv_map = blender_addon._surface_binding_uv_map(
-        surface,
-        binding,
-        role,
-        layered_static=layered_static,
-    )
     if route is None:
-        route_status = "semantic_fallback"
+        route_status = "not_traced"
     elif routed_uv_map is None:
         route_status = "unavailable_offset"
     elif any(
@@ -221,7 +205,7 @@ def _binding_record(
             else ""
         ),
         "route_status": route_status,
-        "uv_map": routed_uv_map or fallback_uv_map,
+        "uv_map": routed_uv_map,
         "route": (
             {
                 "uv_offset": route.uv_offset,
@@ -230,12 +214,6 @@ def _binding_record(
             }
             if route is not None
             else None
-        ),
-        "fallback_scale": list(
-            blender_addon._surface_binding_uv_scale(
-                surface,
-                binding,
-            )
         ),
     }
 
@@ -249,7 +227,7 @@ def _render_state_record(surface, shader_material, roles, variant):
     channels = blender_addon._coverage_channels(shader_material, roles)
     if state.alpha_test:
         kind = "alpha_test" if channels else "distance_fade"
-    elif state.transparent or state.decal:
+    elif state.transparent:
         kind = "blend"
     else:
         kind = "opaque"
@@ -279,6 +257,7 @@ def _surface_record(
     subset,
     surface,
     subset_match,
+    endian,
 ):
     record = {
         "subset": subset.name,
@@ -311,14 +290,15 @@ def _surface_record(
         record["status"] = "missing_shader_key"
         return record
     record["status"] = "resolved"
-    roles = blender_addon._surface_binding_roles(
-        surface,
-        shader_material.textures,
+    roles = blender_addon._binding_roles(shader_material.textures)
+    layouts = fitting_layouts(
+        subset, blender_addon._shader_layouts(shader_material), endian
     )
     variant = blender_addon._shader_variant_for_subset(
-        shader_material,
-        subset.vertex_stride,
-        subset.uv_offsets,
+        shader_material, layouts
+    )
+    record["color"] = color_status(
+        blender_addon, shader_material, layouts, variant
     )
     record["render_state"] = _render_state_record(
         surface, shader_material, roles, variant
@@ -345,17 +325,14 @@ def _surface_record(
             ),
             "route_error": variant.route_error,
         }
-    layered_static = _is_layered_static(shader_material, roles)
     record["bindings"] = [
         _binding_record(
             repository,
             preferred_archives,
-            surface,
             subset,
             binding,
             role,
             blender_addon._shader_binding_route(variant, binding),
-            layered_static,
         )
         for binding, role in zip(shader_material.textures, roles)
     ]
@@ -368,14 +345,14 @@ def _definition_record(
     shader_database,
     definition,
     mesh_cache,
-    shader_uv_offsets,
+    shader_layouts,
 ):
     asset, parsed = _parsed_mesh(
         repository,
         definition,
         preferred_archives,
         mesh_cache,
-        shader_uv_offsets,
+        shader_layouts,
     )
     assignments = blender_addon._surface_assignments(
         parsed,
@@ -403,6 +380,7 @@ def _definition_record(
                 subset,
                 surface,
                 subset_match,
+                parsed.endian,
             )
             for subset, (surface, subset_match) in zip(
                 parsed.subsets,
@@ -534,6 +512,13 @@ def _map_summary(level_scene, definitions, terrain):
                 if material["key_match"]
             )
         ),
+        "colors": dict(
+            Counter(
+                material["color"]
+                for material in materials
+                if "color" in material
+            )
+        ),
         "bindings": len(bindings),
         "binding_roles": dict(
             Counter(binding["role"] for binding in bindings)
@@ -583,7 +568,7 @@ def _audit_map(repository, level_name, mesh_cache):
         level_scene,
         archives,
     )
-    shader_uv_offsets = blender_addon._shader_uv_offsets_by_mesh(
+    shader_layouts = blender_addon._shader_layouts_by_mesh(
         level_scene.meshes,
         shader_database,
     )
@@ -594,7 +579,7 @@ def _audit_map(repository, level_name, mesh_cache):
             shader_database,
             definition,
             mesh_cache,
-            shader_uv_offsets,
+            shader_layouts,
         )
         for definition in level_scene.meshes
     ]
@@ -686,6 +671,7 @@ def _aggregate(results, errors):
         "material_status",
         "surface_matches",
         "shader_key_matches",
+        "colors",
         "binding_roles",
         "route_status",
         "resolver_issues",
@@ -767,6 +753,8 @@ def main():
     output = Path(arguments.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     repository = AssetRepository(arguments.iso, arguments.cache)
+    if repository.needs_scan():
+        repository.scan()
     try:
         levels = discover_pc_levels(
             row["path"]

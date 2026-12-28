@@ -13,8 +13,32 @@ Sections added or changed since then were checked with the work they describe.
   `SP_04` from the disc, `MP_001`, `MP_009CQ`, and `NAM_MP_002CQ` from an
   installed copy, and BF1943 `CORAL_SEA`, `WAKE_ISLAND_S`, and `IWO_JIMA_S`. The
   BF1943 seven-database/five-map shader audit also passed.
-- On 2026-12-28, the map check passed for all 20 Vietnam maps; see
-  [Vietnam maps in Blender](#vietnam-maps-in-blender).
+- On 2026-12-28, after object shaders were decoded for BF1943 and for opacity and normal
+  maps, these passed: the ten asset checks above; the map check for `MP_001`, `MP_005`,
+  `MP_007`, and `SP_04` from the disc, for all five BF1943 maps, and for all
+  [20 Vietnam maps](#vietnam-maps-in-blender); and the PC map, vehicle, and prop audits and
+  the BF1943 shader audit.
+- Later that day, after BF1943 terrain shaders and matte surfaces were added, these passed
+  again: the map check for the same four PC maps and all five BF1943 maps, and the BF1943
+  shader audit, which now also decodes every terrain and decal program.
+- On the same day, all 15 BF1943 vehicle entities were imported in Blender 5.2, and every
+  material read its color from its shader. Only the two tanks have tracks. The hulls, tracks,
+  and cockpits of the M4 Sherman and Type 97 Chi-Ha were also compared with their shader
+  formulas one by one: UV sets, scales, decals, normal maps, opacity, and color space agree.
+  The track texture `ChiHa_Tracks_CM` has no sRGB bit, unlike that of the Sherman, and is
+  stored about half as bright, so reading it as linear data is right. No in-game image
+  was compared.
+- On the same day, BF1943 maps got their sun and sky. The map check passed for all five, and
+  now compares the weather state, sky, and sun direction. The view direction of glass was
+  corrected for objects away from the origin. The smoke test covers it, and a re-imported
+  AH-64 was rendered away from the origin. The map check passed again for the same four PC maps
+  from the disc, and for `MP_001`, `MP_009CQ`, and `NAM_MP_002CQ` from an installed copy.
+- On the same day, PC snow maps were put last in the search for the materials of single
+  assets. The nine PC asset checks passed on an installed copy with every archive indexed. So
+  did the vehicle audit, which now fails if tracks bind a snow texture, on that copy's 101
+  vehicle meshes and on the 62 of the disc. Only the tarpaulin of the truck binds one, also on maps without snow. The
+  old and the new order were compared for 2,412 meshes; see
+  [Material-database provenance and cache](shaders-and-materials.md#material-database-provenance-and-cache).
 - The BF1943 package-wide mesh/UV audit and the direct Japanese-infantry and
   Corsair imports were last run for the 2026-11-02 audit. They have not been
   repeated with later importer changes.
@@ -108,8 +132,7 @@ Package-wide bounded resource checks produced:
   | Composite | 53 | 49 |
 
 These results verify container access, cataloging, and broad resource parsing
-for that sample. They do not verify exact Xenos shader arithmetic, physical
-UV routing, source-renderer parity, other title updates/regions, Xbox BC2 map
+for that sample. They do not verify source-renderer parity, other title updates/regions, Xbox BC2 map
 or Granny compatibility, fragmented STFS files, PIRS game packages, or STFS
 cryptographic authenticity.
 
@@ -143,81 +166,46 @@ production audit reported:
 Missing or ambiguous keys are preserved as source diagnostics; no
 last-name-only fuzzy match is used.
 
-All five maps pass Blender 5.2.2 import, save, and reopen with 128-edge terrain
-previews and full source materials. These two also have recorded counts:
+The audit also checks the render state of every material, and the texture channels that
+the older coverage tracing finds:
 
-| Scene | Placements | Linked variants | Unique MeshData | Terrain tiles | Water | Source materials | Source images |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Coral Sea | 2,889 | 29 | 28 | 1 | 1 | 71 | 90 |
-| Iwo Jima | 3,672 | 111 | 109 | 13 | 1 | 263 | 210 |
+| Database | Materials | Alpha-tested | With a traced texture channel |
+|---|---:|---:|---:|
+| `CORAL_SEA` | 299 | 96 | 88 |
+| `GUADAL_CANAL` | 563 | 117 | 108 |
+| `IWO_JIMA_S` | 594 | 114 | 105 |
+| `WAKE_ISLAND_S` | 544 | 95 | 87 |
+| `WAKE_ISLAND_TUTORIAL` | 551 | 94 | 87 |
 
-Both retained linked instancing, nonempty terrain/water geometry, and the
-explicit `unsupported_xbox_shader_bytecode` diagnostic. Each retained two
-explicit texture-conversion failures, one for the still-unknown format code `5`
-and one for the code-13 sky.
-Iwo Jima additionally retained one source `missing_surface_shaders`
+Traced channels include noise that only fades by distance. No pixel shader fails to
+trace. In Blender, the opacity now comes from the decoded program, and no map reports
+`shader_alpha_unresolved`. See
+[BF1943 render state and coverage](shaders-and-materials.md#bf1943-render-state-and-coverage)
+and [Object shader colors](#object-shader-colors).
+
+All five maps pass Blender 5.2.2 import, save, and reopen with full source materials. The
+test checks these counts. Images include those of the ground:
+
+| Scene | Object materials | Source images |
+|---|---:|---:|
+| Coral Sea | 71 | 94 |
+| Guadalcanal | 237 | 215 |
+| Iwo Jima | 263 | 226 |
+| Wake Island | 228 | 215 |
+| Wake Island tutorial | 232 | 222 |
+
+All retained linked instancing and nonempty terrain/water geometry. On all five maps,
+every texture loads and every object shader is followed.
+Iwo Jima retained one source `missing_surface_shaders`
 diagnostic, for a gas cylinder whose two subsets are matched to database keys by
 name. These runs
 verify static scene construction, source material identity, texture
 selection, and persistence, not visual parity or exporter-safe Xbox shader
 semantics.
 
-A corrective Blender 5.2.2 run regenerated the three requested visual scenes:
-
-| Scene | Corrective evidence |
-|---|---|
-| Japanese infantry | 5 mesh objects, 147 bones, 5 source materials, and 17 packed source images; body/head color maps are Base Color, `_AO` maps are occlusion, and the LOD0 body uses byte-32/36 coordinates |
-| US Corsair | 24 source-part objects with default-state visibility, 4 materials, and 7 packed source images; `corsair_cm` uses byte-16 `UVMap`, decals use byte-20 `UV1`, and the repeated metal normal uses scale `(128, 64)` |
-| Coral Sea | 2,889 placements, 29 linked variants, 71 materials, 90 packed source images, and one 512-edge terrain tile; observed terrain span `179.770` m and adjacent-height p95 `2.457` m |
-
-All three files saved and reopened with their source images packed. Separate
-material-lit character/vehicle renders and a solid terrain overview were
-inspected locally. The Corsair atlas/insignia and Japanese uniform/skin
-textures are visibly mapped, and Coral Sea no longer has the byte-swapped
-spike field. These checks verify the named preview behavior; they do not claim
-source-renderer parity.
-
-A second 512-edge Coral Sea correction eliminated the previous 20
-`resolved bindings without color graph` states, but subsequent user review
-showed that role assignment alone was insufficient: every carrier binding
-still used byte 24, packed AO was read as red-only, and the opaque grayscale
-`wake` texture was incorrectly treated as RGBA color. A follow-up two-UV pass
-then routed palette and AO together through byte 28 and reconstructed
-`CombinedAOs` with `max(R,G,B)`; user review also disproved that pass.
-
-The current save/reopen run records 55 general resolved material graphs,
-14 `resolved verified BF1943 carrier graph` materials, and two
-`resolved heuristic BF1943 shoreline wake graph` materials. Persisted
-assertions and focused local previews verify:
-
-- every Japanese/US carrier subset retains byte-24/28/32 coordinates from its
-  linked stride-36 layout;
-- repeating color, normal, `US_details_512`, and generic-mask inputs use byte
-  24; AO uses byte 28; and `colorpick` uses byte 32;
-- `CombinedAOs` uses the exact blue/green/alpha/red channel selected by each
-  compiled surface program, while Japanese surfaces B/C preserve
-  `Jap_version_AO_01` as RGB color-vector modulation;
-- carrier `colorpick` multiplies source metal/wood color, matching the
-  compiled pixel-program arithmetic;
-- both shoreline meshes and all 40 placements use repeated byte-28 seabed,
-  byte-24 wake control, derived dithered opacity, and the descriptive
-  `BC2 Shoreline Wake` material name;
-- jetty placement `3011` routes every `_Df` binding as source color; and
-- skydome placement `2546` routes `sky_CS`, not `WavesMedium_02_C`, to Base
-  Color.
-
-Side-by-side local renders show why the packed secondary-interpolator order
-cannot be inferred from layout-record order alone. Byte-28 `colorpick`
-produces the reported broad palette bands. Byte-32 `colorpick` with byte-28
-AO restores the continuous Japanese wood deck and rising-sun marking plus the
-US deck lettering visible in source references. The packed AO atlas is no
-longer sampled with palette coordinates or collapsed with a channel maximum.
-The packed scene retained 2,889 placements, 29 linked mesh variants, 90
-source images, terrain adjacent-height p95 `2.457` m, and height span
-`179.770` m. This verifies the documented carrier coordinate/fetch path and
-implemented wake behavior on the named sample, not complete Xenos
-arithmetic, scrolling/flow behavior, exporter-safe semantics, or full
-source-renderer parity.
+On Coral Sea, the check also covers the materials of both carriers, the shoreline wakes, the
+skydome, and the jetty by name; see
+[Coral Sea carriers, wakes, and jetty](shaders-and-materials.md#coral-sea-carriers-wakes-and-jetty).
 
 ### Battlefield 1943 Granny
 
@@ -264,11 +252,13 @@ reopen against the counts recorded in `tests/blender_map_integration.py`:
 
 | Map | Placements | Mesh variants | Triangles | Heightfields | Images |
 |---|---:|---:|---:|---:|---:|
-| `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 208 |
-| `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 207 |
-| `SP_04` (snow, single-player) | 4,547 | 223 | 202,716 | 37 | 212 |
+| `MP_005` (sand) | 4,807 | 174 | 302,983 | 1 | 190 |
+| `MP_007` (snow) | 5,352 | 187 | 255,139 | 13 | 193 |
+| `SP_04` (snow, single-player) | 4,547 | 223 | 202,716 | 37 | 197 |
 
-Triangles count each mesh variant once. All mesh variants have custom normals
+Triangles count each mesh variant once. The image counts are lower than those of earlier
+versions, which loaded some textures twice with different color spaces; the same files are
+used. All mesh variants have custom normals
 after reopening.
 
 Overview renders were inspected but **not** compared with the game. They led to
@@ -276,7 +266,7 @@ two fixes: stretched placements caused by
 [misread transform floats](formats/terrain-and-dbx.md#numeric-values-in-float-fields),
 and `_Occ_RGB` masks shown as color. They also showed bright green rocks and
 tinted fences, because textures such as `MP007_CliffFace_C` hold packed channels
-that the game blends in its pixel shader. The importer now decodes those shaders.
+that the game blends in its pixel shader. The importer decodes those shaders since then.
 
 ### Vietnam maps in Blender
 
@@ -284,55 +274,44 @@ that the game blends in its pixel shader. The importer now decodes those shaders
 reopen with full materials and 1024-edge terrain. Each of the five maps has four
 versions, ending in `CQ`, `R`, `SDM`, and `SR`; the ranges cover them:
 
-| Map | Placements | Mesh variants | Heightfields | Images | Decal objects | Not decoded | Opacity unresolved |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `NAM_MP_002` | 2,996-3,054 | 120-123 | 13 | 167-171 | 1 | 14 | 7-9 |
-| `NAM_MP_003` | 2,811-2,817 | 99-100 | 13 | 107-111 | 1 | 3 | 7 |
-| `NAM_MP_005` | 3,184-3,192 | 137-139 | 1 | 156-161 | 0 | 8 | 1 |
-| `NAM_MP_006` | 4,207-4,225 | 115-117 | 13 | 151-156 | 1 | 2 | 3 |
-| `NAM_MP_007` | 3,010-3,031 | 114-116 | 13 | 143-148 | 1 | 5 | 3 |
+| Map | Placements | Mesh variants | Heightfields | Images | Decal objects |
+|---|---:|---:|---:|---:|---:|
+| `NAM_MP_002` | 2,996-3,054 | 120-123 | 13 | 154-157 | 1 |
+| `NAM_MP_003` | 2,811-2,817 | 99-100 | 13 | 103-106 | 1 |
+| `NAM_MP_005` | 3,184-3,192 | 137-139 | 1 | 149-153 | 0 |
+| `NAM_MP_006` | 4,207-4,225 | 115-117 | 13 | 146-150 | 1 |
+| `NAM_MP_007` | 3,010-3,031 | 114-116 | 13 | 137-141 | 1 |
 
-"Not decoded" and "Opacity unresolved" count the `object_shader_unsupported` and
-`shader_alpha_unresolved` diagnostics. Every map also reports one missing shader
+No map reports a color or an opacity that could not be read from the shader. Every map
+reports one missing shader
 key, and all except `NAM_MP_005` report three missing shader references. No object
 was left out because of its mesh. `NAM_MP_003CQ` starts two weather states at once
 (`weather_state_ambiguous`). The maps were not compared with the game.
 
-### PC object shader colors
+### Object shader colors
 
-**Verified (PC retail):** decoding the materials used by the 33 disc levels and by
-the 20 Vietnam levels gave these counts. They were read from an installed and
-patched copy:
+**Verified (PC retail and BF1943):** how many materials get their color from their own
+[shader program](shaders-and-materials.md#object-shaders). Counted are the materials that
+the maps place, not all in the databases:
 
-| Result | 33 levels | Vietnam |
-|---|---:|---:|
-| Color decoded | 15,115 | 3,867 |
-| Rejected: reads an unknown constant | 386 | 56 |
-| Rejected: no texture in the color | 252 | 72 |
-| No lit program | 535 | 308 |
-| **Total** | **16,288** | **4,303** |
+| Source | Materials | Read from the shader | Not read |
+|---|---:|---:|---|
+| 33 PC disc maps | 3,010 | 3,007 | `TimberBark1`, `TimberInside`, `TVFilter_shader_01` |
+| 62 PC vehicle meshes | 240 surfaces | all with a shader | 18 surfaces without one in the game data |
+| Five BF1943 maps | 1,031 | all | |
 
-Of the decoded colors, 264 and 2,356 read a
-[vertex value](shaders-and-materials.md#pc-vertex-values). Without vertex values and
-the removal of highlights, only 741 Vietnam materials (17 percent) decode, and
-14,855 of the others.
+In Blender, `MP_007` reports `object_shader_unsupported` for the two timber materials.
+`MP_001`, `MP_005`, `SP_04`, the BF1943 maps, and the Vietnam maps report none. No map
+reports `shader_alpha_unresolved`.
 
-This counts materials that decode, not colors checked against the game. In
-Blender, import, save, and reopen pass on these maps. "Not decoded" counts the
-`object_shader_unsupported` diagnostics:
+This counts programs that could be followed, not colors checked against the game. Renders
+were compared with the earlier version and with the shader arithmetic, and **not** with
+in-game images.
 
-| Map | Decoded color materials | Not decoded |
-|---|---:|---:|
-| `MP_001` | 395 | 19 |
-| `MP_005` | 310 | 17 |
-| `MP_007` | 362 | 18 |
-| `SP_04` | 413 | 17 |
-| `NAM_MP_002CQ` | 167 | 14 |
-
-Renders of the first four maps before and after this decoding was added show the green rocks, lilac fences,
-and yellow panels gone. They were **not** compared with in-game images. The
-distant `Vista_Fire` card on `MP_001` is still opaque, now white instead of
-green, because its opacity is not resolved.
+The tires, seats, and spare wheel of the BF1943 Willys jeep show the difference. Their
+shaders add a dark constant to a noise texture, and no texture has a color-like name. An
+earlier version chose textures by name and left these parts white. They are dark now, as the
+program computes them.
 
 ### PC `MP_001` complete-map foundation
 
@@ -358,15 +337,14 @@ transform counts, asset counts, and serialized enumeration order agree.
 The level DX11 database parser recovered 8,222 unique material keys from a
 26,905,158-byte resource with no trailing bytes.
 
-The Blender 5.2.2 integration scene was saved and reopened on 2026-12-27 with:
+The Blender 5.2.2 integration scene was saved and reopened on 2026-12-28 with:
 
 | Measurement | Result |
 |---|---:|
 | Linked placement objects | 5,380 |
 | Linked mesh datablocks | 211 |
 | Resolved shader database keys | 418 exact matches |
-| Connected Base Color graphs | 417 |
-| Native file-backed images available after reopen | 208 |
+| Native file-backed images available after reopen | 194 |
 | Matched visible subset slots | 485 of 485 |
 | Explicit unresolved subset slots | 0 |
 | Missing shader database keys | 0 |
@@ -378,11 +356,7 @@ The Blender 5.2.2 integration scene was saved and reopened on 2026-12-27 with:
 | Water topology | 569 of 569 vertices referenced by 1,013 triangles |
 
 The diagnostics Text has ten deduplicated nonvisual-reference descriptions
-covering the 24 raw nonvisual placements, 176 dynamic-transform descriptions,
-19 object shaders without a decoded color, and eight unresolved opacities.
-Three Ship System routes that an earlier version reported as unavailable now
-resolve, because their coordinate fields follow a moved tangent frame. There
-were no missing-shader, missing-texture,
+covering the 24 raw nonvisual placements. There were no missing-shader, missing-texture,
 texture-conversion, or unresolved-subset diagnostics.
 
 ### PC all-map structural/material audit
@@ -395,24 +369,26 @@ preparation policy as the importer:
 |---|---:|
 | Completed maps / structural errors | 33 / 0 |
 | Serialized placements | 192,022 |
-| Mesh/material variants | 6,508 |
+| Mesh/material variants | 6,509 |
 | Unique MeshData paths | 1,194 |
-| Assigned subsets / source surfaces | 14,553 / 19,494 |
-| Exact shader-key matches | 14,553 |
-| Texture bindings / missing assets | 61,352 / 0 |
+| Assigned subsets | 14,555 |
+| Exact shader-key matches | 14,555 |
+| Texture bindings / missing assets | 61,362 / 0 |
 | Shader route-analysis errors | 0 |
 | Heightfield paths / WaterMesh paths | 321 / 33 |
 | Terrain classes / source-textured classes | 223 / 184 |
 
-All 14,553 assigned subsets used suffix surface matching and exact shader
-keys. Binding roles were 4,805 color, 2,949 decal, 20,950 detail, 325
-environment, 5,537 mask, 1,346 noise, 12,482 normal, 12,215 occlusion, six
+All 14,555 assigned subsets used suffix surface matching and exact shader
+keys. Binding roles, which are custom properties and only matter for
+[fallback materials](shaders-and-materials.md#fallback-materials), were 4,805 color, 2,955
+decal, 20,950 detail, 325
+environment, 5,539 mask, 1,346 noise, 12,482 normal, 12,217 occlusion, six
 specular, and 737 unknown.
 
-Route evidence was 28,451 physical, 25,622 physical with dynamic transforms,
-7,032 semantic fallbacks, and 247 routes to vertex offsets not exposed by
-the mesh decoder. These last two classes are retained limitations, not audit
-failures. The resolver also reported 791 expected nonvisual references and two missing shader
+Route evidence was 28,478 with exact transforms, 25,853 with the UV field only, and
+7,031 without a route. No route names a vertex offset that the mesh decoder does not
+expose; before the [declared UV fields](formats/meshes.md#choosing-the-vertex-layout) were
+added, 247 did. The resolver also reported 791 expected nonvisual references and two missing shader
 references for the same unused MP_005 industry-skyline surface in the base
 and SR graphs.
 
@@ -462,19 +438,33 @@ The render-state word was checked in all 33 PC level databases, and the
 all-map audit compares it with the older name rule. Counts and explanations
 are in
 [PC render state and coverage](shaders-and-materials.md#pc-render-state-and-coverage).
-`MP_001` passes import, save, and reopen with traced coverage on 29 materials
-and eight `shader_alpha_unresolved` reports.
 
-The same audit corrected older totals on this page. Seven more assigned
-subsets and 33 more bindings are found than were recorded before; the code
-before this change gives the same new totals.
+### Several Blender windows on one cache
 
-### PC terrain layers and decals
+**Verified (Windows):** these runs started with an empty cache folder and imported at the
+same time, each in its own Blender:
 
-The survey built the terrain of all 33 PC maps in Blender 5.2.2. Of 1,104
-layer combinations in the 21 distinct terrain files with a level database, all
-but one decode, and so does every decal shader. The exception is `SP_01`
-`Grass_Default_Cliffs_area`. On `MP_005` (`Asphalt_Road`) and `MP_008`
+| Sources | Windows | Result |
+|---|---:|---|
+| PC disc: `MP_001`, `MP_005`, `MP_007`, `SP_04` | 4 | all complete, with the counts above |
+| BF1943: all five maps | 5 | all complete, with the counts above |
+| PC material audit, 33 maps in six parts | 6 | all complete |
+
+Before, such runs lost textures or stopped with a database error. Eight processes that
+opened 150 new catalogs together, without Blender, had no error either. See
+[Import performance](import-performance.md#repository-and-map-caches).
+
+### Terrain layers and decals
+
+**Verified (PC retail and BF1943):** all layer combinations decode, and so does every decal
+shader:
+
+| Source | Distinct terrain files | Layer combinations | Lit programs |
+|---|---:|---:|---:|
+| 33 PC disc maps | 23 | 1,182 | not counted |
+| Five BF1943 maps | 4 | 144, counted for each map | 284 |
+
+An earlier version built the terrain of all 33 PC maps in Blender 5.2.2. On `MP_005` (`Asphalt_Road`) and `MP_008`
 (`MP008_Road_Distant`), one decal section draws nothing in the game's own
 color pass and is skipped.
 
@@ -486,10 +476,17 @@ Counts checked by the save/reopen test:
 | `MP_005` | 50 (45) | 1 | 1 | 6,458 |
 | `MP_007` | 33 (29) | 1 | 2 | 7,896 |
 | `SP_04` | 29 (27) | 1 | 2 | 14,512 |
+| `CORAL_SEA` | 12 (5) | 0 | 0 | 0 |
+| `GUADAL_CANAL` | 34 (20) | 1 | 7 | 8,672 |
+| `IWO_JIMA_S` | 30 (16) | 1 | 7 | 2,134 |
+| `WAKE_ISLAND_S` | 34 (22) | 1 | 7 | 7,100 |
+| `WAKE_ISLAND_TUTORIAL` | 34 (22) | 1 | 7 | 7,100 |
 
 The smoke test renders generated nodes in Cycles and compares them with exact
 values. Renders of `MP_005`, `MP_007`, and `SP_04` were inspected: roads,
-tracks, snow, and cliffs are plausible and show no seams between cells. No
+tracks, snow, and cliffs are plausible and show no seams between cells. The same
+holds for renders of four BF1943 maps, all but the tutorial: sand, grass, cliffs,
+seabed, roads, and tire tracks meet without edges. No
 in-game reference was available, so agreement with the game is **unknown**.
 Straight gaps between outer tiles were also visible. They are closed since the
 last samples are placed on the tile bounds: `MP_009CQ` has 18 tile seams, all
@@ -511,6 +508,17 @@ compares it with the game's light formula.
 
 There was no in-game image to compare with, so overall brightness and the exact
 fog distances are **unknown**.
+
+### BF1943 sun and sky
+
+All five maps of the named package resolve a weather state and decode their Xbox sky
+program. For `CORAL_SEA`, `GUADAL_CANAL`, `IWO_JIMA_S`, and `WAKE_ISLAND_S`, the World was
+compared with a separate evaluation of the program at 4,320 directions each. The largest
+difference was 0.0011, and the 95th percentile 0.00005.
+
+The sun painted on the sky dome agrees with the lamp on the two maps where it stands out;
+see [Weather, sun, and sky](formats/weather.md#sun-direction). Renders look plausible in
+Cycles and EEVEE. The brightness was not compared with in-game images and is **unknown**.
 
 ## Verified resource samples
 
@@ -588,10 +596,10 @@ fog distances are **unknown**.
   material classes, and file-backed L8 Blender sampling.
 - Xbox `MP_001` terrain decals: 9 full, 2 group, and 20 spline records; 22
   level splines split into 20 Road, one River, and one Lake plane; full-decal
-  source mask bounds and densities preserved in DBX; the Xbox
-  `VisualTerrain`/BC4 atlas mapping is still unknown.
-- PC `VisualTerrain`: see
-  [PC terrain layers and decals](#pc-terrain-layers-and-decals).
+  source mask bounds and densities preserved in DBX; the
+  `VisualTerrain` of this Xbox BC2 disc has not been checked.
+- PC and BF1943 `VisualTerrain`: see
+  [Terrain layers and decals](#terrain-layers-and-decals).
 - Placement transforms: source column-major reconstruction, positive target
   determinants, and no former X/Z reflection.
 - `IND_SmallFactory`: sparse metal override merged over the complete default
@@ -678,10 +686,8 @@ fog distances are **unknown**.
   vertices/triangles. Its stride-48 composite declaration retains offsets
   24/28/32/40 as `UVMap`/`UV1`/`UV2`/`UV3`. Main color uses the nondegenerate
   byte-28 channel, with symbols, dirt, detail, and the 15x generic mask routed
-  through their shader-verified channels. Glass uses transmissive
-  Fresnel/dirt-mask opacity, Interior and CockpitInterior use their verified
-  dark diffuse scales, and Minigun Main uses `Symbols_Us` for color while
-  `MiniGun_C` green controls specular. Save/reopen retains every transform,
+  through their shader-verified channels. Glass, interior, and minigun take color and
+  opacity from their shaders. Save/reopen retains every transform,
   visibility state, and material graph and introduces no fabricated armature.
 - PC tracked-vehicle components: BMD3, M1A2, and T90 each contain two
   `TrackComponentData` instances that share one skinned mesh/skeleton pair and
@@ -715,9 +721,8 @@ fog distances are **unknown**.
   triangles. All ten LOD0 subsets retain the byte-32 part-selector declaration
   and coordinate offsets 24/28/36/40. Main and MainMetal use their verified
   normal, color, symbol, dirt, detail, and mask routes. The mask repeats 10x on
-  Main and 20x on MainMetal; an earlier version of this page gave 10x for both,
-  which the MainMetal shaders contradict. The 36-vertex, 20-triangle
-  `lod0_Windshields_Glass` surface uses transmissive view-angle opacity and
+  Main and 20x on MainMetal. The 36-vertex, 20-triangle
+  `lod0_Windshields_Glass` surface takes its view-dependent opacity from the shader and
   retains its graph after save/reopen.
 - PC vehicle declaration and shader survey: all 62 unique cataloged vehicle
   LOD0 MeshData resources parse: 21 type-0, nine type-1, and 32 type-2
@@ -739,27 +744,21 @@ fog distances are **unknown**.
   selector byte 40, and Zero Fighter/T90 primary byte 36 with selector byte
   48. These last four families exercise the topology-driven composite
   declaration resolver rather than path-specific exceptions.
-  The final audit reports zero implementation failures, 18 source-limit
-  records, eight opaque constant/control-style surfaces without a
-  texture-driven color graph, and 76 binding records without one provable
-  physical route. The latter include alternate-pass duplicates whose same
-  texture has another routed binding, semantic glass masks, animated
-  rotor/track variants, and HUD/control shaders. They remain explicitly
-  labeled fallbacks; they are not exporter-safe declarations.
+  The audit reports zero implementation failures, 18 source-limit
+  records, no surface with a shader whose color could not be read, and 76 binding records
+  without one provable physical route. The latter matter only for the custom properties.
 - PC Zero Fighter direct mesh-set import: four LOD0 subsets split into 24
   objects and 8,459 triangles with no material diagnostics. Every subset,
   including the one-part blurred rotor, retains the 36/40/44 coordinate
   declaration; the three multi-part subsets retain the byte-48 selector.
   MainBody, outer glass, and inner glass use nondegenerate byte-36 `UVMap`
-  data. Outer glass retains the sky binding as `ENVIRONMENT`, uses
-  transmission with Fresnel/mask opacity, and inner glass retains the
-  shader-observed `0.1` opacity scale. Geometry, UV metadata, roles, and both
-  glass graphs survive save/reopen.
+  data. Outer and inner glass take their opacity from the shader. The shader of the
+  blurred rotor writes zero opacity, so that part cannot be seen. Geometry, UV metadata, and
+  both glass graphs survive save/reopen.
 - PC Corsair direct mesh-set import: 24 objects and 7,198 triangles survive
-  save/reopen. Its source-specific SP_01 material maps `_CM` to Base Color,
-  retains the reflected cube binding as `ENVIRONMENT`, routes color and
-  normals through byte 24, decals through byte 28, and applies the
-  shader-derived `(128, 64)` repeat to the general normal.
+  save/reopen. Its SP_01 shader reads color and
+  normals through byte 24 and decals through byte 28, and repeats the general normal
+  `(128, 64)` times.
 - PC UAV direct mesh-set import: eight objects and 3,107 triangles survive
   save/reopen. Its compatible shader variant routes both `UAV_D` and
   `Dt_Dirt_002` through physical byte 28 (`UV1` for this declaration) and
@@ -785,7 +784,7 @@ for performance unless `--pack-images` is requested.
 ## Automated regression coverage
 
 The tests with made-up data need no game. How to run them is in
-[Development](development.md#tests-without-game-files). On 2026-12-28 all 171
+[Development](development.md#tests-without-game-files). On 2026-12-28 all 208
 unit tests and the Blender 5.2.2 smoke test passed.
 
 Current tests cover:
@@ -818,18 +817,11 @@ Current tests cover:
   selector;
 - the type-0 vehicle stride-48 byte-40 candidate without changing ordinary
   static declarations;
-- stride-keyed shader-layout UV candidates appended to existing map mesh
-  declarations while excluding verified composite part-selector fields;
+- the choice between vertex layouts of one size by normal, part index, and UV fields, and
+  the declared UV fields that are added, without composite part selectors;
 - topology-ranked little-endian stride-64 composite coordinates when bytes
   24/28 are degenerate, including exclusion of a byte-48 part selector and
   declaration propagation to a one-part subset;
-- verified AH60 Main/glass/interior/cockpit/minigun texture roles, UV channels,
-  shader constants, and Blender graph construction;
-- verified MI28 Main/MainMetal coordinate routes and color constants plus its
-  textureless transmissive glass graph;
-- semantic vehicle outer/interior glass graphs, including environment-role
-  preservation, transmission, linked opacity, window/windshield recognition,
-  and the interior scale;
 - synthetic block-5 shader layouts, RDEF dimensions, upper-bit binding slots,
   and bounded DXBC physical-coordinate provenance through packed components,
   swizzles, affine arithmetic, source modifiers, conditional zero branches,
@@ -854,12 +846,16 @@ Current tests cover:
   type;
 - catalogs of another schema version, interrupted scans, damaged catalog files,
   and the catalog rebuild;
+- several windows that open, scan, and index one empty cache together, and asset numbers
+  that stay the same when an archive is indexed again;
 - `expand.exe` arguments and messages when the cache path has characters outside
   the system code page;
 - levels with an unreadable reference, mesh, group, terrain, or weather record;
 - extracted files that keep equal paths from different archives apart;
-- PC RGBA16F DDS and EXR output, its explicit rejection on Xbox, and six-face
-  PC cube-map headers;
+- RGBA16F DDS and EXR output for PC and for tiled Xbox cube maps, its rejection
+  elsewhere, and six-face PC cube-map headers;
+- Xbox RGB565 output and its rejection on PC, and the sRGB bit in both byte orders;
+- packed Xbox normals;
 - eight-influence skin blocks and their exclusion from UV detection;
 - PC composite part lists without `lod0|` prefixes, and rejection of a list
   with a broken record;
@@ -886,6 +882,8 @@ Current tests cover:
 - synthetic DX11 shader material, texture binding, and `RDEF` resource-name
   parsing;
 - exact case-insensitive catalog lookup and path-based reads;
+- the order of shader databases, with PC snow maps last, unread databases left alone until
+  they are needed, and meshes that only snow maps have;
 - combined content-group, resource-type, and text filtering, duplicate-path
   collapsing, and LOD-variant hiding before pagination;
 - full and targeted archive indexing, per-archive failure recording, and
@@ -907,16 +905,20 @@ Current tests cover:
   parts are split;
 - PC render-state flags, and refusal of unknown or disputed states;
 - UV routes traced once, and only when read;
-- PC `VisualTerrain` layers, decals, and mask tiles, and rejection of damaged
-  records;
+- `VisualTerrain` layers, decals, and mask tiles in both byte orders, one-channel mask
+  textures, and rejection of damaged records;
 - terrain, decal, and object color recovery from synthetic shaders, including
-  vertex values, cube maps, highlights, rejected vertex fields, and missing
-  textures;
-- weather state choice, sun direction, light, sky, and fog values.
+  vertex values, cube maps, highlights, matte, black, and hidden surfaces, normal maps,
+  opacity, constants found by name, rejected vertex fields, and missing textures;
+- Xenos programs: control flow, vector and scalar operations, fetches, constants, and
+  interpolators, and rejection of unknown ones;
+- weather state choice, sun direction, light, sky, and fog values, and the choice of the
+  Xbox sky program without volume clouds.
 
 See [`tests/test_core.py`](../tests/test_core.py),
 [`tests/test_cache.py`](../tests/test_cache.py),
-[`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), and
+[`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py),
+[`tests/test_xenos.py`](../tests/test_xenos.py), and
 [`tests/test_weather.py`](../tests/test_weather.py).
 
 The [Blender smoke test](../tests/blender_smoke.py) checks bulk topology
@@ -928,8 +930,8 @@ layer families, explicit unknown-layer fallback, the pure-Python mesh
 fallback, native file-backed DDS loading,
 combined subset material indices and secondary UV layers (including Blender's
 degenerate-face cleanup), linked map instances, placement matrices, map
-texture roles, layered OcRGB/detail construction, and the verified DXT5nm node
-graph. It covers texture files named by content, Channel Packed alpha, normal
+texture roles, and materials with color, opacity, blending, and normal maps from decoded
+shaders. It covers texture files named by content, Channel Packed alpha, normal
 maps on their own UV layer, material slots of repeated map meshes, undo
 registration, one-shot scan options, and BF1943 character, prop, and terrain
 imports. It also checks character texture-role selection, the character normal
@@ -976,9 +978,9 @@ discovery incomplete.
 
 The checks with real game files are listed in
 [Development](development.md#tests-with-your-own-game-files). The import checks
-also choose the source, index, and import through the operators. Several Blender
-processes can share one cache: three BF1943 maps imported at the same time
-(`CORAL_SEA`, `WAKE_ISLAND_S`, and `IWO_JIMA_S`) all give their expected counts.
+also choose the source, index, and import through the operators. They can share one cache
+and run at the same time; see
+[Several Blender windows on one cache](#several-blender-windows-on-one-cache).
 
 The retail-wide material audit fails on structural map errors, unresolved
 assigned materials, non-exact shader keys, missing indexed textures, shader-route
@@ -1029,10 +1031,10 @@ These behaviors are useful but need broader format research:
 - Topology- and range-based BF1943 big-endian UV selection. Four-byte-aligned
   candidates with fewer than 25% nondegenerate sampled UV triangles are
   rejected. The complete 1,209-resource package parses and the named Japanese
-  infantry/Corsair corrections are visually verified. The carrier is a
-  narrower exception whose three UV fields and routes are verified from its
-  linked layout and compiled programs; general big-endian layouts remain
-  heuristic.
+  infantry/Corsair corrections are visually verified. Where a shader is known, its layout
+  adds the declared fields, and the decoded program reads the right one. Which field
+  becomes the first UV map remains heuristic.
+- Search for packed normals in big-endian meshes, checked on BF1943 only.
 - Skinned vertex influence offsets.
 - The order of PC coordinate fields for the main UV layer. The field positions
   are verified; which one is best for color depends on the shader.
@@ -1062,9 +1064,12 @@ These behaviors are useful but need broader format research:
 - Small FbRB declared-payload discrepancy tolerance.
 - Binary DBX 32-bit integer-versus-float rendering.
 - Grouped Xbox mip handling currently recovers only the base surface.
-- DXT5nm decode and normal strength outside the MedKit, AmmoBox, and PC character
-  shaders, including BF1943 characters.
-- Name-based cutout classification where no PC render state exists, and the
+- Color and normal map of the few object shaders that
+  [cannot be followed](shaders-and-materials.md#what-cannot-be-followed), and which lit
+  variant of a shader is read.
+- Strength and sharpness of highlights, for characters by texture name. Whether a surface
+  has one is read from its shader.
+- Blend mode 5, name-based cutout classification where no render state exists, and the
   Blender dithered-alpha approximation.
 - Index-based subset-to-surface fallback when normalized names do not match.
 - Terrain detail-repeat scale and semantic filename-family selection. The
@@ -1077,15 +1082,12 @@ naive alternative choose incorrectly.
 
 ## Unsupported or incomplete areas
 
-- Full vertex declarations, Xbox normals, tangents, colors, and exporter-safe
+- Import of stored tangents, and exporter-safe
   semantics for topology-resolved composite coordinate layouts.
-- Complete shader arithmetic, constants, swizzles, UV sources, and all texture
-  semantics.
+- Highlights, reflections of the surroundings, distance fades, and other lighting terms of
+  object shaders.
 - Xbox BC2 whole-map assembly and source-backed Xbox BC2/PS3 mesh-set
-  materials. BF1943 whole maps and direct descriptor-backed mesh sets use
-  their verified version-117 material keys and texture bindings. The BF1943
-  carrier has a verified base/palette/AO fetch path; complete Xenos arithmetic
-  and general physical UV routing remain unsupported.
+  materials.
 - PS3 disc/source support and texture validation. Recognizing the
   `Ps3Texture` type name is not verified native support.
 - Xbox BC2 and PS3 Granny skeleton/model and animation conversion. BF1943 Xbox
@@ -1100,10 +1102,9 @@ naive alternative choose incorrectly.
 - Full DBX type coverage and lossless round trip.
 - Nonstatic level systems such as effects, game logic, lights, sound,
   animation, changing destruction states, and collision.
-- Console weather, PC cloud planes, fog, and exposure.
-- Console terrain blending and decals, PC terrain normal maps, undergrowth,
-  in-game comparison of terrain, and lossless terrain
-  writing.
+- Weather of Xbox BC2 and PS3, cloud planes, fog, and exposure.
+- Terrain normal maps, undergrowth, in-game comparison of terrain, lossless terrain
+  writing, and terrain blending of Xbox BC2 and PS3.
 - Exact WaterMesh shader reproduction.
 - Audio, SWF, Bink, physics, and most other resource decoders.
 - FbRB writing and repacking.

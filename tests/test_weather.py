@@ -9,7 +9,12 @@ from bc2_frostbite_importer.core.dbx import DbxDocument, DbxElement
 from bc2_frostbite_importer.core.errors import CorruptDataError
 from bc2_frostbite_importer.core.shadergraph import sky_surface
 from bc2_frostbite_importer.core.weather import read_weather, sun_direction
-from test_core import _dxbc_immediate
+from test_core import (
+    _dxbc_immediate,
+    _xenos_alu,
+    _xenos_fetch,
+    _xenos_shader,
+)
 from test_visual_terrain import (
     ADD,
     LT,
@@ -200,6 +205,11 @@ class WeatherTests(unittest.TestCase):
         self.assertEqual(weather.fog_points[0], (0.25, 0.5))
         self.assertEqual(weather.view_distance, 2000.0)
         constants = weather.sky_constants
+        # Nothing stands in front of the sky, for PC and Xbox programs.
+        far, near = constants[0][:2]
+        x, y, z, w = constants[1]
+        self.assertGreaterEqual(z + w, 1.0)
+        self.assertGreaterEqual((w / -z / (x + y) - near) / (far - near), 1.0)
         self.assertEqual(constants[2], (0.25, 0.0, 0.0, 0.0))
         self.assertEqual(constants[4], (0.5, 0.25, 1.0, 2.0))
         # Small whole-number words are tiny floats, as in every float field.
@@ -279,6 +289,53 @@ class SkyShaderTests(unittest.TestCase):
             sky_surface(shaders, self.CONSTANTS, {0, 1})
         with self.assertRaisesRegex(CorruptDataError, "unknown value"):
             sky_surface(shaders, {}, set())
+
+    def test_reads_the_xbox_program_without_volume_clouds(self):
+        multiply, execute_end = 1, 2
+        same, first = (0, 1, 2, 3), (0, 0, 0, 0)
+
+        def shader(*textures):
+            return _xenos_shader(
+                (
+                    execute_end,
+                    (
+                        _xenos_fetch(1, 0),
+                        _xenos_alu(
+                            multiply,
+                            (0, same, ""),
+                            (1, first, ""),
+                            vector=(0, 0x7),
+                        ),
+                        _xenos_alu(
+                            multiply,
+                            (0, same, ""),
+                            (6, first, "c"),
+                            vector=(0, 0x7),
+                        ),
+                        _xenos_alu(
+                            multiply,
+                            (0, same, ""),
+                            (2, first, "c"),
+                            vector=(0, 0x7),
+                            export=True,
+                        ),
+                    ),
+                ),
+                inputs={0: 0},
+                samplers=dict(enumerate(textures)),
+                constants={2: ("colorScale", 1), 4: ("constants", 3)},
+            )
+
+        plain = shader("sampler_DepthBuffer")
+        clouds = shader("sampler_DepthBuffer", "sampler_g_volTexture")
+        surface = sky_surface((clouds, plain), self.CONSTANTS, set())
+        self.assertEqual(
+            [repr(channel) for channel in surface.color],
+            [f"mul(direction({axis}), 0.5)" for axis in range(3)],
+        )
+        for shaders, textures in (((clouds,), set()), ((plain,), {0})):
+            with self.assertRaisesRegex(CorruptDataError, "No sky shader"):
+                sky_surface(shaders, self.CONSTANTS, textures)
 
 
 if __name__ == "__main__":

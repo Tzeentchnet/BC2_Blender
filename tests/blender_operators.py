@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import addon_utils
 import bpy
@@ -23,6 +23,120 @@ INSTALLED_EXTENSION = "bl_ext.user_default.bc2_frostbite_importer"
 # The checkout stays importable, for tests that read source data themselves.
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def uv_maps_of(node) -> set[str]:
+    """Names of the UV maps that decide where an image node samples."""
+    if node.type == "UVMAP":
+        return {node.uv_map}
+    return {
+        name
+        for socket in node.inputs
+        for link in socket.links
+        for name in uv_maps_of(link.from_node)
+    }
+
+
+def _socket_values(socket, uv) -> tuple[float, ...]:
+    """Values of an input when every UV map holds ``uv``."""
+    if not socket.is_linked:
+        value = socket.default_value
+        return tuple(value) if hasattr(value, "__len__") else (value,)
+    link = socket.links[0]
+    node = link.from_node
+    if node.type == "UVMAP":
+        return (*uv, 0.0)
+    if node.type not in {"SEPXYZ", "COMBXYZ", "MATH", "VECT_MATH"}:
+        raise ValueError(f"{node.type} is no plain texture coordinate")
+    inputs = [
+        _socket_values(item, uv)
+        for item in node.inputs
+        if item.enabled
+    ]
+    if node.type == "SEPXYZ":
+        return (inputs[0]["XYZ".index(link.from_socket.name)],)
+    if node.type == "COMBXYZ":
+        return tuple(value for (value,) in inputs)
+    return tuple(
+        {
+            "ADD": lambda a, b: a + b,
+            "SUBTRACT": lambda a, b: a - b,
+            "MULTIPLY": lambda a, b: a * b,
+            "MULTIPLY_ADD": lambda a, b, c: a * b + c,
+        }[node.operation](*values)
+        for values in zip(*inputs)
+    )
+
+
+def uv_scale_of(node) -> tuple[float, float] | None:
+    """How often an image repeats per UV unit, or None if that varies."""
+    try:
+        start, end = (
+            _socket_values(node.inputs["Vector"], uv)
+            for uv in ((0.0, 0.0), (1.0, 1.0))
+        )
+    except ValueError:
+        return None
+    return tuple(round(b - a, 4) for a, b in zip(start[:2], end))
+
+
+def sampled_textures(material) -> dict[str, set]:
+    """UV map and repeats of the textures that a material uses, by name."""
+    textures = {}
+    for node in material.node_tree.nodes:
+        if (
+            node.type != "TEX_IMAGE"
+            or node.image is None
+            or not any(output.is_linked for output in node.outputs)
+        ):
+            continue
+        name = PurePosixPath(node.image["bc2_asset_path"]).name
+        textures.setdefault(name.casefold().removesuffix(".res"), set()).add(
+            (*sorted(uv_maps_of(node)), uv_scale_of(node))
+        )
+    return textures
+
+
+def color_status(addon, shader_material, layouts, variant) -> str:
+    """How a shader gives its color, or why it cannot be followed.
+
+    ``addon`` is the ``blender_addon`` module that is being checked.
+    """
+    state = shader_material.render_state(variant)
+    _, surface, lit, problem = addon._shader_surface(
+        shader_material, layouts, state is not None and state.transparent
+    )
+    if surface is None:
+        return problem or "no program draws a color"
+    if surface.color is None:
+        return surface.problem
+    return "decoded" if lit else "decoded unlit"
+
+
+def decoded_problems(material, *, normal=True, glass=False) -> list[str]:
+    """How a material differs from one that follows its shader program."""
+    if material is None:
+        return ["missing"]
+    shader = next(
+        node
+        for node in material.node_tree.nodes
+        if node.type == "BSDF_PRINCIPLED"
+    )
+    checks = {
+        "status": (
+            material.get("bc2_material_status") == "resolved material graph"
+        ),
+        "color": str(material.get("bc2_color_model")).startswith("decoded "),
+        "normal": not normal
+        or material.get("bc2_normal_model") == "decoded pixel shader"
+        and shader.inputs["Normal"].is_linked,
+        "opacity": not glass
+        or shader.inputs["Alpha"].is_linked
+        and material.surface_render_method == "DITHERED"
+        and material.get("bc2_alpha_mode")
+        == "source blend on decoded opacity",
+    }
+    return [name for name, passed in checks.items() if not passed]
 
 
 class NewData:
@@ -185,12 +299,10 @@ class OperatorSession:
     def select(self, path: str, archive: str | None = None):
         """Find an asset in the browser and make its row the active one."""
         settings = self.settings
-        settings.content_group = "ALL"
-        settings.category = "ALL"
-        settings.search = path
+        # Changing a filter lists the assets again, as in the sidebar.
+        self._run(bpy.ops.bc2.set_filters, search=path)
         settings.hide_lod_variants = False
         settings.collapse_virtual_paths = archive is None
-        self._run(bpy.ops.bc2.refresh_assets)
         while True:
             for index, item in enumerate(settings.assets):
                 if item.path.casefold() == path.casefold() and (

@@ -29,13 +29,18 @@ from .installed import find_installed_root, folder_fingerprint
 from .io import (
     cache_output,
     copy_exact,
+    is_cached,
     read_exact,
     safe_cache_name,
     source_fingerprint,
 )
 from .shaderdb import ShaderDatabase, parse_shader_database
-from .source import DiscSource, detect_source
+from .source import PC_SOURCE_KINDS, DiscSource, detect_source
 
+
+# Shader databases of PC maps in the snow name at least 142 materials after
+# snow, and those of all other maps at most five.
+_SNOW_MAP_MATERIALS = 50
 
 ProgressCallback = Callable[[int, int, str], None]
 CancelCallback = Callable[[], bool]
@@ -123,41 +128,27 @@ class AssetRepository:
         self._payload_path_cache.clear()
         self._inflated_bytes.clear()
         self._shader_database_cache.clear()
-        self.catalog.reset(self.image_path, self.kind)
-        archive_ids: list[int] = []
-        for archive in archives:
-            archive_ids.append(self.catalog.upsert_archive(archive))
-        # Only a complete archive list counts as scanned.
-        self.catalog.set_source_fingerprint(self.fingerprint)
+        self.catalog.replace_archives(
+            self.image_path, self.kind, self.fingerprint, archives
+        )
         if not self.indexes_archives_during_scan:
             if progress:
                 progress(len(archives), len(archives), "PC archive catalog ready")
             return []
-        total = len(archive_ids)
-        failures: list[tuple[str, str]] = []
-        for position, archive_id in enumerate(archive_ids, 1):
-            if cancelled and cancelled():
-                break
-            row = self.catalog.archive(archive_id)
-            try:
-                self.index_archive(archive_id)
-            except (BC2Error, OSError) as exc:
-                self.catalog.set_archive_error(archive_id, str(exc))
-                failures.append((row["path"], str(exc)))
-            if progress:
-                progress(position, total, row["path"])
-        return failures
+        return self.index_all_archives(progress, cancelled)
 
     def index_archive(self, archive_id: int) -> int:
         archive = self.catalog.archive(archive_id)
         if not archive:
             raise ExtractionError(f"Unknown archive id: {archive_id}")
+        if archive["indexed"]:
+            return int(archive["asset_count"])
         locator = json.loads(archive["locator"])
         with self.source.open_archive(locator) as stream:
             info = read_fbrb(stream)
         self._archive_info_cache[archive_id] = info
         self._shader_database_cache.clear()
-        self.catalog.replace_archive_assets(
+        self.catalog.add_archive_assets(
             archive_id,
             info.entries,
             info.payload_offset,
@@ -173,6 +164,11 @@ class AssetRepository:
         mesh_path: str | None = None,
         shader_partitions: tuple[str, ...] = (),
     ):
+        """Yield shader databases, the most likely source of a mesh first.
+
+        PC maps in the snow come last. They have snowy versions of materials
+        that other maps share, for example white tank tracks.
+        """
         source_kind = getattr(
             getattr(self, "source", None),
             "kind",
@@ -228,7 +224,57 @@ class AssetRepository:
                 add(asset)
         for asset in databases:
             add(asset)
-        return tuple(ordered)
+        if source_kind not in PC_SOURCE_KINDS or (
+            mesh_path and self._only_on_snow_maps(mesh_path, databases)
+        ):
+            yield from ordered
+            return
+        # Whether an unread database belongs to a snow map is only known once
+        # it is read, so this waits until the caller asks for it.
+        on_snow_maps = []
+        for asset in ordered:
+            if self._is_from_snow_map(int(asset["id"])):
+                on_snow_maps.append(asset)
+            else:
+                yield asset
+        yield from on_snow_maps
+
+    def _is_from_snow_map(self, database_id: int) -> bool:
+        if not self.catalog.shader_database_recorded(database_id):
+            self.read_shader_database(database_id, material_keys=())
+        return (
+            self.catalog.count_shader_materials(database_id, "snow")
+            >= _SNOW_MAP_MATERIALS
+        )
+
+    def _only_on_snow_maps(self, mesh_path: str, databases) -> bool:
+        """Whether every copy of a mesh is in the folder of a snow map."""
+
+        def folder(archive_path):
+            return str(archive_path).casefold().rpartition("/")[0]
+
+        by_folder: dict[str, list[int]] = {}
+        for asset in databases:
+            by_folder.setdefault(folder(asset["archive_path"]), []).append(
+                int(asset["id"])
+            )
+        # Archives that several maps share have no shader database.
+        maps = [
+            by_folder.get(name, ())
+            for name in {
+                folder(asset["archive_path"])
+                for asset in self.catalog.assets_by_path(mesh_path)
+            }
+        ]
+        return (
+            bool(maps)
+            and all(maps)
+            and all(
+                self._is_from_snow_map(database_id)
+                for map_databases in maps
+                for database_id in map_databases
+            )
+        )
 
     def read_shader_database(
         self,
@@ -340,8 +386,6 @@ class AssetRepository:
         archive = self.catalog.archive_by_path(path)
         if not archive:
             raise ExtractionError(f"Frostbite archive is not on this disc: {path}")
-        if archive["indexed"]:
-            return int(archive["asset_count"])
         return self.index_archive(int(archive["id"]))
 
     def _cached_payload_path(
@@ -362,10 +406,7 @@ class AssetRepository:
             / "payloads"
             / safe_cache_name(archive_path, ".payload")
         )
-        if (
-            destination.exists()
-            and destination.stat().st_size == info.payload_size
-        ):
+        if is_cached(destination, info.payload_size):
             self._payload_path_cache[archive_id] = destination
             return destination
         return None
@@ -563,10 +604,7 @@ class AssetRepository:
             destination_path = (
                 self.source_cache / "assets" / safe_cache_name(identity, suffix)
             )
-            if (
-                destination_path.exists()
-                and destination_path.stat().st_size == asset["size"]
-            ):
+            if is_cached(destination_path, int(asset["size"])):
                 return asset, destination_path
         else:
             destination_path = Path(destination)

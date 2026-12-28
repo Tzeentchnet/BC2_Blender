@@ -11,12 +11,20 @@ they describe.
 On 2026-12-21 the 132 dependency-free tests, the Blender 5.2.2 factory-startup
 smoke test, and the retail `MP_001`, AH60, and MI28 integrations passed. Other
 numeric retail results remain recorded evidence from the named Blender
-5.2/5.2.2 runs.
+5.2/5.2.2 runs. The sections on object shaders, render states, and BF1943 were rewritten and
+checked on 2026-12-28.
 
 The terms **verified**, **implemented**, **heuristic**, and **unknown** follow
 the [documentation confidence labels](README.md#confidence-labels). The full
 validation inventory and current unsupported boundaries are in
 [Validation and unknowns](validation-and-unknowns.md).
+
+> **Highlights and sky reflections are not captured in all materials at this time.** This
+> applies to both games. Color, transparency, and bumps come from the game's shaders, but the
+> shine of most glossy materials is Blender's default. It can look more even, grayer, or, at
+> flat angles, brighter than in the game. Surfaces without any shine in the game, such as
+> leaves and wood, are matte in Blender too. See
+> [Reflections and highlights](#reflections-and-highlights).
 
 ## Why shader inspection is required
 
@@ -33,14 +41,10 @@ database entries determine:
 The material importer performs mesh-to-shader-database association for
 resolved PC complete-map, character, vehicle, and direct rigid/tree surfaces;
 BF1943 complete-map surfaces; and BF1943 direct mesh sets with deterministic
-descriptor surfaces. It preserves every recovered binding and builds
-source-driven Blender graphs. PC DX11 records additionally expose reflected
-resource names, dimensions, variants, and bounded UV-route analysis. This is
-not equivalent to recovering arbitrary shader arithmetic: the MedKit
-`plastic` surface below remains the only path whose complete detail-normal
-calculation has been reproduced exactly. Most PC object colors are decoded
-separately; see [PC object shader colors](#pc-object-shader-colors). Xbox
-compiled shader arithmetic is not interpreted.
+descriptor surfaces. It preserves every recovered binding and reads the
+[shader programs](#object-shaders) of the surface for its color, opacity, and
+normal map. It does this for PC DX11 and for BF1943 Xbox shaders. Texture names
+decide only where a program cannot be followed.
 
 ## Import material modes
 
@@ -107,16 +111,16 @@ The structure is:
    A vertex record additionally ends with a big-endian element count,
    `12 * count` bytes, and 16 bytes of declaration metadata.
 6. Programs: big-endian count plus fixed 48-byte records. Record-relative
-   offsets `0x20` and `0x24` select vertex and pixel shaders; `0x28` and
+   offsets `0x10` and `0x14` hold the
+   [render state and alpha reference](#bf1943-render-state-and-coverage);
+   `0x20` and `0x24` select vertex and pixel shaders; `0x28` and
    `0x2C` select parameter blocks. A second equal count introduces 92-byte
    Xbox program keys: entry, fragment, and layout references occupy the first
    48 bytes and 44 permutation bytes follow.
-7. Vertex layouts: a big-endian count plus 89-byte records. Their 16-byte
-   references are validated against program keys and mesh-part names. The
-   partial reader retains the declared stride and verified code-6 UV elements
-   with physical byte offsets; all unknown elements remain opaque. The
-   internal declaration blob uses mixed/little-endian fields and is not
-   presented as a complete Xbox vertex-semantic specification.
+7. Vertex layouts: a big-endian count plus 89-byte records, like the
+   [PC records](#pc-vertex-layout-records) but with Xbox format codes. Their
+   16-byte references are validated against program keys and mesh-part names.
+   Records with an unknown format are rejected. None occurs in the seven databases.
 8. Three name maps (entry, fragment, and mesh part) contain a big-endian count
    followed by NUL-terminated names and 16-byte references. Entry groups then
    map each entry reference to a big-endian count and big-endian `uint16`
@@ -125,15 +129,79 @@ The structure is:
 The parser checks every shader, program, parameter, table, layout, fragment,
 entry, and group reference. Every program must belong to exactly one entry
 group, and the entry named by its 92-byte key must agree. Synthetic fixtures
-cover the mixed binding value, declaration tail, 92-byte key, unsafe count,
-program-index, and key-count failures.
+cover the mixed binding value, declaration tail, 92-byte key, render state,
+unsafe count, program-index, and key-count failures. Made-up Xenos programs cover
+the coverage tracer.
 
 Program offset `0x2C` is the material parameter block in every inspected
 program with textures; offset `0x28` added no texture in any of the 17,697
-program records across the seven resources. Materials merge the texture records from all programs linked to their exact
-entry. Xbox variants retain their program, shader, parameter-group, and
-partial-layout links. Binding parameter names and dimensions are not
-fabricated, and the Xenos bytecode is not passed to the PC DXBC analyzer.
+program records across the seven resources. Materials merge the texture records from
+all programs linked to their exact entry. Xbox variants retain their program,
+shader, parameter-group, and partial-layout links. The arithmetic of the programs is
+described under [Object shaders](#object-shaders).
+
+### BF1943 render state and coverage
+
+**Verified on the named BF1943 package and implemented.** The program records
+hold the same render-state word as the
+[PC records](#pc-render-state-and-coverage), at the same offsets. Offsets are
+relative to the 48-byte record, and all values are big-endian:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| `0x00` | 16 bytes | reference |
+| `0x10` | `uint32` | render-state flags, with the PC bit meanings |
+| `0x14` | `uint32` | alpha reference, 0 to 255 |
+| `0x18` | `uint32` | **unknown**; almost every record has its own value |
+| `0x1C` | `uint32` | 0 in every level program |
+
+Evidence from the 17,647 programs of the five level databases:
+
+- No bit outside the known PC set occurs. The usual values are `0x180` (opaque),
+  `0x190` (alpha test), and `0x1D0` (alpha test, two-sided).
+- The variants of a material never disagree, and none of the 841 different
+  material keys has another state or other coverage in another level.
+- The alpha references are sensible for their materials: 127 (0.5) for palm
+  fronds, 76 (0.3) and 51 (0.2) for acacia, and 25 (0.1) for beech leaves.
+
+The console compares the alpha of the first pixel shader output with the
+reference. [`core/xenos.py`](../bc2_frostbite_importer/core/xenos.py) follows that
+alpha, and any kill instruction, back to texture slots and channels. This trace is the
+fallback where the [arithmetic](#object-shaders) cannot be followed. The pixel shaders are
+big-endian containers with the magic `0x102A1100`:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| `0x04`, `0x08` | `uint32` | offset and size of the physical part |
+| `0x18` | `uint32` | offset of the shader header |
+| header + `0x00`, `0x04` | `uint32` | offset of the microcode in the physical part, and its size |
+
+A value written under a condition, or in code that a forward jump can skip, adds
+its channels to the earlier ones. Loops, calls, and backward jumps are rejected as
+unsupported; none occurs. All 3,797 pixel shaders of the five levels trace without an
+error.
+
+| Source state | Material keys | Name rule used before |
+|---|---:|---|
+| Opaque | 622 | matched 123, mostly ground shaders with "grass" in the name |
+| Alpha test on a texture channel | 94 | missed 73 |
+| Blended or decal flag | 95 | missed 90 |
+| Alpha test for distance fade only | 30 | matched 2 |
+
+The traced channels are:
+
+- **Color alpha** for all leaves, fronds, bushes, and tree billboards, and for
+  infantry hair and tank tracks.
+- **Mask red** (`_Gm`) for razor wire, chain-link fences, broken wood, and the holes
+  in `DetailsMetal`.
+- **Noise only, or none** for bark, which stays opaque.
+
+Coverage is then applied by the
+[same steps as on PC](#pc-render-state-and-coverage). A palm frond's shader is named
+`Frond`, which the older name rule did not know, so palms had solid leaf cards.
+
+Tree materials were compared with the previous importer in Blender, not with the
+game.
 
 ### BF1943 map material coverage
 
@@ -153,127 +221,53 @@ resource in the selected level/common archive family. Missing or ambiguous
 material keys remain explicit magenta diagnostics; the importer does not use
 last-name fuzzy matching across meshes. Two gas cylinder meshes name no surface at
 all and are [matched by name](formats/levels-and-maps.md#direct-placement-chain)
-within the keys of their exact mesh. Texture roles, Blender node arithmetic, UV channel,
-and repeat scale remain clearly labeled preview heuristics when Xbox bytecode
-does not supply verified semantics. Each BF1943 map records one
-`unsupported_xbox_shader_bytecode` diagnostic for that narrower limitation;
-the database and its texture bindings are no longer marked unsupported.
+within the keys of their exact mesh.
+
+On the five maps, all 1,031 distinct materials get their color from the
+[shader program](#object-shaders).
 
 Blender 5.2.2 full-material save/reopen validation produced:
 
-| Scene | Source materials | Source images | Explicit texture failures |
-|---|---:|---:|---:|
-| Coral Sea | 71 | 90 | 2 |
-| Iwo Jima | 263 | 210 | 2 |
+| Scene | Source materials | Source images |
+|---|---:|---:|
+| Coral Sea | 71 | 94 |
+| Guadalcanal | 237 | 215 |
+| Iwo Jima | 263 | 226 |
+| Wake Island | 228 | 215 |
+| Wake Island tutorial | 232 | 222 |
 
-The two failures in each scene are a format-code-5 texture, whose 16-bit
-channel layout remains unknown, and the RGBA16F sky cube map (code `13`), which
-is only verified on PC. Other decoded
-materials survive save/reopen with binding metadata and file-backed images.
-These results establish source-backed material identity and texture
-selection, not visual parity with the original Xbox renderer.
+All textures of these maps load. Terrain materials are not counted, but their images are. These results establish source-backed material
+identity and texture selection, not visual parity with the original Xbox renderer.
 
-#### Coral Sea role-correction evidence
+#### Coral Sea carriers, wakes, and jetty
 
-**Implemented and verified on the named BF1943 package.** A second Coral Sea
-save/reopen run checked the reported carrier, shoreline-wake, jetty, and
-skydome placements by their source enumeration rather than adding
-placement-name exceptions. The shared role rules now interpret these observed
-families as follows:
+**Verified on the named BF1943 package.** Earlier versions rebuilt these surfaces
+with hand-made graphs, whose texture roles and UV channels were worked out from
+renders. They are now read from the shaders. A save/reopen test checks every
+placement, and the decoded programs confirm or correct the earlier findings:
 
-| Observed binding family | Blender preview role | Evidence |
-|---|---|---|
-| Jetty `_Df` | color | All three placement `3011` surfaces retain their source diffuse graph |
-| `_Gm` | mask | The carrier's generic mask remains on its repeating byte-24 coordinate |
-| `colorpick` | palette | Carrier palette color multiplies repeating metal/wood color through byte-32 `UV2` |
-| `CombinedAOs` and infix `_AO_` | occlusion | Carrier AO uses byte-28 `UV1`; the compiled fetch swizzle selects a surface-specific packed channel, while `Jap_version_AO_01` preserves RGB color |
-| `Test_seabed2` on the wake shader | color | The source seabed repeats through byte-28 `UV1` |
-| Opaque grayscale `wake` | mask | Byte-24 `UVMap` supplies an inverted red-channel foam/opacity control; the material is renamed `BC2 Shoreline Wake` and uses dithered transparency |
-| Shared `Textures/Sky/` | environment | Carrier sky binding `261` remains metadata rather than becoming hull color |
-| Local `sky_*` outside `Textures/Sky/` | color | Placement `2546` selects `sky_CS`, the first source color, instead of the later water-noise binding |
-
-The first role-only correction still routed every carrier binding through
-byte 24 and treated `colorpick` as an unused mask. A second pass retained only
-bytes 24 and 28 and reconstructed `CombinedAOs` with `max(R,G,B)`. User
-review disproved that pass: it produced oversized atlas blocks and incorrect
-carrier/turret shading.
-
-The carrier mesh DBXs map their seven subset names exactly to `Jap_A` through
-`Jap_G` or `US_A` through `US_G`. Their entity-level `Material` fields are
-physics materials, and their `MeshShaderSet` overrides are null. The
-per-surface shader DBXs are stripped from the reduced archives, so the
-version-117 database is the detailed visual source.
-
-The linked stride-36 Xbox layout retains UV pairs at bytes `24`, `28`, and
-`32`. Xenos texture fetches distinguish the repeating base, palette, and AO
-interpolators, and the pixel programs explicitly multiply repeating base
-color by `colorpick`. The layout record does not by itself expose the linker's
-packed secondary-interpolator order. Comparative renders against the
-source-authored deck landmarks resolve byte 24 for repeating
-`Hull_Metal_02`/`wood`, normals, `US_details_512`, and `_Gm`; byte 28 for AO;
-and byte 32 for `colorpick`. This produces the continuous Japanese wood deck
-with its rising-sun marking and the US deck lettering; the opposite secondary
-assignment produces the reported broad palette bands. AO fetch swizzles
-select:
-
-| Carrier surfaces | `CombinedAOs` channel |
-|---|---|
-| `Jap_A`, `Jap_D` | blue |
-| `Jap_E`, `Jap_F`, `Jap_G` | green |
-| `US_A`, `US_B`, `US_C`, `US_D` | alpha |
-| `US_E`, `US_F`, `US_G` | red |
-| `Jap_B`, `Jap_C` using `Jap_version_AO_01` | RGB color-vector modulation |
-
-This base/palette/AO path is **implemented from compiled-program, source
-layout, and visible landmark evidence**. Blender still approximates the
-surrounding Xenos lighting, reflection, shadow, and material arithmetic, so
-the result is not a claim of complete source-renderer parity or exporter-safe
-shader reconstruction.
-
-The same follow-up covers both wake materials across all 40 placements.
-The `wake` resource has no varying source alpha, so the earlier direct-alpha
-graph was incorrect. The implemented preview derives a clamped opacity as
-`(0.75 - wake.red) * 4`, uses that control to blend repeated seabed toward
-white foam, and preserves the explicit format-code-5 conversion diagnostic
-for `mudslide_01_RGBM`. These are **implemented preview heuristics**, not
-decoded Xenos arithmetic; exact scrolling, flow, blend constants, and
-exporter-safe semantics remain unknown.
+- Carrier hulls (14 surfaces) read the byte-24, byte-28, and byte-32 UV fields, for
+  the repeating metal or wood, the baked occlusion, and the color palette.
+- The two shoreline wakes, on 40 placements, blend the seabed texture with foam. The
+  `wake` texture controls the opacity.
+- The skydome is not lit and reads its own `sky_CS` texture. It is added to the World behind
+  it; see [BF1943 sky](formats/weather.md#bf1943-sky).
+- The jetty reads its diffuse textures.
 
 ### BF1943 direct character and vehicle materials
 
 **Implemented and verified on the named BF1943 package.** Direct BF1943
-mesh-set imports now use the same persistent shader-key catalog as map
+mesh-set imports use the same persistent shader-key catalog as map
 imports. The source-kind gate is limited to `XBOX360_STFS`; Xbox BC2 XGD2 and
 PS3 standalone material lookup remain disabled and unverified. Direct
 `MeshData` still has no deterministic descriptor and remains geometry-only.
 
-The Japanese infantry LOD0 descriptor resolves five source materials and 17
-source images. `_AO` texture stems are classified as `OCCLUSION`, so
-`Jap_Body_Color` and `Jap_Head_Color` provide Base Color while
-`Jap_Body_AO` and `Jap_Head_AO` multiply that color instead of replacing it.
-Bindings at or above 256 and paths under `Textures/Sky/` are retained as
-`ENVIRONMENT`, not treated as color textures. Its body uses topology-selected
-byte-32 `UVMap` plus byte-36 `UV1`; the former byte-16 choice had zero UV
-triangle area.
+The Japanese infantry LOD0 descriptor resolves five source materials and 17 source
+images. The US Corsair resolves 24 source parts and four materials.
 
-The US Corsair direct import resolves 24 source parts, four materials, and
-seven source images while default-state visibility hides damaged, alternate,
-and blurred parts. Its verified preview routes are:
-
-| Source binding | Preview role | Physical route |
-|---|---|---|
-| `corsair_nm` (`1`) | normal | byte-16 `UVMap` |
-| `MetalPaint_t02_Nm` (`2`) | repeated normal | byte-16 `UVMap`, scale `(128, 64)` |
-| `VehicleDecals` (`3`) | decal | byte-20 `UV1` |
-| `corsair_cm` (`4`) | color | byte-16 `UVMap` |
-| `Sky_Beach_Generic_RGBA16f` (`261`) | environment | metadata/native approximation |
-| `Generic_t03_Gm` (`6`) | mask | byte-16 `UVMap` |
-
-The compact stride-32 mesh exposes bytes 16 and 20 on every audited Corsair
-LOD. The former byte-24 candidate was numerically bounded but had zero UV
-triangle area and sampled a nearly uniform region of `corsair_cm`. The roles
-and routes above are evidence-backed Blender preview behavior, not recovered
-Xenos arithmetic or an exporter-safe declaration.
+Vehicles such as the Willys jeep used to come out partly white. Its tires, seats, and
+spare wheel have no texture with a color-like name: their color is the sum of a dark
+constant and a noise texture. Only the shader says so.
 
 ## PC DX11 shader database
 
@@ -299,6 +293,9 @@ such as
 `texture_Texture`, `texture_RepeatingNormalMap`,
 `texture_Layer1_Detail2`, and `texture_OcclusionTexture`.
 
+Parameter groups also hold constants and samplers; see
+[Object shaders](#program-and-constants).
+
 Block-5 layouts retain their reference, strides, field codes, physical byte
 offsets, streams, and packed input components; see
 [PC vertex-layout records](#pc-vertex-layout-records). An unknown field format,
@@ -306,8 +303,9 @@ an undeclared stream, or a field beyond its stride fails explicitly. Material
 variants retain their block-table index, vertex shader, pixel shader,
 parameter group, and linked layout.
 
-The bounded pure-Python DXBC analyzer is **implemented**, but it is not a
-general decompiler. It follows texture sample coordinates through direct
+Two analyzers read the programs, and neither is a general decompiler. One rebuilds the
+[color, opacity, and normal](#object-shaders). The older one, described here, finds the UV
+field of single textures. It follows texture sample coordinates through direct
 moves, component swizzles, source modifiers, and affine `mul`/`add`/`mad`
 chains from pixel inputs, through matching vertex outputs, to vertex input
 components. The input signature and block-5 layout then map those components
@@ -397,7 +395,7 @@ little-endian:
 | `0x10` | alpha test at `reference / 255` | yes |
 | `0x40` | no culling (two-sided) | yes |
 | `0x4`, `0x80`, `0x100` | depth behavior | no |
-| `0x400` to `0x10000` | color blend mode 1 to 7 | recorded only |
+| `0x400` to `0x10000` | color blend mode 1 to 7 | yes |
 | `0x20000` to `0x800000` | alpha-channel blend mode 1 to 7 | no |
 
 The bit meanings come from
@@ -411,50 +409,49 @@ references whose variants disagree on transparency. There the variant chosen
 for the mesh decides.
 
 **Implemented:** the flags say that coverage matters, but not where it comes
-from. The importer follows texture channels through the pixel shader to its
-`discard` tests, or to the output alpha when there is no `discard`. Results are
-stored as texture paths, because one material's variants bind the same texture
-to different registers. The importer then:
+from. The opacity is a result of the pixel shader, like the color, and is rebuilt as
+[Blender nodes](#opacity). Where a program cannot be followed that far, the importer
+traces which texture channels reach its `discard` tests, or the output alpha when
+there is no `discard`. Results are stored as texture paths, because one material's
+variants bind the same texture to different registers. The importer then:
 
 - connects the channel when exactly one remains, or when exactly one of them
-  is an alpha channel. It adds the source cutoff for alpha-tested surfaces;
+  is an alpha channel;
 - ignores noise textures, which only fade detail levels by distance. Bark is
   the usual case, and it stays opaque;
-- enables backface culling unless the source is two-sided;
 - keeps the material opaque and reports `shader_alpha_unresolved` when several
-  channels are combined, as in most window glass, or when a blended surface
-  takes its opacity from no texture.
+  channels are combined.
 
+Leaves are the usual case for this. Their opacity also contains a fade value that the
+game writes and the importer does not know.
+
+The alpha-test cutoff and backface culling follow the source in all cases.
 `bc2_render_state` and `bc2_alpha_mode` record the result on each material.
-Verified vehicle glass and wake graphs keep their own alpha.
+
+| Blend mode | Blender result |
+|---:|---|
+| 0 | opaque |
+| 1 | alpha blending, with the dithered method |
+| 2 | adds the light of the surface to what is behind it |
+| 4, 5 | multiplies what is behind it; mode 5 is **heuristic** |
+
+The decal flag alone does not blend. **Verified (PC retail):** every decal material
+that blends also has the transparent flag. Three have the decal flag only, such as the
+lights of the Humvee, and are drawn opaque.
 
 **Heuristic:** names such as "leaf" or "barbwire" select color alpha only when
-there is no usable state. That is always the case for Xbox databases, whose
-flags are not decoded. Blender's dithered method also approximates additive
-and other blend modes as ordinary transparency.
+there is no usable state. Every material of the BF1943 levels and of the 33 PC levels
+has one.
 
-An earlier 33-map audit compared the source with the older name rule for all
-14,374 subsets assigned at the time:
+The older name rule compared with the source, for all 14,555 subsets of the 33 PC
+maps:
 
 | Source state | Subsets | Name rule |
 |---|---:|---|
-| Opaque | 12,452 | wrongly cut 109 |
+| Opaque | 12,644 | wrongly cut 109 |
 | Alpha test on a texture channel | 1,034 | missed 558 |
-| Blended or decal | 535 | missed 532 |
+| Blended | 524 | missed 521 |
 | Alpha test for distance fade only | 353 | wrongly cut 6 |
-
-Every disagreement falls into one of these groups:
-
-- **Missed cutouts:** grilles, nets, wire, razor wire, reeds, flags, and
-  background trees, whose names contain none of the keywords.
-- **Missed blending:** glass, smoke, waterfalls, light cones, ground decals,
-  and skyline images.
-- **Wrongly cut:** solid parts whose path contains a keyword. These are fence
-  posts under "barbwire", the `BarbWire1` shader, tarpaulins, a sign, boulder
-  and trench grass ground shaders, and one bark.
-
-All 1,034 alpha-tested subsets resolve to one channel. Of the 535 blended
-subsets, 107 do and 428 stay opaque with a diagnostic.
 
 ### Material-database provenance and cache
 
@@ -466,6 +463,9 @@ ranked by:
 2. archives containing another indexed copy of the same virtual mesh path;
 3. the persistent exact material-key index;
 4. deterministic remaining `Dx11_Single.res` discovery.
+
+On PC, the databases of snow maps come after all others, whatever their rank. They are only
+used first for a mesh whose copies are all in folders of snow maps.
 
 This is the generic standalone prop/vehicle path. PC shared-character import
 separately indexes the known `MP_001` duplicate of the common character
@@ -492,6 +492,25 @@ Three tested Barrack DBX surfaces use `cheap_Wood`, `cheap_WoodPlanks`, and
 omit the `cheap_` prefix. If exact lookup fails, the importer tries that one
 narrow alias and records both requested and resolved keys. It does not apply
 general fuzzy shader-key matching.
+
+**The same key can hold different shaders on different maps.** **Verified (PC):** the track
+shader of the M1A2 in `MP_012CQ` and of the T-90 in `SP_02`, two snow maps, blends in
+`tanktracks_Snow`. The T-90 in `MP_001` and the M1A2 in `SP_005` have plain tracks.
+
+An installed copy with the Vietnam expansion has 107 level databases. Snow maps share 12,773
+keys with other maps, and for 628 of them they bind a set of textures that no other map has.
+Of these, 519 include a snow texture. They belong to houses, walls, sandbags, road signs,
+weapons, characters, and tank tracks. This is why snow maps come last when an object is
+imported alone. Complete maps always use their own database.
+
+A database counts as one of a snow map when at least 50 of its keys contain `snow`. **This rule
+is heuristic**, but the data leaves no doubt: 23 databases have 142 to 394 such keys, and the
+other 84 have at most 5. The snow maps are `MP_007`, `MP_008`, `MP_012`, `MP_SP_002`,
+`SP_004_B`, `SP_02`, and `SP_04`, with their variants. The rule is not applied to BF1943.
+
+The 107 databases describe 2,412 meshes that the catalog holds. With this rule, 318 materials
+of 105 meshes moved from a snow map to another map, and 47 of these meshes bind different
+textures there. No material was lost, and what still comes from a snow map exists nowhere else.
 
 The resolved key is constructed from the mesh asset `Name`, `/`, and the
 surface shader partition path:
@@ -561,177 +580,51 @@ building pieces, a weapon pickup, textureless geometry, and vegetation:
 | `Acacia_01_Mesh.res` (`TreeMeshSet`) | 3 of 3 | 6 | `SP_006` |
 
 BarrackInterior resolves `Floor`, `Glass`, `Roof`, `WoodPlanks_NoSoot`,
-`Metal_NoSoot`, and `TnTShader12`. Its `Wood_C`, `Door`, and `Wallpaper_C`
-bindings have compiled shader routes to physical byte offsets that the
-current mesh declaration did not expose. They use the existing semantic UV
-fallback and retain `shader_uv_route_unavailable` diagnostics. Acacia retains
-the physical source channels for five bindings with dynamic transforms, but
-uses the existing transform fallback and records
-`shader_uv_transform_unsupported`. These are preview-import limitations, not
-exporter-safe shader specifications. The catalog evidence is reproducible with
+`Metal_NoSoot`, and `TnTShader12`. All materials of these samples get their color from
+their shader and produce no diagnostics. The catalog evidence is reproducible with
 [`prop_material_catalog_audit.py`](../tests/prop_material_catalog_audit.py);
 the Blender save/reopen evidence uses
 [`blender_prop_material_integration.py`](../tests/blender_prop_material_integration.py).
 
-## MedKit material resolution
-
-The mesh metadata document is:
-
-```text
-Objects/Weapons/Projectiles/MedKit/MedKit_Mesh.dbx
-```
-
-It names a `plastic` surface whose shader partition references:
-
-```text
-Objects/Weapons/Handheld/MedKit/Shaders/plastic
-```
-
-The level shader database used for validation is:
-
-```text
-Levels/mp_001/shaders/Dx11_Single.res
-```
-
-The observed database material key is:
-
-```text
-Objects/Weapons/Projectiles/MedKit/MedKit_Mesh/
-Objects/Weapons/Handheld/MedKit/Shaders/plastic
-```
-
-This key is recovered automatically during whole-map and direct rigid-prop
-import.
-
-## Verified DX11 bindings
-
-The full textured variants use these resources:
-
-| Slot | Shader name | Frostbite asset | Meaning |
-|---|---|---|---|
-| `t2` | `texture_RepeatingNormalMap` | `Textures/_GENERAL/Nm_General_001` | repeating detail normal |
-| `t3` | `texture_Texture` | `Objects/Weapons/Handheld/AmmoBox/Textures/AmmoBox_01` | color texture |
-
-Observed textured variant indices:
-
-- block records: `1714`, `1748`, `3328`, `11992`
-- vertex shaders: `175`, `315`
-- pixel shaders: `34`, `361`
-
-Z-only/constant-output variants use pixel shader `639` and no textures.
-
-The inspected pixel shaders are `ps_5_0` DXBC generated by Microsoft HLSL
-Shader Compiler `9.27.952.3022`. Multiple lighting variants use the same detail
-normal decode and blend.
-
-## DXT5nm detail-normal decode
-
-`Nm_General_001` is BC3/DXT5 storage, but RGB is not a conventional XYZ normal.
-The shader:
-
-1. Multiplies its normal-map UVs by 8.
-2. Samples green and alpha.
-3. Decodes X from alpha and Y from green.
-4. Reconstructs positive Z.
-5. Transforms the tangent-space result through the TBN basis.
-6. Adds it to the base vertex normal with weight `0.4`.
-7. Normalizes the final vector.
-
-Equivalent equations:
-
-```text
-x = alpha * 2 - 1
-y = green * 2 - 1
-z = sqrt(max(1 - x*x - y*y, 0))
-
-detail_world = TBN * (x, y, z)
-final_normal = normalize(base_normal + 0.4 * detail_world)
-```
-
-The `0.4` is not equivalent to setting a generic normal-map node's strength to
-`0.4`; it weights the transformed detail vector before addition and final
-normalization.
-
-The scale and weight belong to this shader, not to the texture. **Verified (PC
-retail):** only the MedKit and AmmoBox `plastic` shaders combine
-`Nm_General_001` this way. Other shaders repeat it 1, 2, 3, or 10 times and use
-weight 1 or 0.827. The importer therefore selects this recipe by shader key,
-and earlier versions wrongly applied it to every user of the texture.
-
-## Measured effect
-
-For the decoded PC texture:
-
-| Measurement | Value |
-|---|---:|
-| mean reconstructed Z | `0.94615` |
-| mean final deviation from base normal | `4.68 degrees` |
-| 95th percentile final deviation | `9.51 degrees` |
-| maximum final deviation | `17.44 degrees` |
-| incorrect raw-RGB mean Z | `-0.0110` |
-
-The near-zero raw-RGB Z explains why a conventional RGB normal-map node looked
-far too strong even with an arbitrary reduced strength.
-
-## PC and Xbox consistency
-
-After PC decode and Xbox untile/block conversion:
-
-- green correlation is `1.0`;
-- alpha correlation is `0.99937`;
-- correlation with inverted Xbox green is `-1.0`;
-- best orientation is direct, with no horizontal or vertical image flip;
-- mean decoded-normal difference is `0.081 degrees`.
-
-The compiled shader uses green directly. No shader-side green inversion is
-present. If an importer flips mesh UV V when moving from DirectX to Blender,
-it should not also invent a normal green inversion for this material.
-
-## Blender implementation model
-
-The implemented graph for the MedKit and AmmoBox `plastic` shaders:
-
-1. Feed unscaled UVs to the diffuse texture.
-2. Scale normal UVs by `(8, 8)`.
-3. mark the normal image as non-color data;
-4. separate green and alpha;
-5. decode signed X/Y and reconstruct Z;
-6. re-encode the tangent vector only as needed for Blender's Normal Map node;
-7. use Normal Map strength `1.0` for the tangent-to-world transform;
-8. multiply the resulting detail vector by `0.4`;
-9. add Geometry Normal and normalize;
-10. connect the normalized result to Principled BSDF Normal.
-
-The Normal Map node uses the UV layer that samples the normal texture. An
-earlier version left it on the active layer, which gives the wrong light
-direction whenever a mesh samples normals from another layer. On `MP_009CQ`,
-that affected 146 of 170 normal maps. Only the MedKit and AmmoBox graph keeps the
-active layer, because its shader scales those coordinates.
+## How materials are stored
 
 Color textures are loaded with **Channel Packed** alpha, so a gloss or mask
-channel does not darken the color.
+channel does not darken the color. The importer keeps one native DDS image per asset
+path.
 
-The importer caches one material per shader key plus decoded physical
-declaration and one native DDS image per asset path. Each material stores its
-shader key, selected variant/database source, surface reference, binding
-indices, reflected parameter names, source paths, inferred roles, physical
-routes/transforms, color model, and normal model as custom properties. In
-**Materials and Textures** mode, all resolved bindings receive image nodes
-even when their meaning remains unclassified.
+One Blender material is made per shader key and vertex declaration. It stores its
+shader key, selected variant and database source, surface reference, binding
+indices, reflected parameter names, source paths, roles, traced UV routes, color model,
+and normal model as custom properties.
 
-Role resolution combines two independent evidence sources:
+The node tree holds the nodes of the decoded shader. Textures that the shader binds but
+does not use for color, opacity, or normal, such as reflections, stay in the material as
+unconnected image nodes with the custom properties `bc2_binding_index` and
+`bc2_asset_path`. Their UV map is the traced one, or `UVMap` with
+`bc2_uv_route_source` set to `fallback`.
+
+### Fallback materials
+
+A program that [cannot be followed](#what-cannot-be-followed) leaves the material to
+**heuristic** rules:
+
+- **Color** is one texture, chosen by its role: the first color texture, else the first
+  detail texture, else the only decal texture if it is no atlas. Layers are not mixed.
+- **Normal** is the first texture with the normal role. DXT5 holds X in alpha and Y in
+  green, others in red and green.
+- **UV map** is the traced one, else `UVMap`.
+
+Roles come from two sources:
 
 - source texture families such as `Nm_`, prefix/suffix `Dt`, `Msk_`,
   suffix `Oc`, `OcRGB`, `Occ_RGB`, `Occlusion`, `RGB_`, `_CM`, roughness, specular,
   symbol/decal, environment-map, and other common color suffixes;
 - reflected pixel-shader parameter names from the exact material
-  permutations.
+  permutations. Bindings at or above 256 are the engine's own, such as reflections.
 
 An unsuffixed texture paired by path with an `_Nm` resource is treated as its
 color partner. A remaining `texture_Texture` binding can be primary color only
 after normal, mask, noise, occlusion, and detail families have been excluded.
-Duplicate path/slot records from alternate render passes are retained as
-metadata but do not create duplicate color layers.
 
 ## PC US_01 skinned-character materials
 
@@ -776,12 +669,6 @@ Representative exact bindings are:
 | `Boots`, `Buckles`, `Straps`, pads, holster, grenades | primary normal where present, base color, dirt color/mask, baked occlusion, with source specular on selected families |
 | Beretta attachment | dummy/base color, dirt color, and dirt mask; the inspected binding has no primary normal |
 
-Primary-color choice is not "the first color-looking texture." The importer
-scores remaining candidates against the surface name and its paired primary
-normal. This selects `Glove_01` rather than the auxiliary `leather_C`, and
-selects resources such as `Boots_01_LOW`, `AssaultKit_01`, and
-`Beretta_dummy` when their shader surface names differ.
-
 ### Verified character UV declaration
 
 The relevant skinned vertex layouts declare four texture-coordinate sources:
@@ -806,9 +693,8 @@ in the `MP_001` database:
 
 The offsets are those of a mesh with its normal at byte 24. They move with the
 [tangent frame](formats/meshes.md#pc-texture-coordinates), so other characters
-can use bytes 32 to 44 for the same layers. Exceptions the importer does not
-follow: the eyeball and some face materials read occlusion from the first
-field.
+can use bytes 32 to 44 for the same layers. The eyeball and some face materials read
+occlusion from the first field.
 
 Earlier versions treated byte 16 as the second coordinate. It is one 8-byte
 field of unknown meaning that no traced route reads. On `LegStandard`, MOLLE,
@@ -818,61 +704,31 @@ zigzag bands where detail and camouflage were routed through it.
 Declared coordinates are decoded even when a channel is constant, as on the
 head's eyelash subset.
 
-Declaration semantics must keep coordinate and tangent-frame fields separate,
-and each recognized UV channel should receive a DCC V conversion exactly once.
-A standard material assembled only from `_d`, `_s`, and `_n` filenames cannot
-reproduce BC2's layered shader graph.
+### Normals, cloth, and dirt
 
-### Normal packing and layer arithmetic
+**Verified (PC retail)** in the character shaders of the `MP_001` database, and read from
+each shader by the importer:
 
-The inspected `ps_5_0` permutations store Y in green. X depends on the texture
-format, and Z is reconstructed:
+- A normal map holds Y in green. X is in red for all 239 uses of a DXT1 texture and in
+  alpha for all 116 uses of a DXT5 one. Z is `sqrt(max(1 - x*x - y*y, 0))`.
+- A second cloth normal is repeated by surface: 7x for `ArmStandard`, 8x for
+  `LegStandard`, 10x for gloves, 5x for MOLLE and pouches, 15x for kits. Its X and Y are
+  added to those of the first before Z is computed.
+- Dirt color is sampled at 15x UV and multiplied by 2.5, and a separate dirt map
+  selects where it lies.
+- Baked occlusion is sampled through the third UV channel and multiplies the
+  final color.
+- Camouflage repeats `(2, 3)` on `ArmStandard` and `(2, 4)` on `LegStandard`.
 
-```text
-x = red * 2 - 1        DXT1
-x = alpha * 2 - 1      DXT5
-y = green * 2 - 1
-z = sqrt(max(1 - x*x - y*y, 0))
-```
-
-**Verified (PC retail):** in the character shaders of the `MP_001` database, all
-239 uses of a DXT1 normal map read red/green and all 116 uses of a DXT5 one read
-alpha/green. The importer follows the format for primary and detail normals of characters. Earlier
-versions read red from DXT5 primary normals. BF1943 characters use 16 DXT1
-normal maps and one DXT5 detail normal, whose alpha also holds X; that rule is
-**heuristic** there, because Xbox shaders are not decoded.
-
-Cloth-detail normals are usually DXT5. The shaders repeat
-them by surface: 7x for `ArmStandard`, 8x for `LegStandard`, 10x for gloves,
-5x for MOLLE and pouches, and 15x for kits. The importer decodes both packed
-normals, transforms them through Blender normal-map nodes, adds the detail
-deviation to the primary normal, and normalizes. This reproduces the verified
-packing and repeated-detail relationship; it is labeled an approximation
-because the game combines the tangent vectors before its complete lighting
-calculation and some permutations weight detail with base alpha.
-
-Representative color permutations also establish:
-
-- dirt color is commonly sampled at 15x UV and multiplied by `2.5`;
-- a separate source dirt map selects between dirt and the clean material;
-- baked occlusion is sampled through the third UV channel and multiplies the
-  final color;
-- `ArmStandard` camouflage repeats `(2, 3)`;
-- `LegStandard` camouflage repeats `(2, 4)`;
-- cloth detail modulates the base/camouflage result.
-
-The Blender graph preserves those source relationships. Frostbite uses
-surface-specific dirt remaps, hard-coded tints, specular exponents, distance
-terms, outdoor lighting, and alternate render permutations. Those parts are
-represented conservatively with Principled roughness/specular settings and
-are explicitly recorded as approximations in material custom properties.
+**Heuristic:** roughness and specular strength of characters are chosen by the name of
+the surface, for example skin or metal.
 
 ### Validation result
 
 The retail integration scene resolves 23/23 visible materials across body,
 head, and headgear and loads 56 unique file-backed DDS images. The 13 body
 subsets retain all four UV layers and connected Base Color graphs. Every
-surface with a source primary normal has a connected packed-normal graph. All
+surface with a source primary normal has a connected normal graph. All
 three modules share one armature; materials, images, UV layers, modifiers,
 component metadata, `StandIdle`, and `RunForward` persist after save/reopen.
 
@@ -886,179 +742,28 @@ texture lookup precedence, and retains the exact database source. This is
 shared behavior for direct mesh sets and modular vehicle assemblies, not a
 vehicle-name or fixed-level table.
 
-The AH60's `MP_004` records exactly match its composite mesh/shader keys. The
-validated import resolves 11 visible surface families, including Main, Wreck,
-metal, cockpit/interior, glass, lights, minigun, and blurred rotors, and loads
-15 file-backed images. The material graph uses the same reflected texture-role
-pipeline as complete maps. This solves source bindings, not vehicle runtime
-behavior; rotor animation, damage switching, lighting constants, and exact
-blend arithmetic remain outside the current scope.
+Earlier versions had separate hand-made graphs for the AH60, MI28, Corsair, and
+minigun and a general one for vehicle glass. They are removed. The general decoder gives
+the same textures, UV fields, and repeats, which the tests check:
 
-### Verified Corsair and UAV generic routes
-
-These two reported failures are resolved by shared shader evidence rather
-than family overrides:
-
-- PC retail Corsair material keys resolve from the `SP_01` database. The
-  `_CM` suffix is recognized as color, reflected cube dimension `9` is
-  retained as `ENVIRONMENT`, and the standard stride-48 variant routes
-  `corsair_nm`, `Nm_General_002`, and `corsair_cm` through byte 24. It routes
-  `VehicleDecals` through byte 28. The repeated general normal uses immediate
-  scale `(128, 64)`.
-- PC retail UAV material keys occur in several level databases. Compatible
-  variants route both `UAV_D` and `Dt_Dirt_002` through byte 28; the latter
-  retains its immediate `(8, 8)` repeat. With the decoded
-  `24/28/32/40` subset declaration, byte 28 becomes Blender `UV1`.
-
-The route is stored as a physical source offset and mapped to
-`UVMap`/`UV1`/... only after the target subset declaration is known. Material
-cache keys include stride and physical offset order so the same shader key
-cannot reuse a graph built for an incompatible declaration.
-
-### Verified AH60 Main, glass, interior, and minigun graphs
-
-The earlier generic role pipeline recovered the correct `MP_004` material
-keys and textures but misinterpreted several families. AH60 Main routed every
-binding through byte-24 `UVMap`, `Glass` had no color-producing binding, the
-pale `Interior_D` atlas was connected without the shader's dark scale, and the
-channel-packed `MiniGun_C` texture was incorrectly promoted to Base Color
-because of its `_C` suffix.
-
-Retail pixel-shader disassembly establishes the following behavior:
-
-| Surface | Pixel shaders | Verified relationship |
+| Surface | Texture and repeat | UV field |
 |---|---|---|
-| AH60 Main | `1229`, `1792` | Blends `Ah60Blackhawk_C` to `Symbols_Us` by symbol alpha, adds the blue dirt channel plus a constant bias, applies `Ah60Blackhawk_D` modulation, and samples `Msk_Generic` at 15x for its outdoor-light term |
-| AH60 Glass | `978`, `1135`, `2110` | Opacity combines a view-angle Fresnel term with the red channel of `DirtMaskRGB`; the lit permutations multiply reflected light by the same opacity |
-| AH60 Interior | `174`, `910` | `Interior_D` supplies color and the direct diffuse term uses a `0.2` scale |
-| AH60 CockpitInterior | `1538`, `1589` | Uses the same `Interior_D` atlas with a darker `0.05` direct diffuse scale |
-| Minigun Main | `23`, `1869` | `Symbols_Us` supplies RGB/alpha color, `Msk_Generic` adds a repeated low-amplitude surface term, and `MiniGun_C` green controls specular response rather than color |
+| AH60 `Main` | `Ah60Blackhawk_C`, and `Msk_Generic` 15x | byte 28 |
+| | `Symbols_Us` | byte 32 |
+| | `DirtMaskRGB` | byte 40 |
+| | `Ah60Blackhawk_D` | byte 24 |
+| Minigun `Main` | `Symbols_Us` | byte 28 |
+| | `MiniGun_C`, and `Msk_Generic` 13x | byte 24 |
+| MI28 `Main`, `MainMetal` | `Mi28Havoc_N`, `Mi28Havoc_D` | byte 24 |
+| | `Mi28Havoc_C`, and `Msk_Generic` 10x or 20x | byte 28 |
+| | `Symbols_Rus` | byte 36 |
+| | `DirtMaskRGB` | byte 40 |
+| Corsair `main` | `corsair_cm`, `corsair_nm`, and `Nm_General_002` 128x64 | byte 24 |
+| | `VehicleDecals` | byte 28 |
+| UAV `UAV_Main` | `UAV_D`, and `Dt_Dirt_002` 8x | byte 28 |
 
-AH60 Main vertex shaders `428`, `554`, `748`, and `1310` agree on:
-
-```text
-pixel v6.xy <- vertex v2.zw <- byte 28 (UV1)
-pixel v6.zw <- vertex v3.xy <- byte 32 (UV2)
-pixel v7.xy <- vertex v5.xy <- byte 40 (UV3)
-pixel v7.zw <- vertex v2.xy <- byte 24 (UVMap)
-```
-
-The recovered pre-light relationship is:
-
-```text
-base = lerp(sample(Ah60Blackhawk_C, UV1).rgb,
-            sample(Symbols_Us, UV2).rgb,
-            sample(Symbols_Us, UV2).a)
-base += sample(DirtMaskRGB, UV3).b * 0.1 + 0.045
-base *= lerp(1.0, sample(Ah60Blackhawk_D, UVMap).rgb * 2.0, 0.482)
-lighting mask = sample(Msk_Generic, UV1 * 15).rgb
-```
-
-The imported Blender graph reproduces the recoverable pre-light color. The
-generic mask remains attached at its verified coordinate and scale, while its
-outdoor-light interaction remains Blender-native. On the reported
-`01_lod0_WreckPartTail_Main.001` piece, byte-24 has 280 degenerate UV
-triangles out of 722; byte-28 has none. That is valid source data for
-different shader inputs, not evidence that LOD1 was selected.
-
-The recovered minigun pre-light color is:
-
-```text
-base = lerp(0.072, sample(Symbols_Us, UV1).rgb,
-                    sample(Symbols_Us, UV1).a)
-base += sample(Msk_Generic, UVMap * 13).rgb * 0.006
-specular mask = sample(MiniGun_C, UVMap).g
-```
-
-Paired retail vertex shaders `1400` and `1583` both write
-`o6.xyzw = v2.zwxy`. The packed stride-48 `TEXCOORD3` input places the
-byte-24 half-float pair in `v2.xy` (`UVMap`) and the byte-28 pair in
-`v2.zw` (`UV1`). Consequently pixel input `v6.xy`, used by `Symbols_Us`,
-comes from `UV1`, while `v6.zw`, used by `Msk_Generic` and `MiniGun_C`,
-comes from `UVMap`. This swizzle is why treating all three bindings as
-secondary UVs produces incorrect minigun texturing.
-
-The source specular exponent is `20`. Blender approximates that response with
-Principled roughness `0.3` and feeds `MiniGun_C` green to Specular IOR Level.
-The glass graph uses Principled transmission with Fresnel plus dirt-red
-opacity. These graphs preserve the exact source texture roles, UV channels,
-repeat factor, and immediate constants; Frostbite's outdoor-light buffers and
-reflection environment remain Blender-native approximations.
-
-### Verified MI28 Main, MainMetal, and glass graphs
-
-The PC retail MI28 in `MP_005` uses the byte-32 part-selector declaration
-documented in the mesh notes. Main vertex shaders `751` and `1049` forward the
-packed byte-24/28 input to pixel `v8` and byte-36/40 input to pixel `v9`.
-Pixel shader `3` samples:
-
-| Binding | Texture | Coordinate |
-|---:|---|---|
-| `t1` | `Mi28Havoc_N` | byte-24 `UVMap` |
-| `t2` | `Mi28Havoc_C` | byte-28 `UV1` |
-| `t3` | `Symbols_Rus` | byte-36 `UV2` |
-| `t4` | `DirtMaskRGB` | byte-40 `UV3` |
-| `t5` | `Mi28Havoc_D` | byte-24 `UVMap` |
-| `t6` | `Msk_Generic` | byte-28 `UV1` repeated 10x |
-
-MainMetal pixel shaders `513` and `762` read the same UV channels with bindings
-shifted to `t2` through `t7`, but have their own constants:
-
-| Constant | Main `3`/`1454` | MainMetal `513`/`762` |
-|---|---:|---:|
-| `Msk_Generic` repeat | 10 | 20 |
-| Dirt red factor | 0.3 | 0.3 |
-| Dirt bias | 0.045 | 0.040 |
-| `Mi28Havoc_D` modulation | 0.725 | 1.0 (full) |
-
-These values are **verified on PC retail `MP_005`** in the disassembly of all
-four pixel shaders. **Implemented from verified shader evidence**, the Blender
-graph blends the base color to Russian symbols by symbol alpha, adds the dirt
-term, then applies the `Mi28Havoc_D` modulation. The generic mask remains at
-its verified coordinate and scale while its outdoor-light interaction remains
-Blender-native. MainMetal's environment reflection (`t1`) is not
-reconstructed.
-
-MI28 Glass has no material texture binding. Pixel shader `1221` computes a
-cubic view-angle opacity; lit permutations `1346` and `1655` multiply the
-same opacity into reflected-light output. The Blender graph therefore uses
-Principled transmission and Fresnel-driven alpha without inventing a color
-texture. This is a recoverable appearance approximation: Frostbite's
-distance-fade factor, reflection environment, and exact cubic response are not
-reconstructed.
-
-### Implemented semantic vehicle-glass fallback
-
-Vehicle glass outside the exact AH60 and MI28 families no longer falls
-through to an opaque generic material. The **implemented** fallback requires
-vehicle identity plus a glass shader/path or a surface name identifying
-glass, a window, a windshield, or a windscreen. This includes retail Cobra
-`Windows`/`Interior_Windows` and Vodnik `Windows_Inside`; it is not applied to
-nonvehicle materials.
-
-Sky or environment textures, and vehicle-glass binding indices at or above
-`256`, are retained with the `ENVIRONMENT` role instead of being promoted to
-Base Color. The Blender graph uses a dark neutral tint, Principled
-transmission `1.0`, roughness `0.12`, IOR `1.45`, and dithered
-Fresnel-controlled opacity. When a source mask exists, its red channel is
-combined with the Fresnel term. Surface or shader identities containing
-`inside` or `interior` receive an additional `0.1` opacity scale.
-
-The PC retail Zero Fighter provides direct evidence for this shared policy:
-
-- outer `Glass` binds the beach sky/environment at `t257` and
-  `Msk_Generic` at `t2` and `t0`;
-- inner `GlassInside` binds `Msk_Generic` at `t1` and `t0`;
-- pixel shader `905` combines the source mask with view-angle opacity;
-- pixel shader `980` uses the same relationship with a `0.1` opacity scale.
-
-The Zero Fighter relationship is **verified**; applying the policy to other
-vehicle glass is **semantic/heuristic**. The environment binding is preserved
-as metadata and an image node but is not treated as a two-dimensional color
-map. Exact Frostbite cube reflection, lighting buffers, distance fade, and
-shader-specific opacity curves remain unreconstructed. The AH60 and MI28
-verified families reuse the shared graph builder while retaining their
-family-specific metadata and evidence.
+Some surfaces look odd and are right. The MI28 cockpit is plain black in its shader, and
+the blurred rotor of the Zero Fighter writes zero opacity, so it cannot be seen.
 
 ### PC retail vehicle material audit
 
@@ -1072,30 +777,14 @@ Blender scenes.
 | Vehicle LOD0 resources | 62 |
 | Mesh types | 21 type-0, 9 type-1, 32 type-2 |
 | Subsets/surfaces inspected | 240 |
-| Shader databases checked | 35 |
+| Colors read from the shader | all with a shader |
 | Implementation failures | 0 |
 | Explicit source-limit records | 18 |
-| Opaque constant/control-style surfaces without texture color | 8 |
-| Binding records without one provable physical route | 76 |
 
-Every standard shader layout encountered used an implemented field width,
-including the eight-byte two-component code `258`. No route derived from a
-compatible shader variant pointed to a physical coordinate absent from the
-retained subset declaration.
-
-The zero implementation-failure count does not mean every retail source has a
-complete material. Fifteen referenced keys or complete shader partitions were
-absent from every indexed database, while other source descriptors omitted a
-local shader set or shader reference. The audit retains these as source
-limitations instead of substituting an unrelated same-name material.
-
-The 76 bindings without one provable physical route include alternate-pass
-duplicates whose texture has another routed binding, semantic glass masks,
-animated rotor/track variants, and HUD/control shaders. They remain explicit
-fallbacks, not exporter-safe declaration evidence. Saved/reopened
-full-material validation covers AH60, MI28, Zero Fighter, Corsair, and UAV;
-the tracked-vehicle placement runner uses placeholder materials and therefore
-does not extend shader validation to BMD3 or T90 tracks.
+Fifteen referenced keys or complete shader partitions were absent from every indexed
+database, while other source descriptors omitted a local shader set or shader
+reference. The audit retains these as source limitations instead of substituting an
+unrelated same-name material.
 
 The reproducible catalog report is generated by
 [`blender_vehicle_catalog_audit.py`](../tests/blender_vehicle_catalog_audit.py).
@@ -1103,71 +792,6 @@ Representative saved-scene checks use
 [`blender_vehicle_integration.py`](../tests/blender_vehicle_integration.py),
 [`blender_mi28_integration.py`](../tests/blender_mi28_integration.py), and
 [`blender_vehicle_family_integration.py`](../tests/blender_vehicle_family_integration.py).
-
-### Verified representative map families
-
-FXC disassembly of retail `MP_001` permutations established these patterns:
-
-| Family | Observed bindings | Shader behavior relevant to Blender |
-|---|---|---|
-| Background trees | `texture_Texture4` ambient occlusion, `texture_Texture` tree atlas | atlas color and alpha are sampled from the source UV; alpha is tested at `0.5`; ambient occlusion is sampled separately |
-| Jungle bark | `texture_Texture` normal, `texture_Texture2` bark color, `texture_Texture3` noise | normal and color use the same UV; noise controls distance/fade behavior rather than Base Color |
-| Jungle foliage | `texture_Texture` leaf atlas, `texture_Texture2` noise | atlas alpha participates in a cutout test at `0.2`; noise contributes to the fade threshold |
-| Layered props | `texture_Texture` object `OcRGB`, reflected `Layer*Detail*` textures, optional mask and normal atlases | detail colors are combined under object-map channel control; channel packing varies by permutation; object UV, repeated detail UV, and selector/atlas pairs are distinct |
-| Wire and razor-wire cutouts | `texture_Texture` bound to `Dt_WireFence_001` or `Dt_RazorWire` | both use byte-36 `UV1`; wire fence repeats it 15 times and razor wire repeats it 10 times before sampling and alpha testing |
-
-PC materials first try the [decoded shader color](#pc-object-shader-colors). The
-layered graph described here is the fallback for shaders that do not decode.
-
-The Blender layered graph reproduces the recoverable high-level relationship:
-it mixes reflected detail-color layers with OcRGB channels and multiplies by
-source occlusion. For the common stride-48 static declaration, `OcRGB` samples
-byte-28 `UVMap`, repeated detail/general-normal bindings sample byte-36 `UV1`,
-selector-driven detail/decal bindings use byte-32 `UV2`, and normal atlases
-use byte-24 `UV3`. Some detail bindings multiply `UV1` by two in the retail
-shader; those per-permutation constants are not all reproduced yet. Exact
-hard-coded tints, channel packing, world-space mask coordinates, lighting, and
-every permutation remain approximations. Identified foliage/cutout families
-use the traced coverage channel and source cutoff with Blender's dithered
-surface mode; see [PC render state and coverage](#pc-render-state-and-coverage).
-
-The wire-fence and razor-wire rules are exact immediate constants recovered
-from every retail `MP_001` lighting and alpha-only permutation inspected.
-Their vertex shaders forward `TEXCOORD4.zw`, sourced from the second half of
-the byte-32 vector, so the effective coordinate starts at byte 36. Fence pixel
-shaders multiply that coordinate by `15`; razor-wire pixel shaders multiply
-it by `10`. Blender applies those verified routes wherever the shared
-`Dt_WireFence_001` and `Dt_RazorWire` texture families are bound, rather than
-special-casing one mesh placement.
-
-The wrecked Truck uses the distinct byte-24/28/32 composite declaration.
-Retail shader `Main` samples `Truck_c` from byte-28 `UV1`, `DirtMaskRGB` from
-byte-32 `UV2`, and its generic mask from `UV1` repeated 30 times. Routing the
-primary color through byte-24 `UVMap` selected the wrong atlas region and
-caused the reported black appearance.
-
-In fallback graphs, `Decal_Atlas_001` is classified as `DECAL` and retained as an
-unconnected source node, because its atlas selectors and coordinates are unknown
-there. A decoded shader color samples it at the shader's own coordinates.
-It must not be promoted to primary color merely because no ordinary color
-binding exists. Sampling the complete atlas through a repeating detail UV
-produced the reported red/white striping on GasSilo and IND_Silo_Medium; their
-base graph now comes from the reflected detail layers controlled by OcRGB.
-
-A distinct generic fallback covers a material with no color/detail binding and
-exactly one unique non-atlas `DECAL` path. That image becomes Base Color while
-retaining its `DECAL` role and physical route. This restores the HighwaySign
-and IndSign `Decal1` graphs and source decal meshes without promoting shared
-atlases such as `Decal_Atlas_001`.
-
-In the saved `MP_001` validation scene, 418 material keys resolve exactly. Of
-those, 417 produce a connected Base Color graph. The remaining binding-only
-material is an invisible-wall shader with no texture binding.
-
-Other DXT5 textures classified as normals use an explicitly labeled heuristic
-alpha/green DXT5nm decode at full strength, without a repeat of its own. Non-DXT5 normal candidates use a
-standard RGB tangent-normal node. Missing keys, textures, and undecidable
-subset/surface matches are written to the map Diagnostics text.
 
 ### PC retail all-map material audit
 
@@ -1177,67 +801,37 @@ subset/surface matches are written to the map Diagnostics text.
 and visually compared Blender scenes. Save/reopen integration covers
 `MP_001`, `MP_005`, `MP_007`, and `SP_04`.
 
-The audit resolves every level graph, parses each unique mesh/material
-variant, selects the level-local DX11 database, checks subset/surface identity,
-classifies each binding and shader route, verifies referenced texture assets,
-and parses the terrain material map:
-
 | Measurement | Result |
 |---|---:|
 | Maps completed | 33 of 33 |
 | Serialized placements | 192,022 |
-| Mesh/material variants | 6,508 |
+| Mesh/material variants | 6,509 |
 | Unique MeshData paths | 1,194 |
-| Assigned visible subsets | 14,553 |
-| Descriptor surfaces inspected | 19,494 |
-| Texture bindings | 61,352 |
+| Assigned visible subsets | 14,555 |
+| Texture bindings | 61,362 |
 | Missing indexed textures | 0 |
 | Terrain heightfields | 321 |
 | Water meshes | 33 |
 
-All 14,553 assigned subsets matched a descriptor surface by longest suffix and
+All assigned subsets matched a descriptor surface by longest suffix and
 resolved an **exact** material key. No `cheap_` alias or complete-partition
 fallback was required. Two unused `ness` surfaces in the shared MP_005
 industry-skyline descriptor have no shader reference and are reported for both
 `MP_005` and `MP_005SR`; they do not correspond to an assigned visible subset.
 
-Binding roles across the sample are:
+Where the color of these subsets comes from:
 
-| Role | Bindings |
+| Source of the color | Subsets |
 |---|---:|
-| `COLOR` | 4,805 |
-| `DECAL` | 2,949 |
-| `DETAIL` | 20,950 |
-| `ENVIRONMENT` | 325 |
-| `MASK` | 5,537 |
-| `NOISE` | 1,346 |
-| `NORMAL` | 12,482 |
-| `OCCLUSION` | 12,215 |
-| `SPECULAR` | 6 |
-| `UNKNOWN` | 737 |
+| Decoded shader that is lit | 14,194 |
+| Decoded shader that is not lit | 356 |
+| Shader reads an unknown constant: `TimberBark1`, `TimberInside` | 4 |
+| No program draws a color: `TVFilter_shader_01` | 1 |
 
-For complete maps, standard block-5 layouts now contribute additional
-stride-keyed physical UV candidates before material construction. Existing
-mesh declaration/topology channels remain first; finite candidates are
-appended, and a verified composite part-selector offset is never exposed as a
-UV. Shader routing then selects a Blender layer by its physical byte offset.
-This reduced routes to unavailable offsets from 4,905 in the preliminary
-geometry-only pass to 345 without an asset-name dispatch table.
-
-Every binding received one explicit route status:
-
-| Route status | Bindings | Meaning |
-|---|---:|---|
-| `physical` | 28,360 | A traced physical coordinate is decoded and its affine transform is known. |
-| `dynamic_transform` | 25,618 | The physical coordinate is decoded, but runtime/non-affine transform terms prevent an exact Blender transform. |
-| `semantic_fallback` | 7,029 | No unique traced route is available; the graph uses the documented semantic fallback. |
-| `unavailable_offset` | 345 | The shader route names a physical byte offset that the mesh decoder does not expose. |
-
-There were no shader-route analyzer errors. These counts measure evidence and
-known limitations; they do not mean all 61,352 bindings reproduce arbitrary
-DXBC arithmetic. In particular, `semantic_fallback` and
-`unavailable_offset` remain preview-import boundaries and are not safe vertex
-declaration evidence for an exporter.
+The older tracing of single texture coordinates is used only for
+[fallback materials](#fallback-materials) and the custom properties. It gives 28,478
+bindings an exact scale and offset, 25,853 only the UV field, and 7,031 nothing. No
+route names a UV field that the mesh lacks.
 
 The reproducible report is generated by
 [`blender_map_material_catalog_audit.py`](../tests/blender_map_material_catalog_audit.py).
@@ -1255,31 +849,42 @@ eleven visible SmallFactory LOD0 subsets. It also eliminates the magenta
 diagnostic materials previously created for the omitted Glass, Template, Wall,
 Wood, Concrete, Ground, grate, diamond plate, and corrugated-metal surfaces.
 
-## PC terrain layer and decal shaders
+## Terrain layer and decal shaders
 
-**Implemented for PC.** Each terrain cell names a shader for its combination of
+**Implemented for PC and BF1943.** Each terrain cell names a shader for its combination of
 layers, and each decal section names its own. The parser is
 [`shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py); node creation
 is in [`expression_nodes.py`](../bc2_frostbite_importer/expression_nodes.py).
 The file layout is in
-[PC VisualTerrain](formats/terrain-and-dbx.md#pc-visualterrain).
+[VisualTerrain](formats/terrain-and-dbx.md#visualterrain).
 
-The blend rules exist only in DXBC, so the importer runs the vertex and pixel
-programs symbolically. Light colors become white or black, shadows become fully
+The blend rules exist only in the compiled programs, DXBC on PC and
+[Xenos](#xbox-360-programs) on BF1943. The importer runs the vertex and pixel
+program symbolically. Light colors become white or black, shadows become fully
 lit, [reflections and highlights](#reflections-and-highlights) are removed, and
 what remains is the unlit color and opacity as exact arithmetic on
 textures, masks, and positions. That arithmetic is rebuilt as Blender nodes.
 An instruction, constant, or input outside the known set fails explicitly, and
 the terrain keeps its material-map color.
 
-Facts read from the programs, **verified** on PC retail:
+Facts read from the programs, **verified** on PC retail and BF1943:
 
 - Terrain vertex input 0 is an `int16[2]` grid coordinate. Inputs 1 and 2 hold
   four mask UV pairs. The slot is `(semantic - 1) * 2 + component // 2`, and the
   pixel shader reads only slots below the masked layer count.
 - Vertex `constants[0]` and `constants[1]` hold world scale and offset;
-  `constants[2]` maps world to heightfield coordinates. Pixel `constants[0]`
-  repeats that mapping.
+  `constants[2]` maps world to heightfield coordinates.
+- The pixel constants have names in the shader database, and their order
+  differs from shader to shader. The importer finds them by name:
+  `heightmapScaleAndOffsetXZ` (the mapping to the heightfield),
+  `heightmapWorldScaleY` (stored default 500), and
+  `heightmapPixelSizeAndAspect`. Names that start with `dynamicMask` belong to
+  the masks filled at run time.
+- The slope comes from the height differences to neighboring samples. With the
+  value 1 for sample spacing, height scale, and aspect, every program that reads
+  a slope computes the exact upward component of the ground normal: 0.707 on a
+  45-degree slope. This was measured on all BF1943 combinations and on 75 of `MP_001`,
+  `MP_005`, and `SP_01`.
 - Decal pixel output is multiplied by its opacity, which is divided out again.
 
 What differs from the game:
@@ -1289,65 +894,122 @@ What differs from the game:
 | Crater and track masks filled at run time | none |
 | Terrain normal maps | not used; only the unlit color is recovered |
 | Distance fades | distance to the Blender camera |
-| Blend mode 2, additive decals | drawn as alpha blending |
-| Blend mode 4 | multiplies the ground color; **heuristic**, inferred from `Oil_puddle` |
+| Decal blend modes | as for [objects](#pc-render-state-and-coverage) |
 | Decals that write depth only or have zero opacity | not created |
 | A texture register with no bound texture | 0.5 |
 
-Of 1,104 combinations in the 21 distinct terrain files with a level database,
-all but one decode: `SP_01` `Grass_Default_Cliffs_area` reads an unknown
-constant and uses the fallback. Two `MP_004` combinations read the unbound
-`texture_ColorDetail2`. Every decal shader decodes. Shader variants of one key
-almost always agree on the color; the importer uses the lit one.
+On PC, all 1,182 combinations in the 23 distinct terrain files of the 33 maps
+decode. Two `MP_004` combinations read the unbound
+`texture_ColorDetail2`. On BF1943, all 144 combinations of the five maps decode in
+all 284 lit programs, and so does every decal program. Shader variants of one
+key almost always agree on the color; the importer uses the lit one. One
+combination, `Wake_Grey` for the deep sea floor, has no lit program. It is black,
+and its other programs write plain white because they only draw depth.
 
-This evidence covers PC only. It is a preview of unlit color, **not** an
+This is a preview of unlit color, **not** an
 exporter-safe terrain material. The compiled arithmetic is simplified on
 import and cannot be turned back into the original shader.
 
-The same method rebuilds the PC sky from its own shader; see
+The same method rebuilds the sky of both platforms from its own shader; see
 [Weather, sun, and sky](formats/weather.md#sky).
 
-## PC object shader colors
+## Object shaders
 
-**Implemented for PC.** Many object textures hold packed masks that the pixel
-shader blends into a color. The importer decodes that blend with the method used
-for terrain, in `object_surface` in
-[`shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py), and builds Base
-Color from the result. Such materials have `bc2_color_model` set to
-`decoded pixel shader`.
+**Implemented for PC and BF1943.** Many object textures hold packed masks that the pixel
+shader blends into a color. The importer runs the vertex and pixel program of a surface
+symbolically, as for [terrain](#terrain-layer-and-decal-shaders), and rebuilds color,
+opacity, and normal map as Blender nodes. The code is `object_surface` in
+[`shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py); Xbox programs are read
+by [`xenos.py`](../bc2_frostbite_importer/core/xenos.py) into the same form.
 
-How the color is recovered:
+`bc2_color_model` is `decoded pixel shader`, or `decoded unlit pixel shader` for a surface
+that light does not change.
+
+### Program and constants
 
 - A program counts as lit when its vertex or pixel shader reads
-  `outdoorLightTopColor`. Among lit programs with the mesh's vertex stride, the
-  importer takes the fewest vertex streams, then the most textures, then the
-  shortest pixel program. This choice is **heuristic**. Among four maps, 54
-  material and stride groups had differently written programs, and all gave the
-  same color.
-- Lighting is neutral. [Reflections and highlights](#reflections-and-highlights)
-  are left out.
-- The surface is viewed straight on, at distance zero, so view-dependent tints
-  and distance fades are not reproduced.
-- Some shaders use the surface normal for color. `MP007_Stone` puts snow on faces
-  that point up. Blender's normal is used there, without the normal map.
-- World position is kept, for example for grime masks spread across the map.
-- Transparent shaders multiply the color by opacity, which is divided out again.
-- Textures use the sRGB flag stored in the game file.
+  `outdoorLightTopColor`. Among lit programs that fit
+  [the vertex layout of the mesh](formats/meshes.md#choosing-the-vertex-layout), the
+  importer takes the fewest vertex streams, then the most textures, then the shortest
+  pixel program. This choice is **heuristic**. Among four PC maps, 54 material and stride
+  groups had differently written programs, and all gave the same color.
+- Without a lit program, the first one whose color depends on a texture, on the view, or
+  on a vertex value is used. Otherwise it is one with a constant color: a lamp, or a
+  surface that is black in the game. The other programs write plain white, because they
+  only draw depth or shadow.
+- Material constants keep the values stored with the material. The game overwrites some
+  by name, and these are treated separately: `sunDir` is a light direction, `fadeFactor`
+  is 1, and `cellScaleAndOffset`, `dynamicMask*`, `g_*`, and `heightmap*` are unknown.
 
-Vertex layout fields, **verified** on PC retail: the low byte of the field code is
-the data format and the high byte is the usage.
+**Verified** on all 33 PC level databases and the seven BF1943 databases: parameter groups
+have the same layout on both platforms, little-endian on PC and big-endian on Xbox. Offsets
+are relative to the group:
 
-| Usage | Meaning |
+| Offset | Content |
 |---:|---|
-| 1 | position |
-| 3 | bone weights |
-| 4 | normal |
-| 5 | tangent |
-| 6 | binormal |
-| 7 | binormal sign |
+| `0x00` | `uint32` size of the group, followed by a 20-byte header |
+| `0x18` | `uint8`: number of registers, first register, 0, number of textures, named constants, system textures |
+| `0x1E` | `uint8` number of samplers |
+| `0x20` | the arrays in this order, then up to 12 bytes of padding |
 
-`boneVectors` holds three matrix rows per bone. `boneMatrices` only selects which
-part is shown.
+| Array | Record | Fields |
+|---|---:|---|
+| Textures | 140 bytes | `uint32` index (little-endian on Xbox too), 136-byte path |
+| Named constants | 56 bytes | 32-byte name, `uint32` hash, `uint8` register at `0x24`, `uint8` component count at `0x25`, four `float32` defaults at `0x28` |
+| System textures | 40 bytes | **unknown** |
+| Samplers, PC | 60 bytes | `uint32` register, a `D3D11_SAMPLER_DESC`, `uint32` 0 |
+| Samplers, Xbox | 8 bytes | register, three filter bytes, addressing of U, V, W, 0 |
+
+Addressing is 1 wrap, 2 mirror, 3 clamp, 4 border on PC and 0 wrap, 1 mirror, 2 clamp on
+Xbox. Image nodes follow it. Blender has one setting for both axes, so clamping on one
+axis is done with nodes.
+
+### Color
+
+- Lighting is neutral, and [reflections and highlights](#reflections-and-highlights)
+  are left out.
+- The surface is viewed straight on, at distance zero, so view-dependent tints and
+  distance fades are not reproduced.
+- World position is kept, for example for grime masks spread across the map. A shader
+  that uses the surface normal for color, such as snow on faces that point up, gets
+  Blender's normal without the normal map.
+- Transparent shaders multiply the color by opacity, which is divided out again.
+- Textures use the sRGB flag stored in the game file, on both platforms.
+- A surface that light does not change becomes an emission shader.
+- Many BF1943 shaders end with a factor of 0.5. It belongs to the material and is kept.
+  The levels have bright suns (`KeyColorIntensity` 6 to 7), and their maps
+  [bring that light](formats/weather.md#light). Objects that are imported alone **look darker
+  in Blender than in the game** until the lights are as strong.
+
+### Opacity
+
+The opacity of the pixel shader is used for alpha test and blending; see
+[render state](#pc-render-state-and-coverage). Glass depends on the view angle there, and
+that is kept. The nodes work out the view direction from the camera distance and the world
+position, so it also holds for objects that are moved or placed by a map.
+
+A constant opacity below the cutoff means that the game never draws the surface. **Verified
+(PC retail):** this holds for the backs of concrete road signs, for occluders such as
+`TnTShader1`, and for invisible walls. They are imported fully transparent, and
+`bc2_alpha_mode` is `source alpha test hides the surface`.
+
+### Normal maps
+
+**Implemented for PC and BF1943.** The importer looks for the term with the sun direction
+in the program. What the sun direction is multiplied with is the normal, in terms of the
+normal maps and the tangent frame of the mesh. This gives the channels, repeats, strength,
+and mixing of several maps without looking at texture names.
+
+- Around the frame, the shader's tangent points against rising U and its binormal against
+  rising V; see [Tangent frame](formats/meshes.md#tangent-frame).
+- Some shaders bind a normal map and do not bend the light with it; it only decides where
+  snow or dirt lies. That is so for 30 PC and 8 BF1943 materials. They get no normal map.
+- MedKit and AmmoBox are an example of a special mix: they repeat `Nm_General_001` 8x and
+  add it to the vertex normal with weight 0.4. Other shaders use the same texture with
+  weight 1 or 0.827.
+
+`bc2_normal_model` is `decoded pixel shader` or
+`decoded pixel shader; no normal map`.
 
 ### PC vertex values
 
@@ -1368,30 +1030,124 @@ fields are not imported, and only fields in vertex stream 0 are read.
 The decoded color of objects, terrain, and decals leaves out two kinds of light
 that shaders mix into it:
 
-- **Reflections.** A cube map reads as black. Shaders declare it with resource
-  dimension 9 or 10.
+- **Reflections.** A cube map reads as black. PC shaders declare it with resource
+  dimension 9 or 10, Xbox fetches with dimension 3. If nothing else is left of the color,
+  the surface is a mirror: it becomes metallic, with the tint of its reflection.
 - **Highlights.** Anything that depends on `outdoorLightDir` is removed: sums
   keep their other terms, and products with it become 0. A shader that uses the
-  sun direction to choose between two different colors is rejected.
+  sun direction to choose between two different colors is rejected. If nothing else is
+  left, the surface is black, as with scope tubes and lenses.
 
 Over eight PC levels, no object, terrain, or decal color became darker by
-removing highlights, which confirms that they are only ever added.
+removing highlights, which confirms that they are only ever added. How strong and sharp
+they are is **not** read from the shader. Blender's own highlight takes their place. The
+[last part of this section](#strength-and-sharpness) says what the shaders contain.
 
-A shader is rejected when it reads an unknown constant or vertex field, or when
-its color uses no texture, as with most glass. A mesh may also lack a UV field
-that the shader needs. The material then keeps its earlier approximate graph and
-the diagnostics list `object_shader_unsupported`. Counts are in
-[Validation and unknowns](validation-and-unknowns.md#pc-object-shader-colors).
+A surface without any highlight or reflection is matte: its
+**Specular IOR Level** becomes 0. Otherwise Blender's default sheen turns leaves that are seen from the side into pale
+mirrors. The importer looks at the arithmetic, not at names. Diffuse light only multiplies
+and adds the sun direction. A highlight also divides by the length of the sum of sun and
+view direction, or raises their angle to a power. A program that does either, or reads a
+cube map, is glossy.
 
-Characters, the vehicle surfaces with verified graphs, and all Xbox 360 and
-BF1943 materials do not use this path. Only the color is decoded this way;
-normals and opacity still follow the rules above. This is a preview of unlit
-color, **not** an exporter-safe material.
+Lit materials of two level databases, without terrain:
+
+| Database | Glossy | Matte | Examples of matte |
+|---|---:|---:|---|
+| `WAKE_ISLAND_S` | 245 | 195 | leaves, bark, wood, plaster, concrete, stone |
+| `MP_001` | 1,323 | 221 | leaves, bark, wood, trash |
+
+Terrain agrees with this. Of the 1,182 PC combinations, only the 8 with the layer
+`MudPuddles` in `SP_003_B` are glossy, and none on BF1943. Glossy decals are oil and water
+puddles on BF1943 and the highway of `SP_009` on PC.
+
+#### Strength and sharpness
+
+**Verified** in the lit object programs of `WAKE_ISLAND_S` and `MP_001`, and **not used** by
+the importer: each program that has a highlight has exactly one, a power of the angle between
+the normal and the half vector.
+
+```text
+highlight = (n + 4) / 8 * cos(half angle)^n * cos(sun angle)
+color     = paint + strength * (highlight - paint)
+```
+
+| Database | Programs with a highlight | Exponent `n` is a number | `n` comes from a texture | Factor `(n + 4) / 8` found |
+|---|---:|---:|---:|---:|
+| `WAKE_ISLAND_S` | 195 | 160 | 35 | 195 |
+| `MP_001` | 1,292 | 768 | 524 | 559 |
+
+The factor keeps the energy of a highlight the same at every sharpness, so the numbers fit the
+Principled BSDF: the roughness is `(2 / (n + 2))^(1/4)`, and the reflectance is about
+`strength`. Seen straight on, EEVEE and Cycles then give the brightness of the formula to within
+8 percent. At 60 degrees Blender was 3 to 17 times brighter in five test cases, more so for
+sharp highlights. Its reflectance rises much faster at flat angles than in the tank shaders,
+where it at most doubles.
+
+The hulls of the BF1943 tanks use `n` = 119.4 and a strength of 0.025 times a grime mask, and
+their tracks 82.1 and a third of the blue channel. Blender's defaults correspond to `n` = 13
+and 0.04.
+
+The importer keeps the defaults because highlights are only half of the gloss. The reflection
+of the sky is a separate term, and on the tank hulls it is the stronger one. It changes the
+paint before any light falls on it:
+
+```text
+paint = 1 - (1 - paint) * (1 - 3 * sky * green * (0.6 + 0.4 * mask))
+```
+
+Blender's default sheen stands in for this today. The exact highlight alone would take it
+away. Both need to change together, which means drawing the game's sky cube map in the color
+of the material.
+
+### Xbox 360 programs
+
+**Verified (BF1943):** the five level databases have 1,416 distinct programs. All are read
+without an error. They are big-endian. In addition to the
+[container fields](#bf1943-render-state-and-coverage), these are used:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| `0x00` | `uint32` | magic, `0x102A1100` for a pixel and `0x102A1101` for a vertex program |
+| `0x10`, `0x14` | `uint32` | offsets of the constant names and of the literal values |
+| shader header + `0x08` | `uint32` | control word; bit `0x40000` means that the pixel position is passed in a register |
+| shader header + `0x0C` | `uint32` | bits 8 to 15: the number of that register |
+| shader header + `0x14` | `uint32` | bits 5 to 9: number of interpolators |
+
+- The sign of X in the position register is negative on back faces.
+- Some programs write the constant 0 as `0 < -abs(x)` with any register for x. It counts as
+  0 on both platforms, although no PC object program was seen to use it.
+- Terrain samplers are named without the prefix `texture_`, for example
+  `sampler_heightmap` and `sampler_maskTileMap`.
+- Vertex data comes from fetch instructions. The importer replaces their addresses by the
+  fields of the vertex layout.
+- Bone weights are raw bytes that the shader divides by 255.
+- In operations with one constant and one register, the absolute and negate bits apply to
+  both.
+- Predicates, `kill`, and forward jumps are followed. Loops and calls are rejected; none
+  occurs.
+
+### What cannot be followed
+
+A shader is rejected when it reads an unknown constant or vertex field, or uses an
+operation that is not supported. A mesh may also lack a UV field that the shader needs. The
+material then uses the [fallback rules](#fallback-materials), and the diagnostics list
+`object_shader_unsupported`. Known cases:
+
+- 33 PC brick materials (`MaterialMasking/*`) use an integer addition (opcode 30). No mesh
+  placed on the 33 maps uses them. The BF1943 brick materials read an unknown vertex value.
+- Billboards that mix normals of several directions, 17 on PC and 6 on BF1943, and about
+  ten decals and bricks use the heuristic normal map.
+
+Counts are in
+[Validation and unknowns](validation-and-unknowns.md#object-shader-colors).
+
+This is a preview of unlit color, **not** an exporter-safe material.
 
 ## Material-map terrain fallback
 
-BF1943 terrain, and PC terrain without a readable `VisualTerrain` or shader,
-use the older approximation described here.
+Terrain without a readable `VisualTerrain` or shader uses the older approximation
+described here. No PC retail or BF1943 map needs it.
 
 The decoded 4096 x 4096 `MP_001` physical-material index map names
 `defaultmaterial`, Grass, Dirt, Tarmac, Gravel, Stone, and SeaBed. Blender
@@ -1424,7 +1180,7 @@ decals with material references, tiled source mask bounds, pixels-per-meter
 values, and Road spline links. Runtime `VisualTerrain` records and a
 2048 x 1024 BC4 (format code `3`) `MaskTileAtlas` compile those authoring records, but
 this fallback does not use them. These terrain decals are also separate from the
-mesh-material `Decal_Atlas_001` binding discussed above. None of this preview
+mesh-material `Decal_Atlas_001` binding. None of this preview
 selection is an exporter-safe terrain-material specification.
 
 ## Material interoperability boundary
@@ -1446,20 +1202,12 @@ authoritative.
 
 ## Generalization work still needed
 
-Do not globally classify every DXT5 resource as DXT5nm. A general material
-resolver needs to:
-
-- recover exact UV sources, constants, and swizzles per shader permutation;
-- decode nonstandard block-5 layouts and dynamic/non-affine coordinate
-  transforms instead of retaining semantic fallbacks;
-- distinguish every color, masks, specular, terrain, and normal role;
-- reproduce coverage that combines several texture channels, such as glass;
-- reconstruct cube/environment sampling instead of preserving it as metadata
-  beside a Blender-native approximation;
-- extend the verified BF1943 standalone material lookup to separately
-  validated Xbox BC2 or PS3 sources; those platforms remain geometry-only and
-  PS3 material behavior is unvalidated;
-- retain variant-specific behavior instead of applying one universal graph.
+- strength and sharpness of highlights, and reflections of the surroundings;
+- light with the strength of the game, so that BF1943 materials get their brightness;
+- the integer operations and vertex values of the brick shaders;
+- billboards that mix several normals;
+- standalone material lookup for Xbox BC2 and PS3 sources. These platforms remain
+  geometry-only, and PS3 material behavior is unvalidated.
 
 Shader bytecode and extracted game resources should remain local research
 inputs. Commit summaries and independently written format facts, not copied

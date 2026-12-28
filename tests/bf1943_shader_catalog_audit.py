@@ -18,6 +18,12 @@ from bc2_frostbite_importer.core.level import (
     with_database_surfaces,
 )
 from bc2_frostbite_importer.core.repository import AssetRepository
+from bc2_frostbite_importer.core.shadergraph import (
+    decal_surface,
+    is_lit_program,
+    terrain_surface,
+)
+from bc2_frostbite_importer.core.visualterrain import parse_visual_terrain
 
 
 EXPECTED_DATABASES = {
@@ -30,12 +36,29 @@ EXPECTED_DATABASES = {
     "levels/wake_island_tutorial/shaders/single.res": (551, 2582),
 }
 
+# Alpha-tested materials, and those of them whose coverage reads a texture.
+EXPECTED_COVERAGE = {
+    "systems/ui/shaders.res": (1, 0),
+    "scenes/uibackground/shaders/single.res": (0, 0),
+    "levels/coral_sea/shaders/single.res": (96, 88),
+    "levels/guadal_canal/shaders/single.res": (117, 108),
+    "levels/iwo_jima_s/shaders/single.res": (114, 105),
+    "levels/wake_island_s/shaders/single.res": (95, 87),
+    "levels/wake_island_tutorial/shaders/single.res": (94, 87),
+}
+
 EXPECTED_MAPS = {
     "CORAL_SEA": {
         "placements": 2889,
         "meshes": 29,
         "surfaces": 79,
         "database_surfaces": 0,
+        "terrain": {
+            "tiles": 1,
+            "combinations": 12,
+            "layer_programs": 24,
+            "decal_programs": 0,
+        },
         "matches": {"exact": 78, "missing": 1},
     },
     "GUADAL_CANAL": {
@@ -43,6 +66,12 @@ EXPECTED_MAPS = {
         "meshes": 103,
         "surfaces": 257,
         "database_surfaces": 0,
+        "terrain": {
+            "tiles": 13,
+            "combinations": 34,
+            "layer_programs": 68,
+            "decal_programs": 8,
+        },
         "matches": {"exact": 253, "missing": 4},
     },
     "IWO_JIMA_S": {
@@ -50,6 +79,12 @@ EXPECTED_MAPS = {
         "meshes": 111,
         "surfaces": 288,
         "database_surfaces": 2,
+        "terrain": {
+            "tiles": 13,
+            "combinations": 30,
+            "layer_programs": 60,
+            "decal_programs": 10,
+        },
         "matches": {
             "exact": 277,
             "shader_reference_suffix": 2,
@@ -61,6 +96,12 @@ EXPECTED_MAPS = {
         "meshes": 98,
         "surfaces": 245,
         "database_surfaces": 4,
+        "terrain": {
+            "tiles": 1,
+            "combinations": 34,
+            "layer_programs": 66,
+            "decal_programs": 8,
+        },
         "matches": {
             "exact": 236,
             "shader_reference_suffix": 1,
@@ -72,6 +113,12 @@ EXPECTED_MAPS = {
         "meshes": 101,
         "surfaces": 249,
         "database_surfaces": 4,
+        "terrain": {
+            "tiles": 1,
+            "combinations": 34,
+            "layer_programs": 66,
+            "decal_programs": 8,
+        },
         "matches": {
             "exact": 240,
             "shader_reference_suffix": 1,
@@ -123,6 +170,54 @@ def _texture_asset(repository, path, preferred_archives):
         if asset is not None:
             return asset
     return None
+
+
+def _terrain(repository, scene, database, preferred_archives):
+    """Decode every lit program of a map's terrain layers and decals."""
+    asset, raw = repository.read_asset_path(
+        scene.visual_terrain_path,
+        max_size=1 << 30,
+        preferred_archives=preferred_archives,
+    )
+    terrain = parse_visual_terrain(raw, asset["platform"])
+
+    def programs(keys):
+        for key in keys:
+            for program in database.material(key).programs:
+                if is_lit_program(program.pixel):
+                    yield program
+
+    layers = [
+        terrain_surface(program.vertex, program.pixel, program.pixel_constants)
+        for program in programs(item.shader for item in terrain.combinations)
+    ]
+    decals = [
+        decal_surface(
+            program.vertex,
+            program.pixel,
+            {
+                field.semantic_index: field.offset
+                for field in program.layout.fields
+            },
+            program.pixel_constants,
+        )
+        for program in programs(
+            sorted(
+                {
+                    section.shader
+                    for mesh in terrain.decal_meshes
+                    if mesh is not None
+                    for section in mesh.sections
+                }
+            )
+        )
+    ]
+    return {
+        "tiles": len(terrain.tiles),
+        "combinations": len(terrain.combinations),
+        "layer_programs": len(layers),
+        "decal_programs": len(decals),
+    }
 
 
 def main():
@@ -178,6 +273,30 @@ def main():
                     f"{row['path']} has {database.trailing_bytes} trailing "
                     "bytes"
                 )
+            tested = traced = 0
+            for material in database.materials:
+                state = material.render_state()
+                if state is None:
+                    raise AssertionError(
+                        f"{material.key} has no usable render state"
+                    )
+                errors = {
+                    variant.coverage_error
+                    for variant in material.variants
+                    if variant.coverage_error
+                }
+                if errors:
+                    raise AssertionError(
+                        f"{material.key} coverage failed: {sorted(errors)}"
+                    )
+                if state.alpha_test:
+                    tested += 1
+                    traced += bool(material.alpha_sources)
+            if (tested, traced) != EXPECTED_COVERAGE[path]:
+                raise AssertionError(
+                    f"{row['path']} coverage is {(tested, traced)}, "
+                    f"expected {EXPECTED_COVERAGE[path]}"
+                )
             databases[path] = database
 
         maps = {}
@@ -231,6 +350,7 @@ def main():
                     for definition in scene.meshes
                     if not definition.surfaces
                 ),
+                "terrain": _terrain(repository, scene, database, archives),
                 "matches": dict(matches),
             }
             if actual != expected:
@@ -259,6 +379,8 @@ def main():
                         path: {
                             "materials": values[0],
                             "bindings": values[1],
+                            "alpha_tested": EXPECTED_COVERAGE[path][0],
+                            "traced_coverage": EXPECTED_COVERAGE[path][1],
                         }
                         for path, values in EXPECTED_DATABASES.items()
                     },

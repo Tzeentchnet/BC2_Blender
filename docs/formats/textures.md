@@ -14,9 +14,9 @@ Two layouts are implemented.
 
 | Offset | Type | Meaning |
 |---:|---|---|
-| `0x04` | `uint32` | `1` for a cube map, otherwise `0` (PC) |
+| `0x04` | `uint32` | `1` for a cube map, otherwise `0` |
 | `0x08` | `uint32` | format code |
-| `0x0C` | `uint32` | bit 0 is set for sRGB color (PC) |
+| `0x0C` | `uint32` | bit 0 is set for sRGB color |
 | `0x10` | `uint32` | width |
 | `0x14` | `uint32` | height |
 | `0x1C` | `uint32` | mip count |
@@ -30,7 +30,7 @@ The wrapped form begins with `RES`.
 | Offset | Type | Meaning |
 |---:|---|---|
 | `0x48` | `uint32` | format code |
-| `0x4C` | `uint32` | bit 0 is set for sRGB color (PC) |
+| `0x4C` | `uint32` | bit 0 is set for sRGB color |
 | `0x50` | `uint32` | width |
 | `0x54` | `uint32` | height |
 | `0x5C` | `uint32` | mip count |
@@ -41,12 +41,13 @@ PC data normally prefers little-endian fields. Xbox 360 and PS3 conventions
 prefer big-endian fields. Header detection validates format, dimensions, and
 mip count, but a known platform should always be supplied.
 
-The sRGB bit is **verified** on about 480 PC textures: color textures set it,
+The sRGB bit is **verified** on about 480 PC textures and on the 819 textures that the
+BF1943 maps use: color textures set it,
 while masks, normal maps, and `OcRGB` textures do not. Other bits are
-**unknown**, and the field is not read on consoles. PC terrain
+**unknown**, and the field is not read on PS3. PC terrain
 materials and object materials with a
-[decoded shader color](../shaders-and-materials.md#pc-object-shader-colors) use the
-bit. Other object materials still choose a color space by texture role.
+[decoded shader](../shaders-and-materials.md#object-shaders) use the
+bit. The few other object materials choose a color space by texture role.
 
 ## Implemented format codes
 
@@ -56,9 +57,10 @@ bit. Other object materials still choose a color space by texture role.
 | `1` | DXT3 / BC2 | 4 x 4 | 16 |
 | `2`, `19`, `20` | DXT5 / BC3 | 4 x 4 | 16 |
 | `3` | BC4, one channel (BF1943 evidence) | 4 x 4 | 8 |
+| `5` | RGB565, written as 8-bit BGRA (Xbox 360 only) | 1 x 1 | 2 |
 | `9` | ARGB8888 | 1 x 1 | 4 |
 | `10` | L8 | 1 x 1 | 1 |
-| `13` | RGBA16F (PC only) | 1 x 1 | 8 |
+| `13` | RGBA16F (PC, and Xbox 360 cube maps) | 1 x 1 | 8 |
 
 The DDS writer emits a standard 128-byte little-endian header. L8 uses an
 8-bit luminance mask. ARGB8888 uses explicit channel masks.
@@ -70,8 +72,21 @@ values above 1.0. Earlier versions mislabeled it as DXT5. The DDS uses legacy
 FourCC value `113` (`D3DFMT_A16B16G16R16F`). Blender 5.2.2 rejects RGBA16F DDS
 files with either legacy or `DX10` headers, so the importer loads a generated
 uncompressed half-float EXR instead. The EXR keeps the exact base-level pixels
-but **drops the lower mips**; the DDS keeps them. Code `13` on Xbox 360 is
-unknown and is rejected explicitly.
+but **drops the lower mips**; the DDS keeps them.
+
+**Verified (BF1943)** on the five different sky cube maps: code `13` stores tiled 8-byte texels of four
+big-endian half floats. Field `0x04` is 1, and the base level of all six faces comes first,
+in the face order of Direct3D. The smaller levels follow. Their placement is **unknown**, so
+the import keeps **only the base level**. Code `13` is rejected on PS3 and for Xbox 360
+textures that are not cube maps. Cube maps in other formats, such as one DXT5 sample in
+BF1943, still import as their first face.
+
+**Verified (BF1943)** on both textures that use it: code `5` is RGB565, stored as tiled
+big-endian `uint16` with red in the high bits. Each holds three unrelated gray masks. Read
+this way, neighboring pixels fit together in every channel; with other layouts or byte
+orders they do not. The DDS holds 8 bits per channel, and both resources store one
+allocation for the whole mip chain, of which **only the base level** is imported. This is
+**not a lossless round trip**. Code `5` is rejected on other platforms.
 
 PC cube maps are **verified** on all 21 indexed `ITexture` samples with field
 `0x04` equal to `1`: the payload is exactly six complete mip chains. The DDS
@@ -94,15 +109,10 @@ pixels were within 0.71 of 255 levels of a separate BC4 decoder.
 **Unknown on PC:** none of 546 randomly chosen PC textures, out of 4,021, uses
 code `3`. The importer would read it as BC4 there too.
 
-Decoding the blocks does not establish what the atlas means for the terrain
-layers. PC atlases are L8 and are decoded; see
+The mask atlases of the BF1943 maps are unpacked into terrain layer masks with a
+separate BC4 decoder (`luminance_pixels` in
+[`texture.py`](../../bc2_frostbite_importer/core/texture.py)); see
 [Mask atlas](terrain-and-dbx.md#mask-atlas).
-
-Format code `5` remains **unknown**. Five BF1943 resources use 512 x 512,
-ten-mip allocations consistent with two bytes per pixel, but the channel
-layout and DDS masks are not verified. They are rejected rather than labeled
-as RGB565, RGBA4444, or another 16-bit format based only on allocation size or
-filename.
 
 ## Xbox 360 tiled surfaces
 
@@ -169,7 +179,7 @@ stride-48 declaration instead of the high-range byte-36 repeating coordinate.
 
 Do not infer any of the following from `DXT5` alone:
 
-- sRGB versus non-color data (on PC, use the header bit above);
+- sRGB versus non-color data (use the header bit above);
 - alpha transparency;
 - normal-map channels;
 - channel packing;
@@ -208,10 +218,9 @@ Frostbite texture storage. Header fields, mip allocations, BC formats, Xbox
 tiling, console block byte order, channel packing, and color space require
 binary fixtures or decoded retail evidence.
 
-The BF1943 package-wide bounded pass converts 1,499 of 1,510 XenonTexture
-resources: 826 DXT1, 160 BC4, 419 DXT5, 48 ARGB8888, and 46 L8. The other 11
-are rejected: five use format code `5`, and six use code `13`. Older totals
-counted the code-13 textures as DXT5 and the BC4 ones as DXT1.
+The BF1943 package-wide pass converts all 1,510 XenonTexture
+resources: 826 DXT1, 160 BC4, 419 DXT5, 48 ARGB8888, 46 L8, six RGBA16F, and five
+RGB565. The sRGB bit is set on 758 of them.
 
 ## Writer requirements
 

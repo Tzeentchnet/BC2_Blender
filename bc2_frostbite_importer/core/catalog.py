@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Iterable
 
@@ -21,6 +22,56 @@ _TABLES = (
     "archives",
     "meta",
 )
+_SCHEMA = """
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE archives (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    size INTEGER NOT NULL,
+    platform TEXT NOT NULL,
+    locator TEXT NOT NULL,
+    indexed INTEGER NOT NULL DEFAULT 0,
+    payload_offset INTEGER,
+    payload_compressed INTEGER,
+    payload_size INTEGER,
+    asset_count INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+CREATE TABLE assets (
+    id INTEGER PRIMARY KEY,
+    archive_id INTEGER NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+    path TEXT NOT NULL COLLATE NOCASE,
+    asset_type TEXT NOT NULL,
+    category TEXT NOT NULL,
+    payload_offset INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    alternate_size INTEGER NOT NULL,
+    flags INTEGER NOT NULL,
+    UNIQUE(archive_id, path, payload_offset)
+);
+CREATE INDEX assets_category_idx ON assets(category);
+CREATE INDEX assets_type_idx ON assets(asset_type);
+CREATE INDEX assets_path_idx ON assets(path);
+CREATE TABLE shader_databases (
+    asset_id INTEGER PRIMARY KEY
+        REFERENCES assets(id) ON DELETE CASCADE,
+    material_count INTEGER NOT NULL
+);
+CREATE TABLE shader_material_keys (
+    asset_id INTEGER NOT NULL
+        REFERENCES shader_databases(asset_id) ON DELETE CASCADE,
+    material_key TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY(asset_id, material_key)
+);
+CREATE INDEX shader_material_keys_key_idx
+    ON shader_material_keys(material_key);
+"""
+# Another Blender window that uses the same cache can hold the catalog while it
+# stores the assets of a large archive.
+_LOCK_TIMEOUT_SECONDS = 60.0
 _CONTENT_GROUP_PREFIXES = {
     "CHARACTER": (
         "characters/%",
@@ -167,13 +218,14 @@ class AssetCatalog:
     def __init__(self, database_path: str | Path):
         self.path = Path(database_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(self.path)
+        self.connection = sqlite3.connect(
+            self.path, timeout=_LOCK_TIMEOUT_SECONDS
+        )
         try:
             self.connection.row_factory = sqlite3.Row
             self.connection.execute("PRAGMA foreign_keys = ON")
-            self.connection.execute("PRAGMA journal_mode = WAL")
-            self._discard_other_schema()
-            self._create_schema()
+            self._enable_journal()
+            self._prepare_schema()
         except sqlite3.OperationalError as exc:
             # The file itself is fine, but locked or not writable.
             self.connection.close()
@@ -187,134 +239,102 @@ class AssetCatalog:
                 f"{self.path}"
             ) from exc
 
-    def _discard_other_schema(self):
-        """Empty a catalog that another schema version wrote.
+    def _enable_journal(self):
+        """Let others read while one window writes.
 
-        Every row can be read from the source again, so the catalog is
-        rebuilt by the next scan instead of being converted.
+        SQLite waits for locks by itself, but not for this one: it fails at
+        once while another window opens the same new file.
         """
-        tables = {
-            row["name"]
-            for row in self.connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
-        if not tables:
-            return
-        if "meta" in tables and self.meta("schema_version") == SCHEMA_VERSION:
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                self.connection.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() > deadline:
+                    raise
+            time.sleep(0.01)
+
+    def _prepare_schema(self):
+        """Create the tables, or replace those of another schema version.
+
+        Every row can be read from the source again, so an old catalog is
+        rebuilt by the next scan instead of being converted. When several
+        Blender windows open the same cache, the first one does this and the
+        others wait for it.
+        """
+        if self._has_schema():
             return
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            if self._has_schema():
+                return
             for table in _TABLES:
                 self.connection.execute(f"DROP TABLE IF EXISTS {table}")
+            for statement in _SCHEMA.split(";"):
+                self.connection.execute(statement)
+            self.connection.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
+                (SCHEMA_VERSION,),
+            )
 
-    def _create_schema(self):
-        self.connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS archives (
-                id INTEGER PRIMARY KEY,
-                path TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                size INTEGER NOT NULL,
-                platform TEXT NOT NULL,
-                locator TEXT NOT NULL,
-                indexed INTEGER NOT NULL DEFAULT 0,
-                payload_offset INTEGER,
-                payload_compressed INTEGER,
-                payload_size INTEGER,
-                asset_count INTEGER NOT NULL DEFAULT 0,
-                error TEXT
-            );
-            CREATE TABLE IF NOT EXISTS assets (
-                id INTEGER PRIMARY KEY,
-                archive_id INTEGER NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
-                path TEXT NOT NULL COLLATE NOCASE,
-                asset_type TEXT NOT NULL,
-                category TEXT NOT NULL,
-                payload_offset INTEGER NOT NULL,
-                size INTEGER NOT NULL,
-                alternate_size INTEGER NOT NULL,
-                flags INTEGER NOT NULL,
-                UNIQUE(archive_id, path, payload_offset)
-            );
-            CREATE INDEX IF NOT EXISTS assets_category_idx ON assets(category);
-            CREATE INDEX IF NOT EXISTS assets_type_idx ON assets(asset_type);
-            CREATE INDEX IF NOT EXISTS assets_path_idx ON assets(path);
-            CREATE TABLE IF NOT EXISTS shader_databases (
-                asset_id INTEGER PRIMARY KEY
-                    REFERENCES assets(id) ON DELETE CASCADE,
-                material_count INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS shader_material_keys (
-                asset_id INTEGER NOT NULL
-                    REFERENCES shader_databases(asset_id) ON DELETE CASCADE,
-                material_key TEXT NOT NULL COLLATE NOCASE,
-                PRIMARY KEY(asset_id, material_key)
-            );
-            CREATE INDEX IF NOT EXISTS shader_material_keys_key_idx
-                ON shader_material_keys(material_key);
-            """
-        )
-        self.connection.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-            (SCHEMA_VERSION,),
-        )
-        self.connection.commit()
+    def _has_schema(self) -> bool:
+        has_meta = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+        ).fetchone()
+        return bool(has_meta) and self.meta("schema_version") == SCHEMA_VERSION
 
     def close(self):
         self.connection.close()
 
-    def reset(self, source_path: str, source_kind: str):
-        """Empty the catalog; it counts as unscanned until the archives of
-        the source are listed and ``set_source_fingerprint`` is called."""
+    def replace_archives(
+        self,
+        source_path: str,
+        source_kind: str,
+        fingerprint: str,
+        archives: Iterable[ArchiveDescriptor],
+    ):
+        """List the archives of a source in an empty catalog.
+
+        This is one step, so nobody sees half a list. If another Blender
+        window listed the source in the meantime, its list stays: that window
+        may be importing already.
+        """
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            if (
+                self.meta("source_fingerprint") == fingerprint
+                and self.meta("source_kind") == source_kind
+            ):
+                return
             self.connection.execute("DELETE FROM assets")
             self.connection.execute("DELETE FROM archives")
-            self.connection.execute(
-                "DELETE FROM meta WHERE key = 'source_fingerprint'"
-            )
+            for archive in archives:
+                self._insert_archive(archive)
             self.connection.executemany(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                 (
                     ("source_path", source_path),
                     ("source_kind", source_kind),
+                    ("source_fingerprint", fingerprint),
                 ),
             )
 
-    def set_source_fingerprint(self, fingerprint: str):
-        with self.connection:
-            self.connection.execute(
-                "INSERT OR REPLACE INTO meta(key, value) "
-                "VALUES('source_fingerprint', ?)",
-                (fingerprint,),
-            )
+    def _insert_archive(self, archive: ArchiveDescriptor) -> int:
+        locator = json.dumps(archive.locator, sort_keys=True, separators=(",", ":"))
+        return self.connection.execute(
+            """
+            INSERT INTO archives(path, size, platform, locator)
+            VALUES(?, ?, ?, ?)
+            """,
+            (archive.path, archive.size, archive.platform, locator),
+        ).lastrowid
 
     def meta(self, key: str) -> str | None:
         row = self.connection.execute(
             "SELECT value FROM meta WHERE key = ?", (key,)
         ).fetchone()
         return row["value"] if row else None
-
-    def upsert_archive(self, archive: ArchiveDescriptor) -> int:
-        locator = json.dumps(archive.locator, sort_keys=True, separators=(",", ":"))
-        with self.connection:
-            self.connection.execute(
-                """
-                INSERT INTO archives(path, size, platform, locator)
-                VALUES(?, ?, ?, ?)
-                ON CONFLICT(path) DO UPDATE SET
-                    size=excluded.size,
-                    platform=excluded.platform,
-                    locator=excluded.locator
-                """,
-                (archive.path, archive.size, archive.platform, locator),
-            )
-        row = self.connection.execute(
-            "SELECT id FROM archives WHERE path = ?", (archive.path,)
-        ).fetchone()
-        return int(row["id"])
 
     def archive(self, archive_id: int):
         return self.connection.execute(
@@ -364,7 +384,7 @@ class AssetCatalog:
         ).fetchone()
         return int(row["indexed_count"] or 0), int(row["total_count"])
 
-    def replace_archive_assets(
+    def add_archive_assets(
         self,
         archive_id: int,
         entries: Iterable[FbrbEntry],
@@ -372,11 +392,15 @@ class AssetCatalog:
         payload_compressed: bool,
         payload_size: int,
     ):
+        """Store the content of an archive, unless it is indexed already.
+
+        Another Blender window may use the asset numbers, so they never change.
+        """
         active = [entry for entry in entries if not entry.deleted]
         with self.connection:
-            self.connection.execute(
-                "DELETE FROM assets WHERE archive_id = ?", (archive_id,)
-            )
+            self.connection.execute("BEGIN IMMEDIATE")
+            if self.archive(archive_id)["indexed"]:
+                return
             self.connection.executemany(
                 """
                 INSERT INTO assets(
@@ -540,6 +564,16 @@ class AssetCatalog:
                 (asset_id,),
             )
         )
+
+    def count_shader_materials(self, asset_id: int, text: str) -> int:
+        """Count the recorded material keys that contain ``text``."""
+        return self.connection.execute(
+            """
+            SELECT COUNT(*) FROM shader_material_keys
+            WHERE asset_id = ? AND instr(lower(material_key), ?)
+            """,
+            (asset_id, text.casefold()),
+        ).fetchone()[0]
 
     def shader_database_recorded(self, asset_id: int) -> bool:
         return (

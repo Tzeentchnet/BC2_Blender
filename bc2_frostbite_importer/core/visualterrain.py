@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""PC ``VisualTerrain`` resources: decal meshes, layer tiles, combinations.
+"""``VisualTerrain`` resources: decal meshes, layer tiles, combinations.
 
 The record layout was worked out by openbc2/bc2-exporter (GPL-3.0-or-later).
+PC files are little-endian. Battlefield 1943 files have the same records in
+big-endian order.
 """
 
 from __future__ import annotations
@@ -113,8 +115,9 @@ class TerrainLayerMasks:
 
 
 class _Reader:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, endian: str = "<"):
         self.data = data
+        self.endian = endian
         self.position = 0
 
     def take(self, size: int, context: str) -> bytes:
@@ -126,7 +129,7 @@ class _Reader:
         return raw
 
     def unpack(self, layout: str, context: str) -> tuple:
-        layout = "<" + layout
+        layout = self.endian + layout
         return struct.unpack(
             layout, self.take(struct.calcsize(layout), context)
         )
@@ -171,10 +174,11 @@ def _decal_mesh(reader: _Reader) -> TerrainDecalMesh | None:
             "VisualTerrain decal vertex buffer has an unexpected stride"
         )
     vertices = tuple(
-        struct.iter_unpack("<5f4e", reader.take(vertex_bytes, "decal vertices"))
+        struct.iter_unpack(
+            reader.endian + "5f4e", reader.take(vertex_bytes, "decal vertices")
+        )
     )
-    index_data = reader.take(index_count * 4, "decal indices")
-    indices = struct.unpack(f"<{index_count}I", index_data)
+    indices = reader.unpack(f"{index_count}I", "decal indices")
     if max(indices, default=-1) >= vertex_count:
         raise CorruptDataError("VisualTerrain decal index is out of range")
     if any(
@@ -217,9 +221,7 @@ def _layer_tile(reader: _Reader, combination_count: int) -> TerrainLayerTile:
     if not 1 <= grid <= 4096:
         raise CorruptDataError(f"Unsafe VisualTerrain layer grid: {grid}")
     cells = grid * grid
-    slots = struct.unpack(
-        f"<{cells * 4}H", reader.take(cells * 8, "layer tile slots")
-    )
+    slots = reader.unpack(f"{cells * 4}H", "layer tile slots")
     cells_per_slot = reader.take(cells * 4, "layer tile slot scales")
     if reader.unpack("I", "layer tile grid")[0] != grid:
         raise CorruptDataError("VisualTerrain layer grids differ in size")
@@ -247,9 +249,15 @@ def _layer_tile(reader: _Reader, combination_count: int) -> TerrainLayerTile:
     )
 
 
-def parse_visual_terrain(data: bytes) -> VisualTerrain:
-    """Parse a little-endian PC ``VisualTerrain`` to its exact end."""
-    reader = _Reader(data)
+def parse_visual_terrain(
+    data: bytes, platform: str | None = "pc"
+) -> VisualTerrain:
+    """Parse a ``VisualTerrain`` of the PC or Battlefield 1943 to its end."""
+    if platform not in {None, "pc", "xbox360"}:
+        raise CorruptDataError(
+            f"VisualTerrain is not supported for platform {platform!r}"
+        )
+    reader = _Reader(data, ">" if platform == "xbox360" else "<")
     # A tile without decals stores four zero words in each list.
     tile_count = reader.count("tile count")
     decal_meshes = tuple(_decal_mesh(reader) for _ in range(tile_count))

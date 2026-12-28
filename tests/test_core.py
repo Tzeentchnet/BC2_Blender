@@ -5,20 +5,24 @@ from __future__ import annotations
 import dataclasses
 import errno
 import gzip
+import io
 import os
 import shutil
 import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
 from bc2_frostbite_importer.core import terrain as terrain_module
 from bc2_frostbite_importer.core import texture
+from bc2_frostbite_importer.core import xenos
 from bc2_frostbite_importer.core.assembly import (
     animation_tree_base_set_references,
     animation_tree_clip_references,
@@ -83,6 +87,7 @@ from bc2_frostbite_importer.core.mesh import (
     _decode_uv_channel,
     _position_format,
     _unpack_vertices,
+    fitting_layouts,
     parse_composite_lod_part_names,
     parse_composite_lod_parts,
     parse_meshdata,
@@ -90,6 +95,7 @@ from bc2_frostbite_importer.core.mesh import (
     remove_mesh_parts,
     split_mesh_subset_by_parts,
     subset_vertex_values,
+    with_declared_uvs,
 )
 from bc2_frostbite_importer.core.records import ArchiveDescriptor
 from bc2_frostbite_importer.core.repository import AssetRepository
@@ -100,8 +106,13 @@ from bc2_frostbite_importer.core.dxbc import (
     texture_coordinate_routes,
 )
 from bc2_frostbite_importer.core.shaderdb import (
+    ShaderConstant,
     ShaderRoutes,
+    ShaderSampler,
     ShaderVariant,
+    ShaderVertexField,
+    ShaderVertexLayout,
+    _parameter_group,
     _rdef_texture_parameters,
     _vertex_layout,
     parse_shader_database,
@@ -948,11 +959,222 @@ def make_vertex_layout(stride: int, codes, *extra_streams):
     return _vertex_layout(bytes(raw))
 
 
+def make_layout(stride: int, *, uvs=(), normal=None, part_index=None):
+    """A vertex layout that names where a mesh stores these fields."""
+    fields = [(6, offset) for offset in uvs]
+    if normal is not None:
+        fields.append((4 << 8 | 8, normal))
+    if part_index is not None:
+        fields.append((2 << 8 | 12, part_index))
+    return ShaderVertexLayout(
+        b"",
+        stride,
+        0,
+        tuple(
+            ShaderVertexField(code, offset, 4, index, (0, 1))
+            for index, (code, offset) in enumerate(fields)
+        ),
+    )
+
+
+def _xenos_fetch(
+    register: int,
+    slot: int,
+    swizzle: tuple[int, int, int, int] = (0, 1, 2, 3),
+    *,
+    predicated: bool = False,
+    operation: int = 1,
+    source: int = 0,
+    source_swizzle: tuple[int, int, int] = (0, 1, 2),
+    dimension: int = 1,
+) -> tuple[bool, tuple[int, int, int]]:
+    """Texture fetch; swizzle 4 and 5 are constants, 7 keeps the old value.
+
+    Operation 0 is a vertex fetch, and dimension 3 a cube map.
+    """
+    packed = sum(value << 3 * i for i, value in enumerate(swizzle))
+    coordinate = sum(
+        value << 26 + 2 * i for i, value in enumerate(source_swizzle)
+    )
+    return True, (
+        operation | source << 5 | register << 12 | slot << 20 | coordinate,
+        packed | predicated << 31,
+        dimension << 14,
+    )
+
+
+def _xenos_alu(
+    operation: int = 0,
+    *sources: tuple | None,
+    vector: tuple[int, int] = (0, 0),
+    scalar: tuple[int, int, int] = (50, 0, 0),
+    export: bool = False,
+    predicated: bool = False,
+    predicate: bool = False,
+    clamp: tuple[bool, bool] = (False, False),
+    absolute_constants: bool = False,
+) -> tuple[bool, tuple[int, int, int]]:
+    """Vector and scalar operation on registers.
+
+    A source is (register, swizzle) with "c" for a constant and "-" for a
+    negative value as optional third item; ``None`` is constant 0.
+    ``vector`` is (register, mask), ``scalar`` is (operation, register, mask).
+    The scalar unit reads the third source. ``clamp`` is for both units.
+    """
+    swizzles = numbers = selected = 0
+    for index, source in enumerate(sources):
+        if source is None:
+            continue
+        register, components, *kind = source
+        kind = kind[0] if kind else ""
+        for i, component in enumerate(components):
+            swizzles |= (component - i & 3) << 2 * i + 16 - 8 * index
+        swizzles |= ("-" in kind) << 26 - index
+        numbers |= register << 16 - 8 * index
+        selected |= ("c" not in kind) << 31 - index
+    return False, (
+        vector[0]
+        | absolute_constants << 7
+        | scalar[1] << 8
+        | export << 15
+        | vector[1] << 16
+        | scalar[2] << 20
+        | clamp[0] << 24
+        | clamp[1] << 25
+        | scalar[0] << 26,
+        swizzles | predicated << 28 | predicate << 27,
+        numbers | operation << 24 | selected,
+    )
+
+
+def _xenos_shader(
+    *flow,
+    vertex: bool = False,
+    constants: dict | None = None,
+    samplers: dict | None = None,
+    literals: dict | None = None,
+    inputs: dict | None = None,
+    outputs: dict | None = None,
+    position_register: int | None = None,
+) -> bytes:
+    """Compile (control-flow opcode, instructions or jump target) pairs.
+
+    ``constants`` maps registers to (name, element count), ``samplers`` slots
+    to names, and ``literals`` registers to four numbers. ``inputs`` maps
+    pixel registers, or the addresses of vertex fetches, to their texture
+    coordinates, and ``outputs`` vertex exports. ``position_register``
+    receives the position of a pixel.
+    """
+    start = (len(flow) + 1) // 2
+    encoded = []
+    body = []
+    for opcode, value in flow:
+        word = opcode << 44
+        if isinstance(value, int):
+            word |= value
+        else:
+            word |= start + len(body) | len(value) << 12
+            for position, (is_fetch, words) in enumerate(value):
+                word |= is_fetch << 16 + 2 * position
+                body.append(words)
+        encoded.append(word)
+    encoded.extend([0] * (len(encoded) % 2))
+    code = b"".join(
+        struct.pack(
+            ">3I",
+            first & 0xFFFFFFFF,
+            first >> 32 | (second & 0xFFFF) << 16,
+            second >> 16,
+        )
+        for first, second in zip(encoded[::2], encoded[1::2])
+    ) + b"".join(struct.pack(">3I", *words) for words in body)
+    literals = literals or {}
+    inputs = inputs or {}
+    links = (outputs or {}) if vertex else inputs
+    header = struct.pack(
+        ">6I",
+        16 * max(len(literals), 1),
+        len(code),
+        0x40000 if position_register is not None else 0,
+        (position_register or 0) << 8,
+        0,
+        len(links) << 5,
+    )
+    if vertex:
+        header += struct.pack(">3I", 0, len(inputs), 0) + b"".join(
+            struct.pack(">I", semantic << 16 | 5 << 12 | address)
+            for address, semantic in inputs.items()
+        )
+    else:
+        header += bytes(8)
+    header += b"".join(
+        struct.pack(">I", register << 8 | 5 << 4 | semantic)
+        for register, semantic in links.items()
+    )
+
+    # Offsets in the constant table count from after its size.
+    entries = [
+        (name, 2, register, count)
+        for register, (name, count) in (constants or {}).items()
+    ] + [(name, 3, slot, 1) for slot, name in (samplers or {}).items()]
+    names = b""
+    records = b""
+    for name, kind, register, count in entries:
+        records += struct.pack(
+            ">I4H2I",
+            28 + 20 * len(entries) + len(names),
+            kind,
+            register,
+            count,
+            0,
+            0,
+            0,
+        )
+        names += name.encode("ascii") + b"\0"
+    table = struct.pack(">3I2I2I", 28, 0, 0, len(entries), 28, 0, 0)
+    table += records + names
+    table = struct.pack(">I", len(table)) + table
+    table += bytes(-len(table) % 4)
+
+    literal_table = bytes(20) + b"".join(
+        struct.pack(
+            ">2HI", register + (0 if vertex else 256), 4, 16 * index
+        )
+        for index, register in enumerate(literals)
+    ) + bytes(8)
+
+    # The code follows the literal constants in the physical part.
+    physical = (
+        b"".join(struct.pack(">4f", *item) for item in literals.values())
+        or bytes(16)
+    ) + code
+    parts = table + literal_table + header
+    return (
+        struct.pack(
+            ">9I",
+            0x102A1101 if vertex else 0x102A1100,
+            36 + len(parts),
+            len(physical),
+            0,
+            36,
+            36 + len(table),
+            36 + len(table) + len(literal_table),
+            0,
+            0,
+        )
+        + parts
+        + physical
+    )
+
+
 def make_xbox_shader_database(
     *,
     vertex_shader_index: int = 0,
     key_count: int = 1,
     trailing: bytes = b"",
+    render_flags: int = 0,
+    alpha_reference: int = 0,
+    pixel_shader: bytes = b"PIXL",
 ) -> bytes:
     entry_reference = b"E" * 16
     layout_reference = b"L" * 16
@@ -988,8 +1210,8 @@ def make_xbox_shader_database(
 
     data.extend(struct.pack(">I", 1))
     data.extend(pixel_reference)
-    data.extend(struct.pack(">I", 4))
-    data.extend(b"PIXL")
+    data.extend(struct.pack(">I", len(pixel_shader)))
+    data.extend(pixel_shader)
     data.extend(struct.pack(">3I", 1, 0, 0))
 
     data.extend(struct.pack(">I", 1))
@@ -997,8 +1219,8 @@ def make_xbox_shader_database(
     data.extend(
         struct.pack(
             ">8I",
-            0,
-            0,
+            render_flags,
+            alpha_reference,
             0,
             0,
             vertex_shader_index,
@@ -2321,7 +2543,7 @@ class MeshTests(unittest.TestCase):
         shader_subset = parse_meshdata(
             bytes(metadata + vertices + indices),
             "pc",
-            pc_declared_uv_offsets_by_stride={48: (32, 36, 40, 44)},
+            shader_layouts=[make_layout(48, uvs=(32, 36, 40, 44))],
         ).subsets[0]
         self.assertEqual(
             shader_subset.uv_offsets,
@@ -2376,7 +2598,7 @@ class MeshTests(unittest.TestCase):
         subset = parse_meshdata(
             bytes(metadata + vertices + indices),
             "xbox360",
-            declared_uv_offsets_by_stride={36: (24, 28, 32)},
+            shader_layouts=[make_layout(36, uvs=(24, 28, 32))],
         ).subsets[0]
         self.assertEqual(subset.uv_offsets, (24, 28, 32))
         self.assertEqual(
@@ -2388,6 +2610,101 @@ class MeshTests(unittest.TestCase):
             0.8,
             places=3,
         )
+
+    @staticmethod
+    def _packed_vector(x, y, z):
+        """Signed 11, 11, and 10 bits, lowest bits first."""
+        return (
+            round(x * 1023) & 0x7FF
+            | (round(y * 1023) & 0x7FF) << 11
+            | (round(z * 511) & 0x3FF) << 22
+        )
+
+    def test_decodes_packed_normals_of_big_endian_meshes(self):
+        normal, tangent = (0.0, -0.6, 0.8), (-1.0, 0.0, 0.0)
+        mesh = bytearray(struct.pack(">IHB", 0, 0, 1) + b"grid\0")
+        mesh.extend(struct.pack(">IIIIBBBBH", 8, 9, 0, 0, 24, 3, 0, 0, 0))
+        mesh.extend(b"\0" * 4)
+        vertices = b"".join(
+            struct.pack(
+                ">3f2I2e",
+                x,
+                y * 0.8,
+                y * 0.6,
+                self._packed_vector(*normal),
+                self._packed_vector(*tangent),
+                x / 2,
+                y / 2,
+            )
+            for y in range(3)
+            for x in range(3)
+        )
+        indices = [
+            corner
+            for y in range(2)
+            for x in range(2)
+            for a in (y * 3 + x,)
+            for corner in (a, a + 1, a + 3, a + 1, a + 4, a + 3)
+        ]
+        mesh.extend(struct.pack(">III", len(vertices), 2 * len(indices), 0))
+        mesh.extend(vertices + struct.pack(f">{len(indices)}H", *indices))
+        subset = parse_meshdata(bytes(mesh), "xbox360").subsets[0]
+        self.assertEqual(subset.normal_offset, 12)
+        for found in subset.normals:
+            for value, expected in zip(found, normal):
+                self.assertAlmostEqual(value, expected, places=2)
+
+    @staticmethod
+    def _subset(stride, uv_fields, **options):
+        """A subset whose vertices only hold the UVs of these fields."""
+        count = 4
+        raw = bytearray(b"\xff" * stride * count)
+        for offset, scale in uv_fields.items():
+            for index, (u, v) in enumerate(((0, 0), (0, 1), (1, 1), (1, 0))):
+                struct.pack_into(
+                    ">2e", raw, index * stride + offset, u * scale, v * scale
+                )
+        return MeshSubset(
+            name="subset",
+            positions=((0.0, 0.0, 0.0),) * count,
+            faces=((0, 1, 2),),
+            uvs=(),
+            influences=(),
+            vertex_stride=stride,
+            vertex_data=bytes(raw),
+            **options,
+        )
+
+    def test_chooses_the_vertex_layout_by_its_fields(self):
+        # Levels of detail of one character: the same size, moved fields.
+        near = make_layout(36, uvs=(24,), normal=16, part_index=8)
+        far = make_layout(36, uvs=(32,), normal=24, part_index=12)
+        other_size = make_layout(40, uvs=(24,), normal=16, part_index=8)
+        layouts = near, far, other_size, near
+        for expected, options in (
+            ([near], {"normal_offset": 16}),
+            ([far], {"normal_offset": 24}),
+            ([far], {"part_index_offset": 12}),
+            # Only one of the two names a field that holds UVs.
+            ([far], {}),
+        ):
+            with self.subTest(options=options):
+                subset = self._subset(36, {32: 1.0}, **options)
+                self.assertEqual(
+                    fitting_layouts(subset, layouts, ">"), expected
+                )
+        self.assertEqual(
+            fitting_layouts(self._subset(44, {}), layouts, ">"), []
+        )
+
+    def test_keeps_declared_uvs_that_repeat_more_than_64_times(self):
+        subset = with_declared_uvs(
+            self._subset(20, {12: 1.0, 16: 230.0}),
+            [make_layout(20, uvs=(12, 16))],
+            ">",
+        )
+        self.assertEqual(subset.uv_offsets, (12, 16))
+        self.assertEqual(subset.secondary_uvs[2], (230.0, 230.0))
 
     def test_pc_skinned_stride_64_uses_declared_uv_channels(self):
         metadata = bytearray(struct.pack("<IHB", 1, 0, 1))
@@ -2943,6 +3260,95 @@ class TextureTests(unittest.TestCase):
         struct.pack_into(">I", header, 96, len(tiled))
         converted = convert_texture(bytes(header) + bytes(tiled), "xbox360")
         self.assertEqual(converted.dds[128:], linear)
+
+    @staticmethod
+    def _xbox_texture(format_code, size, pixels, texel, *, flags=0, cube=0):
+        """A bare Xbox 360 texture with one level of tiled texels per face."""
+        faces = []
+        for start in range(0, len(pixels), size * size * texel):
+            tiled = bytearray(size * size * texel)
+            for index in range(size * size):
+                x = _tiled_x(index, size, texel)
+                y = _tiled_y(index, size, texel)
+                source = start + (y * size + x) * texel
+                tiled[index * texel : (index + 1) * texel] = pixels[
+                    source : source + texel
+                ]
+            faces.append(bytes(tiled))
+        payload = b"".join(faces)
+        header = bytearray(92)
+        struct.pack_into(">4I", header, 4, cube, format_code, flags, size)
+        struct.pack_into(">I", header, 20, size)
+        struct.pack_into(">I", header, 28, 1)
+        struct.pack_into(">I", header, 32, len(payload))
+        return bytes(header) + payload
+
+    def test_xbox_texture_header_marks_colors(self):
+        pixels = bytes(32 * 32)
+        for flags, expected in ((3, True), (2, False)):
+            bare = self._xbox_texture(10, 32, pixels, 1, flags=flags)
+            self.assertIs(convert_texture(bare, "xbox360").srgb, expected)
+            wrapped = bytearray(156)
+            wrapped[:3] = b"RES"
+            struct.pack_into(">2I", wrapped, 72, 10, flags)
+            struct.pack_into(">2I", wrapped, 80, 32, 32)
+            struct.pack_into(">2I", wrapped, 92, 1, len(pixels))
+            converted = convert_texture(bytes(wrapped) + pixels, "xbox360")
+            self.assertIs(converted.srgb, expected)
+
+    def test_xbox_565_texture_becomes_bgra(self):
+        # Red grows along X, green along Y, and blue is full in one corner.
+        size = 64
+        pixels = b"".join(
+            struct.pack(">H", x // 2 << 11 | y << 5 | 31 * (x == y == 0))
+            for y in range(size)
+            for x in range(size)
+        )
+        data = self._xbox_texture(5, size, pixels, 2)
+        converted = convert_texture(data, "xbox360")
+        self.assertEqual(converted.format_name, "RGB565")
+        texels = converted.dds[128:]
+        self.assertEqual(len(texels), size * size * 4)
+        for x, y, expected in (
+            (0, 0, (255, 0, 0, 255)),
+            (63, 0, (0, 0, 255, 255)),
+            (0, 63, (0, 255, 0, 255)),
+            (2, 8, (0, 8 << 2, 1 << 3, 255)),
+        ):
+            offset = (y * size + x) * 4
+            self.assertEqual(tuple(texels[offset : offset + 4]), expected)
+        with self.assertRaisesRegex(CorruptDataError, "only verified for Xbox"):
+            convert_texture(
+                struct.pack("<23I", 0, 0, 5, 0, 4, 4, 0, 1, *[32] * 15)
+                + bytes(32),
+                "pc",
+            )
+
+    def test_xbox_half_float_cube_map_has_six_faces(self):
+        size = 32
+        pixels = b"".join(
+            struct.pack(">4e", face, x, y, 1.0)
+            for face in range(6)
+            for y in range(size)
+            for x in range(size)
+        )
+        converted = convert_texture(
+            self._xbox_texture(13, size, pixels, 8, cube=1), "xbox360"
+        )
+        self.assertEqual((converted.face_count, converted.mip_count), (6, 1))
+        texels = converted.dds[128:]
+        for face, x, y in ((0, 0, 0), (3, 31, 7), (5, 2, 30)):
+            self.assertEqual(
+                struct.unpack_from(
+                    "<4e", texels, ((face * size + y) * size + x) * 8
+                ),
+                (face, x, y, 1.0),
+            )
+        with self.assertRaisesRegex(CorruptDataError, "Xbox 360 cube maps"):
+            convert_texture(
+                self._xbox_texture(13, size, pixels[: 8 * size * size], 8),
+                "xbox360",
+            )
 
     def test_xbox_grouped_mips_imports_base_level(self):
         width = height = 64
@@ -3777,12 +4183,307 @@ class ShaderDatabaseTests(unittest.TestCase):
         disputed = dataclasses.replace(material, variants=(variant, cutout))
         self.assertIsNone(disputed.render_state())
         self.assertIs(disputed.render_state(cutout), cutout.render_state)
-        xbox = parse_shader_database(
-            make_xbox_shader_database(),
-            platform="xbox360",
-            asset_type="Dx9ShaderDatabase",
+        without_states = dataclasses.replace(
+            material,
+            variants=(dataclasses.replace(variant, render_state=None),),
         )
-        self.assertIsNone(xbox.materials[0].render_state())
+        self.assertIsNone(without_states.render_state())
+
+    def test_reads_xbox_render_state_and_coverage(self):
+        def material(flags, reference, pixel_shader):
+            return parse_shader_database(
+                make_xbox_shader_database(
+                    render_flags=flags,
+                    alpha_reference=reference,
+                    pixel_shader=pixel_shader,
+                ),
+                platform="xbox360",
+                asset_type="Dx9ShaderDatabase",
+            ).materials[0]
+
+        # Slot 4 is the texture of the material, slot 9 is not named by it.
+        shader = _xenos_shader(
+            (1, [_xenos_fetch(0, 4), _xenos_fetch(1, 9)]),
+            (
+                2,
+                [
+                    _xenos_alu(
+                        1,
+                        (0, (0, 1, 2, 3)),
+                        (1, (0, 1, 2, 0)),
+                        vector=(0, 0xF),
+                        export=True,
+                    )
+                ],
+            ),
+        )
+        leaves = material(0x1D0, 51, shader)
+        state = leaves.render_state()
+        self.assertEqual(state.alpha_cutoff, 0.2)
+        self.assertTrue(state.two_sided)
+        self.assertEqual(state.unknown_bits, 0)
+        self.assertEqual(
+            leaves.variants[0].alpha_sources, ((4, 3), (9, 0))
+        )
+        self.assertEqual(
+            leaves.alpha_sources, (("Textures/Test/XboxColor", 3),)
+        )
+
+        # Opaque materials do not need their program, which is not traced.
+        opaque = material(0x180, 127, b"PIXL")
+        self.assertIsNone(opaque.render_state().alpha_cutoff)
+        self.assertEqual(opaque.alpha_sources, ())
+        self.assertIsNone(opaque.variants[0].coverage_error)
+
+        unreadable = material(0x190, 127, b"PIXL")
+        self.assertEqual(unreadable.render_state().alpha_reference, 127)
+        self.assertEqual(unreadable.alpha_sources, ())
+        self.assertIn("too short", unreadable.variants[0].coverage_error)
+
+    def test_traces_xenos_coverage_to_texture_channels(self):
+        same = (0, 1, 2, 3)
+        execute, execute_end, jump, execute_if = 1, 2, 11, 5
+        copy, multiply, dot, kill = 2, 1, 15, 24
+
+        def output(register, swizzle=same, **options):
+            source = (register, swizzle)
+            return _xenos_alu(
+                copy, source, source, vector=(0, 0xF), export=True, **options
+            )
+
+        def move(target, register, swizzle=same, **options):
+            source = (register, swizzle)
+            return _xenos_alu(
+                copy, source, source, vector=(target, 0xF), **options
+            )
+
+        cases = {
+            "texture alpha": (
+                [(execute_end, [_xenos_fetch(0, 3), output(0)])],
+                ((3, 3),),
+            ),
+            "red channel of a mask": (
+                [
+                    (execute, [_xenos_fetch(0, 3), _xenos_fetch(1, 5)]),
+                    (
+                        execute_end,
+                        [move(0, 1, (0, 0, 0, 0)), output(0)],
+                    ),
+                ],
+                ((5, 0),),
+            ),
+            "fetch swizzle": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            # Alpha becomes green; the rest stays.
+                            _xenos_fetch(0, 6, (7, 7, 7, 1)),
+                            output(0),
+                        ],
+                    )
+                ],
+                ((6, 1),),
+            ),
+            "constant from a fetch": (
+                [
+                    (
+                        execute_end,
+                        [_xenos_fetch(0, 3, (0, 1, 2, 5)), output(0)],
+                    )
+                ],
+                (),
+            ),
+            "constant one from both masks": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            _xenos_alu(
+                                copy,
+                                (0, same),
+                                (0, same),
+                                (0, same),
+                                vector=(0, 0xF),
+                                scalar=(50, 0, 0x8),
+                                export=True,
+                            ),
+                        ],
+                    )
+                ],
+                (),
+            ),
+            "product with a constant": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            _xenos_alu(
+                                multiply,
+                                (0, same),
+                                None,
+                                vector=(0, 0xF),
+                                export=True,
+                            ),
+                        ],
+                    )
+                ],
+                ((3, 3),),
+            ),
+            "dot product reads all components": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            _xenos_alu(
+                                dot,
+                                (0, same),
+                                None,
+                                vector=(1, 0x8),
+                            ),
+                            output(1),
+                        ],
+                    )
+                ],
+                ((3, 0), (3, 1), (3, 2), (3, 3)),
+            ),
+            "scalar unit": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            # The scalar unit reads w and x of its source.
+                            _xenos_alu(
+                                0,
+                                None,
+                                None,
+                                (0, (2, 2, 2, 2)),
+                                scalar=(0, 1, 0x8),
+                            ),
+                            output(1),
+                        ],
+                    )
+                ],
+                ((3, 2),),
+            ),
+            "other output": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            _xenos_fetch(1, 4),
+                            output(0),
+                            _xenos_alu(
+                                copy,
+                                (1, same),
+                                (1, same),
+                                vector=(1, 0xF),
+                                export=True,
+                            ),
+                        ],
+                    )
+                ],
+                ((3, 3),),
+            ),
+            "kill": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            _xenos_fetch(1, 7, (1, 1, 1, 1)),
+                            _xenos_alu(kill, (1, same), None),
+                            output(0),
+                        ],
+                    )
+                ],
+                ((3, 3), (7, 1)),
+            ),
+            "overwritten": (
+                [
+                    (
+                        execute_end,
+                        [_xenos_fetch(0, 3), _xenos_fetch(0, 4), output(0)],
+                    )
+                ],
+                ((4, 3),),
+            ),
+            "predicated fetch adds": (
+                [
+                    (
+                        execute_end,
+                        [
+                            _xenos_fetch(0, 3),
+                            _xenos_fetch(0, 4, predicated=True),
+                            output(0),
+                        ],
+                    )
+                ],
+                ((3, 3), (4, 3)),
+            ),
+            "conditional execution adds": (
+                [
+                    (execute, [_xenos_fetch(0, 3)]),
+                    (execute_if, [_xenos_fetch(0, 4)]),
+                    (execute_end, [output(0)]),
+                ],
+                ((3, 3), (4, 3)),
+            ),
+            "jump over an execution adds": (
+                [
+                    (execute, [_xenos_fetch(0, 3)]),
+                    (jump, 3),
+                    (execute, [_xenos_fetch(0, 4)]),
+                    (execute_end, [_xenos_fetch(1, 5), output(0)]),
+                ],
+                ((3, 3), (4, 3)),
+            ),
+            "after the jump target": (
+                [
+                    (jump, 2),
+                    (execute, [_xenos_fetch(0, 3)]),
+                    (execute_end, [_xenos_fetch(0, 4), output(0)]),
+                ],
+                ((4, 3),),
+            ),
+        }
+        for name, (flow, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    xenos.alpha_sources(_xenos_shader(*flow)), expected
+                )
+
+    def test_rejects_unreadable_xenos_shaders(self):
+        body = [_xenos_fetch(0, 3)]
+        valid = _xenos_shader((2, body))
+        wrong_magic = b"\0" + valid[1:]
+        far_header = bytearray(valid)
+        struct.pack_into(">I", far_header, 24, len(valid) - 4)
+        cases = {
+            "too short": (valid[:35], "too short"),
+            "vertex shader": (wrong_magic, "Unsupported Xenos pixel shader"),
+            "header": (bytes(far_header), "header is out of range"),
+            "truncated code": (valid[:-1], "code is out of range"),
+            "backward jump": (
+                _xenos_shader((1, body), (11, 0), (2, body)),
+                "control flow: 11",
+            ),
+            "loop": (
+                _xenos_shader((7, 0), (2, body)),
+                "control flow: 7",
+            ),
+            "no end": (_xenos_shader((1, body)), "has no end"),
+        }
+        for name, (shader, message) in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(CorruptDataError, message):
+                    xenos.alpha_sources(shader)
 
     def test_traces_coverage_to_texture_channels(self):
         temp, output, resource, sampler = 0, 2, 7, 6
@@ -3876,6 +4577,50 @@ class ShaderDatabaseTests(unittest.TestCase):
             ),
             ((259, 0),),
         )
+
+    def test_reads_constants_and_samplers_of_a_parameter_group(self):
+        def group(order, sampler):
+            texture = struct.pack("<i", 0x104) + b"Textures/Mud".ljust(136, b"\0")
+            constant = (
+                b"DirtColor".ljust(32, b"\0")
+                + bytes(4)
+                + bytes((7, 3, 0, 0))
+                + struct.pack(order + "4f", 0.25, 0.5, 0.75, 1.0)
+            )
+            # Two registers from 6, one of each kind, and one sampler.
+            body = (
+                bytes(20)
+                + bytes((2, 6, 0, 1, 1, 1))
+                + bytes((1, 0))
+                + texture
+                + constant
+                + b"s" * 40
+                + sampler
+                + bytes(4)
+            )
+            return struct.pack(order + "I", 4 + len(body)) + body
+
+        pc_sampler = struct.pack("<4I", 4, 0x15, 3, 1) + bytes(44)
+        for order, sampler, expected in (
+            ("<", pc_sampler, ("CLAMP", "WRAP")),
+            (">", bytes((4, 1, 1, 1, 2, 1, 0, 0)), ("CLAMP", "MIRROR")),
+        ):
+            with self.subTest(order=order):
+                raw = group(order, sampler)
+                stream = io.BytesIO(raw + b"next")
+                found = _parameter_group(stream, order, "Group")
+                self.assertEqual(stream.read(), b"next")
+                self.assertEqual(found.textures[0].path, "Textures/Mud")
+                self.assertEqual(
+                    found.constants,
+                    (ShaderConstant("DirtColor", 1, 3, (0.25, 0.5, 0.75, 1.0)),),
+                )
+                self.assertEqual(
+                    found.samplers, (ShaderSampler(4, expected),)
+                )
+                broken = raw.replace(sampler, b"\x09" * len(sampler))
+                with self.assertRaisesRegex(CorruptDataError, "address mode"):
+                    _parameter_group(io.BytesIO(broken), order, "Group")
 
     def test_parses_xbox_shader_material_bindings(self):
         database = parse_shader_database(
@@ -4895,9 +5640,14 @@ class LevelTests(unittest.TestCase):
                 raise CorruptDataError("no mesh")
             return SimpleNamespace(key=reference)
 
+        for kind in ("PC_ISO", "XBOX360_STFS"):
+            with self.subTest(kind=kind):
+                self._check_skipped_records(kind, level, blueprint, mesh)
+
+    def _check_skipped_records(self, kind, level, blueprint, mesh):
         resolver = LevelResolver(
             SimpleNamespace(
-                kind="PC_ISO",
+                kind=kind,
                 catalog=SimpleNamespace(find_asset=lambda *_: None),
             ),
             "TEST",
@@ -5053,6 +5803,12 @@ class LevelDiscoveryTests(unittest.TestCase):
         )
 
 
+def list_archive(catalog: AssetCatalog, archive: ArchiveDescriptor) -> int:
+    """Add one archive to a catalog and return its number."""
+    with catalog.connection:
+        return catalog._insert_archive(archive)
+
+
 class CatalogTests(unittest.TestCase):
     def test_a_catalog_of_another_schema_version_is_emptied(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -5060,11 +5816,12 @@ class CatalogTests(unittest.TestCase):
 
             def filled(version):
                 catalog = AssetCatalog(path)
-                catalog.reset("game", "PC_FOLDER")
-                catalog.upsert_archive(
-                    ArchiveDescriptor("a.fbrb", 4096, "pc", {"path": "a"})
+                catalog.replace_archives(
+                    "game",
+                    "PC_FOLDER",
+                    "fingerprint",
+                    [ArchiveDescriptor("a.fbrb", 4096, "pc", {"path": "a"})],
                 )
-                catalog.set_source_fingerprint("fingerprint")
                 with catalog.connection:
                     catalog.connection.execute(
                         "UPDATE meta SET value = ? "
@@ -5101,6 +5858,37 @@ class CatalogTests(unittest.TestCase):
             finally:
                 catalog.close()
 
+    def test_windows_can_open_an_empty_cache_together(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for attempt in range(5):
+                path = Path(temporary) / str(attempt) / "catalog.sqlite3"
+                start = threading.Barrier(6)
+
+                def open_and_list(window):
+                    start.wait()
+                    catalog = AssetCatalog(path)
+                    try:
+                        catalog.replace_archives(
+                            "game",
+                            "PC_FOLDER",
+                            "fingerprint",
+                            [
+                                ArchiveDescriptor(
+                                    f"{name}.fbrb", 4096, "pc", {"window": window}
+                                )
+                                for name in "abc"
+                            ],
+                        )
+                        return [tuple(row) for row in catalog.archives()]
+                    finally:
+                        catalog.close()
+
+                with ThreadPoolExecutor(6) as pool:
+                    lists = list(pool.map(open_and_list, range(6)))
+                # Everyone works with the list of the first window.
+                self.assertEqual(len(lists[0]), 3)
+                self.assertEqual(lists, [lists[0]] * 6)
+
     def test_a_damaged_catalog_is_reported_and_can_be_deleted(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "catalog.sqlite3"
@@ -5136,8 +5924,9 @@ class CatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
             try:
-                archive_id = catalog.upsert_archive(
-                    ArchiveDescriptor("a.fbrb", 4096, "pc", {"path": "a.fbrb"})
+                archive_id = list_archive(
+                    catalog,
+                    ArchiveDescriptor("a.fbrb", 4096, "pc", {"path": "a.fbrb"}),
                 )
                 names = (
                     ("Objects/Rock_Mesh_lod1_data.res", "MeshData"),
@@ -5147,7 +5936,7 @@ class CatalogTests(unittest.TestCase):
                     ("Objects/Tree_Mesh_lod2_data.res", "MeshData"),
                     ("Objects/Fake_Mesh_lod0_data.res", "Texture"),
                 )
-                catalog.replace_archive_assets(
+                catalog.add_archive_assets(
                     archive_id,
                     [
                         FbrbEntry(name, kind, index * 16, 16, 16, 1)
@@ -5173,15 +5962,16 @@ class CatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
             try:
-                archive_id = catalog.upsert_archive(
+                archive_id = list_archive(
+                    catalog,
                     ArchiveDescriptor(
                         "Dist/xenon/levels/test/reduced-level-00.fbrb",
                         4096,
                         "xbox360",
                         {"path": "test.fbrb"},
-                    )
+                    ),
                 )
-                catalog.replace_archive_assets(
+                catalog.add_archive_assets(
                     archive_id,
                     (
                         FbrbEntry(
@@ -5209,22 +5999,23 @@ class CatalogTests(unittest.TestCase):
             finally:
                 catalog.close()
 
-    def test_indexes_shader_material_sources_and_invalidates_on_reindex(self):
+    def test_shader_material_sources_are_dropped_with_the_archive_list(self):
         with tempfile.TemporaryDirectory() as temporary:
             catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
             try:
                 archive_ids = []
                 for index, name in enumerate(("First", "Second")):
-                    archive_id = catalog.upsert_archive(
+                    archive_id = list_archive(
+                        catalog,
                         ArchiveDescriptor(
                             f"Dist/{name}.fbrb",
                             4096,
                             "pc",
                             {"path": f"Dist/{name}.fbrb"},
-                        )
+                        ),
                     )
                     archive_ids.append(archive_id)
-                    catalog.replace_archive_assets(
+                    catalog.add_archive_assets(
                         archive_id,
                         (
                             FbrbEntry(
@@ -5275,6 +6066,15 @@ class CatalogTests(unittest.TestCase):
                         ("Dist/First.fbrb", 1),
                     ],
                 )
+                self.assertEqual(
+                    [
+                        catalog.count_shader_materials(
+                            int(databases[1]["id"]), text
+                        )
+                        for text in ("shaders", "GLASS", "snow")
+                    ],
+                    [2, 1, 0],
+                )
                 partition_sources = catalog.shader_database_sources(
                     (),
                     ("objects/test/shaders/glass",),
@@ -5301,21 +6101,14 @@ class CatalogTests(unittest.TestCase):
                     ),
                 )
 
-                catalog.replace_archive_assets(
-                    archive_ids[1],
-                    (),
-                    payload_offset=0,
-                    payload_compressed=False,
-                    payload_size=0,
-                )
+                catalog.replace_archives("game", "PC_FOLDER", "changed game", [])
                 self.assertEqual(
-                    [
-                        row["archive_path"]
-                        for row in catalog.shader_database_sources(
+                    len(
+                        catalog.shader_database_sources(
                             ("objects/test/shaders/main",)
                         )
-                    ],
-                    ["Dist/First.fbrb"],
+                    ),
+                    0,
                 )
             finally:
                 catalog.close()
@@ -5324,13 +6117,14 @@ class CatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
             try:
-                archive_id = catalog.upsert_archive(
+                archive_id = list_archive(
+                    catalog,
                     ArchiveDescriptor(
                         "Dist/Test.fbrb",
                         4096,
                         "pc",
                         {"path": "Dist/Test.fbrb"},
-                    )
+                    ),
                 )
                 definitions = (
                     (
@@ -5369,7 +6163,7 @@ class CatalogTests(unittest.TestCase):
                     ("Sound/Ambience/Wind.res", "Wave"),
                     ("Systems/GameSettings.dbx", "<non-resource>"),
                 )
-                catalog.replace_archive_assets(
+                catalog.add_archive_assets(
                     archive_id,
                     tuple(
                         FbrbEntry(
@@ -5500,23 +6294,25 @@ class CatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             catalog = AssetCatalog(Path(temporary) / "catalog.sqlite3")
             try:
-                first_archive_id = catalog.upsert_archive(
+                first_archive_id = list_archive(
+                    catalog,
                     ArchiveDescriptor(
                         "Dist/First.fbrb",
                         4096,
                         "pc",
                         {"path": "Dist/First.fbrb"},
-                    )
+                    ),
                 )
-                second_archive_id = catalog.upsert_archive(
+                second_archive_id = list_archive(
+                    catalog,
                     ArchiveDescriptor(
                         "Dist/Second.fbrb",
                         4096,
                         "pc",
                         {"path": "Dist/Second.fbrb"},
-                    )
+                    ),
                 )
-                catalog.replace_archive_assets(
+                catalog.add_archive_assets(
                     first_archive_id,
                     (
                         FbrbEntry(
@@ -5550,7 +6346,7 @@ class CatalogTests(unittest.TestCase):
                     payload_compressed=False,
                     payload_size=4096,
                 )
-                catalog.replace_archive_assets(
+                catalog.add_archive_assets(
                     second_archive_id,
                     (
                         FbrbEntry(
@@ -5677,6 +6473,63 @@ class RepositoryTests(unittest.TestCase):
             [candidate["id"] for candidate in candidates],
             [2, 3],
         )
+
+    def test_shader_candidates_put_snow_maps_last(self):
+        # Snow maps name many materials after snow, other maps only a few.
+        snow_materials = {1: 142, 2: 5, 3: 394, 4: 0}
+        folders = {1: "mp_012", 2: "sp_005", 3: "sp_02", 4: "mp_001"}
+        mesh = "Objects/Vehicles/Tank/Tank_Mesh.res"
+
+        def candidates(copies, kind="PC_FOLDER", read=(1, 2)):
+            read = list(read)
+            databases = tuple(
+                {
+                    "id": number,
+                    "archive_path": f"Dist/levels/{name}/level-00.fbrb",
+                    "shader_scanned": number in read,
+                }
+                for number, name in folders.items()
+            )
+            repository = object.__new__(AssetRepository)
+            repository.source = SimpleNamespace(kind=kind)
+            repository.read_shader_database = (
+                lambda number, material_keys: read.append(number)
+            )
+            repository.catalog = SimpleNamespace(
+                shader_database_assets=lambda **_: databases,
+                shader_database_sources=lambda *_: databases[:2],
+                shader_database_recorded=lambda number: number in read,
+                count_shader_materials=lambda number, text: snow_materials[
+                    number
+                ],
+                assets_by_path=lambda path: [
+                    {"archive_path": f"Dist/Levels/{name}/ingame-00.fbrb"}
+                    for name in copies
+                ],
+            )
+            found = repository.shader_database_candidates(
+                ("Objects/Vehicles/Tank/Shaders/Tracks",),
+                ("Dist/levels/mp_012/level-00.fbrb",),
+                mesh,
+            )
+            return found, read
+
+        found, read = candidates(("mp_012", "mp_common"))
+        self.assertEqual(next(found)["id"], 2)
+        # Unread databases are left alone until the caller needs them.
+        self.assertEqual(read, [1, 2])
+        self.assertEqual([item["id"] for item in found], [4, 1, 3])
+        self.assertEqual(read, [1, 2, 3, 4])
+
+        # A mesh that only snow maps have needs no other map.
+        found, read = candidates(("MP_012", "sp_02"))
+        self.assertEqual(next(found)["id"], 1)
+        self.assertEqual(read, [1, 2, 3])
+
+        # Nothing is known about snow on Battlefield 1943.
+        found, read = candidates(("mp_common",), kind="XBOX360_STFS")
+        self.assertEqual([item["id"] for item in found], [1, 2, 3, 4])
+        self.assertEqual(read, [1, 2])
 
     def test_indexes_all_pending_archives_and_records_failures(self):
         repository = object.__new__(AssetRepository)
@@ -6278,6 +7131,38 @@ class RepositoryTests(unittest.TestCase):
             finally:
                 repository.close()
 
+    def test_a_second_window_keeps_the_archive_list_and_asset_numbers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "game"
+            path = "Dist/win32/levels/mp_001/level-00.fbrb"
+            target = root / path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(make_fbrb("a.res", "MeshData", b"data"))
+            cache = Path(temporary) / "cache"
+            first = AssetRepository(str(root), cache)
+            second = AssetRepository(str(root), cache)
+            try:
+                # Both windows saw an empty catalog before either scanned.
+                self.assertTrue(first.needs_scan() and second.needs_scan())
+                first.scan()
+                first.index_archive_path(path)
+                asset = first.catalog.find_asset("a.res")
+                second.scan()
+                self.assertFalse(second.needs_scan())
+                archive = second.catalog.archive_by_path(path)
+                with mock.patch.object(
+                    second.source, "open_archive", side_effect=AssertionError
+                ):
+                    self.assertEqual(second.index_archive(archive["id"]), 1)
+                # The second window may also have read the archive already.
+                second.catalog.add_archive_assets(archive["id"], [], 0, False, 0)
+                self.assertEqual(
+                    tuple(second.catalog.find_asset("a.res")), tuple(asset)
+                )
+            finally:
+                first.close()
+                second.close()
+
     def test_an_interrupted_or_damaged_scan_can_be_repeated(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "game"
@@ -6290,7 +7175,7 @@ class RepositoryTests(unittest.TestCase):
             try:
                 with mock.patch.object(
                     repository.catalog,
-                    "upsert_archive",
+                    "_insert_archive",
                     side_effect=(1, OSError("synthetic interruption")),
                 ), self.assertRaisesRegex(OSError, "interruption"):
                     repository.scan()

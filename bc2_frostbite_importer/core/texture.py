@@ -43,6 +43,7 @@ _FORMATS = {
     1: ("DXT3", b"DXT3", 4, 16),
     2: ("DXT5", b"DXT5", 4, 16),
     3: ("BC4", b"ATI1", 4, 8),
+    5: ("RGB565", None, 1, 2),
     9: ("ARGB8888", None, 1, 4),
     10: ("L8", None, 1, 1),
     13: ("RGBA16F", None, 1, 8),
@@ -51,6 +52,7 @@ _FORMATS = {
     20: ("DXT5", b"DXT5", 4, 16),
 }
 
+_RGB565_FORMAT = 5
 _RGBA16F_FORMAT = 13
 _D3DFMT_A16B16G16R16F = 113
 _DDSCAPS2_CUBEMAP_ALL_FACES = 0xFE00
@@ -284,8 +286,9 @@ def _linearize_xbox(
     block_size: int,
     pitch: int,
     mip_sizes: list[int],
-    compressed: bool,
+    swap: bool,
 ) -> bytes:
+    """Untile all mip levels, and swap the bytes of 16-bit units if asked."""
     output = bytearray()
     position = 0
     for mip in range(mip_count):
@@ -304,7 +307,7 @@ def _linearize_xbox(
         tiled = payload[position : position + declared_size]
         position += declared_size
         linear = _untile(tiled, blocks_wide, blocks_high, pitch)
-        if compressed:
+        if swap:
             linear = _swap_16(linear)
         output.extend(linear[:logical_size])
     return bytes(output)
@@ -407,6 +410,22 @@ def _rgba16f_exr(width: int, height: int, pixels: bytes) -> bytes:
     return bytes(output)
 
 
+def _expand_565(pixels: bytes) -> bytes:
+    """Turn little-endian 5:6:5 pixels into blue, green, red, alpha bytes."""
+    output = bytearray()
+    for value in struct.unpack(f"<{len(pixels) // 2}H", pixels):
+        red, green, blue = value >> 11, value >> 5 & 63, value & 31
+        output += bytes(
+            (
+                blue << 3 | blue >> 2,
+                green << 2 | green >> 4,
+                red << 3 | red >> 2,
+                255,
+            )
+        )
+    return bytes(output)
+
+
 def create_luminance_dds(
     width: int,
     height: int,
@@ -421,6 +440,52 @@ def create_luminance_dds(
             f"{expected_size:,}"
         )
     return _dds_header(width, height, 1, None, 1, "L8") + pixels
+
+
+def luminance_pixels(texture: TextureAsset) -> bytes:
+    """The base level of an L8 or BC4 texture, one byte for each pixel."""
+    width, height = texture.width, texture.height
+    data = texture.dds[128:]
+    if texture.format_name == "L8":
+        return data[: width * height]
+    if texture.format_name != "BC4":
+        raise CorruptDataError(
+            f"Texture format {texture.format_name} has more than one channel"
+        )
+    if _np is None:
+        raise RuntimeError("Decoding a BC4 texture needs NumPy")
+    across, down = (width + 3) // 4, (height + 3) // 4
+    if len(data) < across * down * 8:
+        raise CorruptDataError("BC4 texture is truncated")
+    blocks = _np.frombuffer(data, "<u8", across * down)
+    first, second = (
+        (blocks >> _np.uint64(shift) & _np.uint64(255)).astype(_np.float32)
+        for shift in (0, 8)
+    )
+    palette = _np.empty((len(blocks), 8), dtype=_np.float32)
+    palette[:, 0], palette[:, 1] = first, second
+    seven = first > second
+    for index in range(1, 7):
+        value = ((7 - index) * first + index * second) / 7
+        # The other mode has four steps between its ends, then black and white.
+        other = (
+            ((5 - index) * first + index * second) / 5
+            if index < 5
+            else 255.0 * (index - 5)
+        )
+        palette[:, index + 1] = _np.where(seven, value, other)
+    codes = (
+        blocks[:, None] >> _np.arange(16, 64, 3, dtype=_np.uint64)
+        & _np.uint64(7)
+    ).astype(_np.intp)
+    pixels = _np.rint(_np.take_along_axis(palette, codes, axis=1))
+    return (
+        pixels.astype(_np.uint8)
+        .reshape(down, across, 4, 4)
+        .swapaxes(1, 2)
+        .reshape(down * 4, across * 4)[:height, :width]
+        .tobytes()
+    )
 
 
 def create_rgba_dds(width: int, height: int, pixels: bytes) -> bytes:
@@ -442,22 +507,56 @@ def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
         mip_sizes.append(struct.unpack_from(endian + "I", data, offset)[0])
     payload = data[header_size:]
     is_xbox = platform == "xbox360" or (wrapped and endian == ">")
-    if format_code == _RGBA16F_FORMAT and (is_xbox or endian == ">"):
+    is_ps3 = platform == "ps3" or (not is_xbox and endian == ">")
+    is_half_float = format_code == _RGBA16F_FORMAT
+    # Field 0x04 of a bare header is 1 for a cube map.
+    declares_cube = (
+        not wrapped and struct.unpack_from(endian + "I", data, 4)[0] == 1
+    )
+    if is_half_float and (is_ps3 or (is_xbox and not declares_cube)):
         raise CorruptDataError(
-            "Texture format 13 (RGBA16F) is only verified for PC resources"
+            "Texture format 13 (RGBA16F) is only verified for PC resources "
+            "and Xbox 360 cube maps"
+        )
+    if format_code == _RGB565_FORMAT and not is_xbox:
+        raise CorruptDataError(
+            "Texture format 5 (RGB565) is only verified for Xbox 360 resources"
         )
     face_size = sum(mip_sizes)
     # Cube maps are verified on bare PC headers only: field 0x04 is 1 and six
     # complete mip chains follow in D3D face order.
     is_cube = (
         not is_xbox
-        and not wrapped
-        and endian == "<"
-        and struct.unpack_from("<I", data, 4)[0] == 1
+        and not is_ps3
+        and declares_cube
         and face_size > 0
         and len(payload) == face_size * 6
     )
-    if is_xbox:
+    if is_xbox and is_half_float:
+        # The base level of the six faces comes first, in D3D face order. The
+        # smaller levels follow, and their placement is unknown.
+        face_size = _tiled_surface_size(width, height, block_size, pitch)
+        if len(payload) < face_size * 6:
+            raise CorruptDataError("RGBA16F cube map payload is truncated")
+        payload = b"".join(
+            _swap_16(
+                _linearize_xbox(
+                    payload[face * face_size : (face + 1) * face_size],
+                    width,
+                    height,
+                    1,
+                    block_size,
+                    pitch,
+                    [face_size],
+                    swap=False,
+                )
+            )
+            for face in range(6)
+        )
+        is_cube = True
+        mip_count = 1
+        face_size = width * height * pitch
+    elif is_xbox:
         if (
             mip_count > 1
             and mip_sizes
@@ -480,8 +579,11 @@ def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
             block_size,
             pitch,
             mip_sizes,
-            compressed=fourcc is not None,
+            swap=fourcc is not None or format_code == _RGB565_FORMAT,
         )
+    if format_code == _RGB565_FORMAT:
+        payload = _expand_565(payload)
+        pitch = 4
     header = _dds_header(
         width,
         height,
@@ -514,9 +616,10 @@ def convert_texture(data: bytes, platform: str | None = None) -> TextureAsset:
         face_count=face_count,
         srgb=(
             None
-            if is_xbox or endian == ">"
+            if is_ps3
             else bool(
-                struct.unpack_from("<I", data, 76 if wrapped else 12)[0] & 1
+                struct.unpack_from(endian + "I", data, 76 if wrapped else 12)[0]
+                & 1
             )
         ),
     )

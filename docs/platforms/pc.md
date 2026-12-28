@@ -173,10 +173,7 @@ case-insensitive, and duplicate asset paths prefer the requested level archive
 order.
 
 PC complete-map assembly uses the level DX11 shader database for source-backed
-materials. BF1943 complete-map assembly is also implemented from its Xbox LIVE
-package; its distinct version-117 Xbox database supplies source material keys
-and texture bindings while compiled Xenos shader arithmetic and exact UV
-routing remain unsupported. See
+materials. BF1943 maps use their own version-117 Xbox database; see
 [Levels and complete maps](../formats/levels-and-maps.md).
 
 ## PC resource conventions
@@ -190,7 +187,7 @@ Observed conventions, not universal guarantees:
 - MeshData coordinates follow the tangent frame; see
   [PC texture coordinates](../formats/meshes.md#pc-texture-coordinates).
 - `VisualTerrain` is little-endian and unaligned. See
-  [PC VisualTerrain](../formats/terrain-and-dbx.md#pc-visualterrain).
+  [VisualTerrain](../formats/terrain-and-dbx.md#visualterrain).
 - Bare `ITexture` headers are commonly 92 bytes and little-endian.
 - DirectX UV orientation can require a V flip when creating Blender UVs.
 - PC and Xbox versions of the tested MedKit geometry matched after byte-order

@@ -14,7 +14,11 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from blender_operators import OperatorSession
+from blender_operators import (
+    OperatorSession,
+    decoded_problems,
+    sampled_textures,
+)
 
 
 ZERO_ARCHIVE_PATH = "Dist/win32/levels/sp_01/level-00.fbrb"
@@ -191,8 +195,7 @@ def _assert_zero_import(objects, root):
         raise AssertionError(
             "Zero Fighter imported topology does not match retail LOD0"
         )
-    # The blurred rotor's opacity comes from no texture, so it is reported.
-    if int(root.get("bc2_diagnostic_count", 0)) != 1:
+    if int(root.get("bc2_diagnostic_count", 0)) != 0:
         raise AssertionError(
             "Zero Fighter import produced material diagnostics"
         )
@@ -240,25 +243,14 @@ def _assert_zero_import(objects, root):
         raise AssertionError(
             "Zero Fighter glass materials were not imported"
         )
-    outer_shader = next(
-        (
-            node
-            for node in outer_glass.node_tree.nodes
-            if node.type == "BSDF_PRINCIPLED"
-        ),
-        None,
-    )
-    if (
-        outer_glass.get("bc2_material_family") != "vehicle glass"
-        or outer_glass.get("bc2_material_status")
-        != "resolved semantic vehicle glass graph"
-        or outer_glass.surface_render_method != "DITHERED"
-        or outer_shader is None
-        or not outer_shader.inputs["Alpha"].is_linked
-        or outer_shader.inputs["Transmission Weight"].default_value != 1.0
-    ):
+    problems = {
+        name: found
+        for name, material in (("outer", outer_glass), ("inner", inner_glass))
+        if (found := decoded_problems(material, glass=True, normal=False))
+    }
+    if problems:
         raise AssertionError(
-            "Zero Fighter outer glass graph is incomplete"
+            f"Zero Fighter glass does not follow its shader: {problems}"
         )
     bindings = json.loads(
         outer_glass.get("bc2_texture_bindings", "[]")
@@ -271,25 +263,6 @@ def _assert_zero_import(objects, root):
         raise AssertionError(
             "Zero Fighter sky reflection was promoted to Base Color"
         )
-    if (
-        inner_glass.get("bc2_material_family")
-        != "vehicle interior glass"
-        or inner_glass.node_tree.nodes.get(
-            "BC2 glass opacity scale"
-        )
-        is None
-    ):
-        raise AssertionError(
-            "Zero Fighter interior glass opacity policy is missing"
-        )
-
-
-def _texture_nodes(material):
-    return {
-        Path(str(node.get("bc2_asset_path", ""))).name.casefold(): node
-        for node in material.node_tree.nodes
-        if node.type == "TEX_IMAGE"
-    }
 
 
 def _surface_material(objects, surface_name):
@@ -312,8 +285,7 @@ def _assert_corsair_import(objects, root):
         raise AssertionError("Corsair import produced material diagnostics")
     material = _surface_material(objects, "main")
     if (
-        material is None
-        or material.get("bc2_material_status") != "resolved material graph"
+        decoded_problems(material)
         or "sp_01" not in str(
             material.get("bc2_shader_database_source", "")
         ).casefold()
@@ -321,31 +293,15 @@ def _assert_corsair_import(objects, root):
         raise AssertionError(
             "Corsair main material did not resolve from SP_01"
         )
-    shader = next(
-        node
-        for node in material.node_tree.nodes
-        if node.type == "BSDF_PRINCIPLED"
-    )
-    if not shader.inputs["Base Color"].is_linked:
-        raise AssertionError("Corsair _CM texture is not connected to color")
-    nodes = _texture_nodes(material)
     expected = {
-        "corsair_nm": ("UVMap", (1.0, 1.0)),
-        "nm_general_002": ("UVMap", (128.0, 64.0)),
-        "vehicledecals": ("UV1", (1.0, 1.0)),
-        "corsair_cm": ("UVMap", (1.0, 1.0)),
+        "corsair_cm": {("UVMap", (1.0, 1.0))},
+        "corsair_nm": {("UVMap", (1.0, 1.0))},
+        "msk_generic": {("UVMap", (-21.31, -7.6082))},
+        "nm_general_002": {("UVMap", (128.0, 64.0))},
+        "vehicledecals": {("UV1", (1.0, 1.0))},
     }
-    for name, (uv_map, scale) in expected.items():
-        node = nodes.get(name)
-        if (
-            node is None
-            or node.get("bc2_uv_route_source") != "shader"
-            or node.get("bc2_uv_map") != uv_map
-            or tuple(node.get("bc2_uv_scale", ())) != scale
-        ):
-            raise AssertionError(
-                f"Corsair shader route is incorrect for {name}"
-            )
+    if (found := sampled_textures(material)) != expected:
+        raise AssertionError(f"Corsair samples its textures as {found}")
     bindings = json.loads(
         material.get("bc2_texture_bindings", "[]")
     )
@@ -364,27 +320,18 @@ def _assert_uav_import(objects, root):
         else ""
     ).casefold()
     if (
-        material is None
-        or material.get("bc2_material_status") != "resolved material graph"
+        decoded_problems(material, normal=False)
         or "dx11_single.res" not in shader_source
     ):
         raise AssertionError(
             "UAV main material has no shader database provenance"
         )
-    nodes = _texture_nodes(material)
     expected = {
-        "uav_d": ("UV1", (1.0, 1.0)),
-        "dt_dirt_002": ("UV1", (8.0, 8.0)),
+        "dt_dirt_002": {("UV1", (8.0, 8.0))},
+        "uav_d": {("UV1", (1.0, 1.0))},
     }
-    for name, (uv_map, scale) in expected.items():
-        node = nodes.get(name)
-        if (
-            node is None
-            or node.get("bc2_uv_route_source") != "shader"
-            or node.get("bc2_uv_map") != uv_map
-            or tuple(node.get("bc2_uv_scale", ())) != scale
-        ):
-            raise AssertionError(f"UAV shader route is incorrect for {name}")
+    if (found := sampled_textures(material)) != expected:
+        raise AssertionError(f"UAV samples its textures as {found}")
 
 
 def _import_mesh_set(session, mesh_set_path, archive_path):

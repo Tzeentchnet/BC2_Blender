@@ -105,15 +105,17 @@ groups. These are **implemented path heuristics evaluated at query time**, not
 stored Frostbite fields: known `Characters`/soldier, vehicle, weapon,
 building, vegetation, level, effect, UI, and audio prefixes map to their named
 groups; remaining `Objects` paths map to Props; paths outside all known groups
-map to Other. Content group, resource category, and case-insensitive word
-search predicates are combined in SQLite before ordering and pagination.
+map to Other. The browser's **Content** and **Type** filters and its search
+text are combined in SQLite before ordering and pagination. The search text is
+one case-insensitive substring of the path or the resource type, not a list of
+words.
 
 Two additional browser predicates are enabled by default. **Implemented
-heuristic:** Collapse identical paths groups case-insensitive virtual paths
-after applying the active filters and displays the lowest catalog record ID
-from each group. It does not remove archive entries or assert that payload
-bytes are identical. **Implemented heuristic, verified on the PC retail
-sample:** Hide LOD variants omits `MeshData` paths matching
+heuristic:** **Hide duplicates** groups case-insensitive virtual paths after
+applying the active filters and displays the lowest catalog record ID from
+each group. It does not remove archive entries or assert that payload bytes
+are identical. **Implemented heuristic, verified on the PC retail
+sample:** **Hide LOD data** omits `MeshData` paths matching
 `*_lodN_data.res`; the observed sample uses `N` values 0 through 3. Both
 options affect browser counts and results before pagination, but do not alter
 mesh-set resolution or the stored catalog.

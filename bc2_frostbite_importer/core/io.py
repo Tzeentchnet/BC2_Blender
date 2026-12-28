@@ -7,6 +7,7 @@ import io
 import os
 import re
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +17,7 @@ from .errors import CorruptDataError
 
 
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+_LOCK_TIMEOUT = 5.0
 
 
 def read_exact(stream: BinaryIO, size: int, label: str = "data") -> bytes:
@@ -47,18 +49,44 @@ def safe_cache_name(value: str, suffix: str = "") -> str:
     return f"{stem}-{digest}{suffix}"
 
 
+def is_cached(path: Path, size: int) -> bool:
+    """Whether the cache holds this file completely and it can be opened.
+
+    Windows shows a file that another Blender is moving into place shortly
+    before that file can be opened, so wait for it.
+    """
+    deadline = time.monotonic() + _LOCK_TIMEOUT
+    while True:
+        try:
+            with open(path, "rb") as stream:
+                return os.fstat(stream.fileno()).st_size == size
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.005)
+
+
 def move_into_cache(temporary: Path, destination: Path):
     """Give a finished file its place in the cache.
 
-    Windows does not replace a file that another Blender is reading. A cache
-    name stands for one content, so the file it wrote is as good as this one.
+    A cache name stands for one content, so a complete file that another
+    Blender put there first stays untouched. On Windows, replacing it would
+    keep that Blender from opening it for a moment.
     """
     size = temporary.stat().st_size
-    try:
-        os.replace(temporary, destination)
-    except PermissionError:
-        if not destination.is_file() or destination.stat().st_size != size:
-            raise
+    if not is_cached(destination, size):
+        try:
+            # Unlike a replace, this fails on Windows if the file appeared
+            # just now.
+            os.rename(temporary, destination)
+            return
+        except (FileExistsError, PermissionError):
+            if not is_cached(destination, size):
+                os.replace(temporary, destination)
+                return
+    temporary.unlink()
 
 
 @contextmanager

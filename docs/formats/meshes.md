@@ -84,9 +84,42 @@ and settle the position encoding. This corrected 21 subsets
 in 20 resources, mostly simple low-detail props, that range scoring had read
 as float32 and collapsed to near-zero size.
 
-**Unknown:** the meaning of `W`, the optional fields before the normal, and
-all Xbox 360 normal layouts. Big-endian meshes keep Blender's computed
-normals.
+**Unknown:** the meaning of `W` and the optional fields before the normal.
+
+### BF1943 packed normals
+
+**Verified (BF1943 Xbox LIVE).** Normals, tangents, and stored binormals are one
+big-endian `uint32` each, vertex format 43 of the
+[shader layouts](../shaders-and-materials.md#pc-vertex-layout-records):
+
+| Bits | Component | Divided by |
+|---|---|---:|
+| 0 to 10 | signed X | 1023 |
+| 11 to 21 | signed Y | 1023 |
+| 22 to 31 | signed Z | 511 |
+
+**Implemented:** from byte 8 on, the parser looks for two neighboring four-byte fields
+that hold unit vectors in all sampled vertices and stand at a right angle in more than
+90% of them. The first one is the normal. The declared layouts name the same offset for
+536 of 538 checked parts. Of 551 checked subsets, 537 get their stored normals. The rest,
+such as meshes with fewer than eight vertices, use Blender's computed normals.
+
+The same rule runs on every big-endian mesh. It is **not** checked on Xbox 360 BC2 or PS3
+data.
+
+### Tangent frame
+
+**Verified (PC and BF1943).** This is how the frame in the vertices relates to the UVs. V is
+the stored value, which starts at the top of a texture:
+
+- The stored tangent points against rising U, in at least 98% of the parts.
+- The binormal points against rising V. Some layouts store it (usage 6). The others store a
+  sign (usage 7), and the vertex shader multiplies it with the cross product of tangent
+  and normal.
+- Both belong to the first UV field of the layout, in at least 95% of the parts.
+
+The importer does not store tangents. Blender calculates its own from the UV map named
+above, and the [normal map](../shaders-and-materials.md#normal-maps) is turned to fit.
 
 ## PC texture coordinates
 
@@ -146,8 +179,33 @@ none. Seven subsets lose a coordinate that a shader reads: five use a fifth
 field, and two read zero padding. Complete-map import adds such fields from the
 shader layout.
 
-**Unknown:** Xbox 360 layouts. Big-endian meshes keep the
-[topology-based selection](#vertex-decoding).
+Big-endian meshes find their first UV fields with the
+[topology-based selection](#vertex-decoding). BF1943 meshes with a shader get the declared
+ones added, as described next.
+
+## Choosing the vertex layout
+
+**Implemented for PC and BF1943.** The shader database names the vertex layouts that a
+material can be drawn with. They add the UV fields that the mesh alone does not reveal, and
+they decide which program describes the mesh.
+
+One material can have several layouts with the same vertex size, because simpler levels of
+detail drop a UV map or bones and move the other fields. **Verified:** this is so for 95 of
+2,909 pairs of material and size on PC and 27 of 1,058 on BF1943. BF1943 soldiers with 36
+bytes per vertex, for example, have their UVs at byte 24 or at byte 32.
+
+The importer compares the layouts with the stored vertices, in this order:
+
+1. The size must match.
+2. The normal is at the offset where the parser found it.
+3. The part or bone index is at the offset where the parser found it.
+4. Most of the declared UV fields hold readable coordinates.
+
+A step in which no layout matches is skipped. If several are left, their UV fields are
+combined. Fields that the parser found by itself come first and keep their order.
+
+A UV field must be finite, but its size is not limited: BF1943 buildings use coordinates
+from about -99 to 234. Earlier versions refused everything beyond 64.
 
 ## Locating the geometry payload
 
@@ -298,12 +356,10 @@ usable Blender preview:
   `bc2_uv_source`; topology-selected
   channels are therefore not indistinguishable from shader/declaration
   evidence.
-- Complete-map material resolution unions the standard block-5 UV field
-  offsets for all source surfaces sharing a MeshData path, grouped by declared
-  stride. The mesh parser appends a candidate only when the little-endian
-  half-float pair is finite and within the heuristic magnitude bound. A
-  verified composite part-selector offset is always excluded. Existing
-  declaration/topology channels keep their order, so a shader route is mapped
+- Imports with source materials add the UV fields of the
+  [matching vertex layouts](#choosing-the-vertex-layout). A complete map uses the
+  layouts of all surfaces that share a MeshData path. A verified composite
+  part-selector offset is always excluded. A shader route is mapped
   by physical byte offset to the resulting Blender layer. It is implemented
   read evidence, not proof that the union is a
   lossless writer declaration.
@@ -423,8 +479,9 @@ All four audited Japanese infantry LODs select byte 32 for their primary
 coordinate and retain byte 36 on body subsets where it is structurally usable.
 All four Corsair LODs select bytes 16 and 20 on their compact main, propeller,
 and glass subsets. These are **implemented preview heuristics** backed by
-topology and the named visual samples; they are not a decoded Xenos vertex
-declaration or an exporter-safe claim about every big-endian MeshData layout.
+topology and the named visual samples, not
+an exporter-safe claim about every big-endian MeshData layout. Meshes with a shader are
+checked against its [declared layout](#choosing-the-vertex-layout) as well.
 
 A later Coral Sea audit established semantic use for retained coordinates on
 two additional big-endian families. Each coordinate is one four-byte pair of
@@ -433,7 +490,7 @@ big-endian binary16 values:
 | BF1943 Coral Sea family | Stride | Retained offsets | Verified or implemented routing |
 |---|---:|---|---|
 | Japanese and US aircraft carriers | 36 | `24, 28, 32` | byte-24 `UVMap`: repeating metal/wood color, normal, US details, and generic mask; byte-28 `UV1`: packed/grayscale AO; byte-32 `UV2`: `colorpick` |
-| `wake_1` and `wake_2` shoreline strips | 32 | `24, 28` | byte-24 `UVMap`: normalized `0..1` opaque wake control; byte-28 `UV1`: repeated seabed and still-unknown format-code-5 flow/noise input |
+| `wake_1` and `wake_2` shoreline strips | 32 | `24, 28` | byte-24 `UVMap`: normalized `0..1` opaque wake control; byte-28 `UV1`: repeated seabed and foam |
 
 All seven subsets on each carrier retain offsets `24, 28, 32`. The
 stride-36 shader-layout record contains code-6 elements at those physical
@@ -454,30 +511,30 @@ approximately `-1.68..2.49`, while byte 28 remains approximately
 24 rather than either atlas coordinate.
 
 Both shoreline meshes retain offsets `24, 28`; byte 24 spans `0..1`, while
-byte 28 repeats approximately `-7.016..6.965`. Shoreline routing remains an
-**implemented preview heuristic** because its complete Xenos arithmetic is
-not decoded.
+byte 28 repeats approximately `-7.016..6.965`.
 
-The carrier offsets, distinct compiled fetches, packed AO channels, and
-visible route assignment are **verified on the named package** from the
-linked layout, Xenos programs, and Japanese/US deck landmarks. This does not
-make the partial Xbox declaration parser exporter-safe: unknown non-UV
-fields, complete lighting arithmetic, and general routing outside the
-documented carrier family remain unsupported.
+These offsets, compiled fetches, and channels are **verified on the named package** from
+the linked layouts, the decoded Xenos programs, and the Japanese and US deck landmarks. The
+importer now takes them [from the program](../shaders-and-materials.md#object-shaders) and
+has no rule for these meshes.
 
 The seven BF1943 version-117 shader databases also contain 89-byte vertex
 layout records linked by 16-byte references from program keys and named mesh
 parts. The five level databases contain 44, 55, 61, 55, and 56 records
 respectively; 65 layout references are unique across all seven databases.
 The stream count is big-endian, while fields inside each retained 89-byte
-record use the same mixed/little-endian blob representation seen in PC
-records. The Xbox sample includes element codes not understood by the current PC
-layout-width table. The shader parser exposes only verified code-6 UV elements
-with their physical offsets and the declared stride, and retains the linked
-Xbox shader variants. Other elements remain opaque. This is deliberate:
-guessing widths or semantics for unknown codes would create false exporter
-claims. The verified carrier layout can therefore add byte-32 `UV2` without
-presenting the rest of the 89-byte record as a complete declaration.
+record are laid out as in the
+[PC records](../shaders-and-materials.md#pc-vertex-layout-records). All elements are
+decoded. Beyond the PC formats, BF1943 uses these, each 4 bytes wide:
+
+| Format | Type |
+|---:|---|
+| 13 | four bytes |
+| 32 | instance index |
+| 39 | packed vector of 10, 10, and 10 bits |
+| 43 | [packed vector of 11, 11, and 10 bits](#bf1943-packed-normals) |
+
+A record with any other format is rejected.
 
 ### Type-2 composite index streams and part IDs
 
@@ -674,8 +731,8 @@ assigns those surfaces to visible LOD0 subsets. See
 
 ## Vehicle track component instances
 
-**Verified on PC retail BMD3, M1A2, and T90. Implemented for
-`TrackComponentData` in high-level vehicle imports.**
+**Verified on PC retail BMD3, M1A2, and T90, and on the BF1943 M4 Sherman and Type 97
+Chi-Ha. Implemented for `TrackComponentData` in high-level vehicle imports.**
 
 Tracked vehicles do not store one already-assembled two-sided track mesh. Two
 instances in the nested `VehicleEntityData.Components` graph reference the
@@ -708,13 +765,17 @@ words as their integer fallback value.
 | M1A2 | unnamed instance 2 | `(1.613156, -0.063159, -0.091767)` |
 | T90 | `Track Right` | `(-1.629941, 1.023512, -0.025497)` |
 | T90 | `Track Left` | `(1.612939, 1.023512, -0.025497)` |
+| BF1943 M4 Sherman | `Right Track` | `(-1.0, 0.0, 0.08)` |
+| BF1943 M4 Sherman | `Left Track` | `(1.0, 0.0, 0.08)` |
+| BF1943 Type 97 Chi-Ha | `Track Right` | `(-1.0, 0.0, 0.04)` |
+| BF1943 Type 97 Chi-Ha | `Track Left` | `(1.0, 0.0, 0.04)` |
 
 The asymmetry in the M1A2 values is direct evidence that a preview importer
 must preserve both source instances rather than mirror one side or apply a
 vehicle-name offset. The immediate chassis parent has an identity transform
 in all three verified samples.
 
-The importer creates one local source-backed armature per PC track instance,
+The importer creates one local source-backed armature per track instance,
 binds a fresh instance of the shared skinned geometry, and applies the exact
 component transform to that armature. BMD3's track resource has one LOD0
 subset with 1,138 vertices and 1,096 triangles; its referenced skeleton has

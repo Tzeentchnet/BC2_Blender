@@ -23,9 +23,9 @@ the browser is not necessarily decoded.
 | soldier entity `.dbx` with `Meshes3p` | Level / DBX | PC: imports every linked LOD0 body/head/headgear module on one shared armature with source materials and modular collections |
 | vehicle entity `.dbx` with a composite `Mesh` | Level / DBX | Imports the linked LOD0 composite into named source-part collections with source materials; PC `TrackComponentData` records additionally instantiate their shared skinned mesh and explicit skeleton at each exact source transform |
 | other non-resource path ending `.dbx` | Level / DBX | Implemented binary DBX subset converted to an XML Text datablock for inspection; unrecognized fields are not native Blender behavior and XML-to-DBX writing is unsupported |
-| PC/BF1943 level DBX graph | Level / DBX | Complete static map assembly with direct/grouped placements, terrain, and water; PC uses DX11 materials while BF1943 uses verified version-117 Xbox material keys and texture bindings with explicit Xenos-bytecode/UV-routing limitations |
+| PC/BF1943 level DBX graph | Level / DBX | Complete static map assembly with direct/grouped placements, terrain, and water; PC uses DX11 materials while BF1943 uses its version-117 Xbox database |
 | `Dx11ShaderDatabase` | Other | Material keys and indexed texture bindings parsed during PC complete-map and skinned-character import |
-| BF1943 `Dx9ShaderDatabase` | Other | Big-endian version-117 section graph, material keys, source binding values, and texture paths parsed for complete-map and direct mesh-set materials; compiled Xbox bytecode and exact UV routing remain unsupported |
+| BF1943 `Dx9ShaderDatabase` | Other | Big-endian version-117 section graph, material keys, texture paths, constants, vertex layouts, and render states parsed for complete-map and direct mesh-set materials; color, opacity, and normal maps are followed through the compiled Xbox programs |
 | `GrannyModel` | Animation | PC little-endian or verified BF1943 big-endian skeleton converted to a native armature |
 | `GrannyAnimation` | Animation | PC or verified BF1943 transform tracks converted to a Blender 5.2 Action on the matching armature |
 | `DeltaAnimation` | Animation | Read only as part of a character import, where a tree names its base pose, and baked into a complete Action. A direct selection is extracted raw |
@@ -49,7 +49,7 @@ soldier or vehicle entity imports its full linked assembly. A direct
 in `_Mesh.res` checks only the same-folder, same-name `.dbx`; it imports the
 complete assembly by default only if that document resolves as a vehicle and
 its primary component references the selected mesh exactly. The user can
-disable **Import linked vehicle assembly** to keep every direct composite
+disable **Import complete vehicles** to keep every direct composite
 selection focused. The importer does not perform an arbitrary reverse search
 because one body mesh can participate in multiple entities. Selecting a track
 `SkinnedMeshSet` also remains focused, while the validated main vehicle graph

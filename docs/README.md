@@ -9,8 +9,9 @@ behavior implemented in this repository. Frostbite 1 games and builds can
 differ. Do not assume that an observed field is universal without testing more
 samples.
 
-Using the Blender extension? Start with the [user guide](user-guide.md) for the
-workflow, settings, supported assets, cache, troubleshooting, and limitations.
+Using the Blender extension? [How to import assets](ui/USAGE.md) shows the steps with
+pictures. The [user guide](user-guide.md) covers the workflow, settings, supported
+assets, cache, troubleshooting, and limitations.
 Changes in each version are in the [changelog](../CHANGELOG.md).
 
 ## Confidence labels
@@ -35,9 +36,9 @@ The documents use these terms deliberately:
 | MeshData, mesh sets, and WaterMesh | [Meshes](formats/meshes.md) |
 | Granny skeletons, skinning, and transform animation | [Granny characters and animation](formats/granny-animation.md) |
 | ITexture, XenonTexture, tiling, and DDS | [Textures](formats/textures.md) |
-| TerrainHeightfield, TerrainMaterialMap, PC VisualTerrain, binary DBX grammar, and semantic support boundaries | [Terrain and DBX](formats/terrain-and-dbx.md) |
+| TerrainHeightfield, TerrainMaterialMap, VisualTerrain, binary DBX grammar, and semantic support boundaries | [Terrain and DBX](formats/terrain-and-dbx.md) |
 | Level graphs, transforms, instancing, and building destruction research | [Levels and complete maps](formats/levels-and-maps.md) |
-| PC weather states, sun direction, light, sky, and fog | [Weather, sun, and sky](formats/weather.md) |
+| Weather states, sun direction, light, sky, and fog | [Weather, sun, and sky](formats/weather.md) |
 | Shader database findings and normal decoding | [Shaders and materials](shaders-and-materials.md) |
 | NumPy acceleration and native Blender image loading | [Import performance](import-performance.md) |
 | Import/export architecture, external writer evidence, and round-trip constraints | [Import and export design](import-export-design.md) |
@@ -66,10 +67,9 @@ water, Granny skeleton/animation, modular entity assembly, or DBX readers.
 
 Complete-map assembly is enabled for PC retail sources and the verified
 BF1943 Xbox LIVE source. Both use the semantic level resolver, but archive
-selection remains platform-specific. PC uses its DX11 database; BF1943 uses
-verified version-117 Xbox material keys and texture bindings while retaining
-explicit diagnostics for undecoded Xenos shader arithmetic and physical UV
-routing. Xbox BC2 XGD2 maps remain disabled. Granny decoding likewise selects
+selection remains platform-specific. PC uses its DX11 shader database, and BF1943
+its version-117 Xbox database. The importer reads the programs of both into the same
+form. Xbox BC2 XGD2 maps remain disabled. Granny decoding likewise selects
 byte order and file-info offsets from the platform; BF1943 big-endian
 skeletons and animations are verified, while Xbox BC2 Granny compatibility
 remains unknown.
@@ -98,17 +98,18 @@ importer can create again. Saved `.blend` files load their textures from there; 
 | Granny skeleton and animation | [`core/granny.py`](../bc2_frostbite_importer/core/granny.py) |
 | Texture conversion | [`core/texture.py`](../bc2_frostbite_importer/core/texture.py) |
 | Terrain | [`core/terrain.py`](../bc2_frostbite_importer/core/terrain.py) |
-| PC terrain layers and decals | [`core/visualterrain.py`](../bc2_frostbite_importer/core/visualterrain.py) |
-| PC weather states | [`core/weather.py`](../bc2_frostbite_importer/core/weather.py) |
+| Terrain layers and decals | [`core/visualterrain.py`](../bc2_frostbite_importer/core/visualterrain.py) |
+| PC and BF1943 weather states | [`core/weather.py`](../bc2_frostbite_importer/core/weather.py) |
 | DXBC reflection, instructions, and UV routes | [`core/dxbc.py`](../bc2_frostbite_importer/core/dxbc.py) |
-| PC object, terrain, decal, and sky shader decoding | [`core/shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py) |
+| Decoding of object, terrain, decal, and sky shaders | [`core/shadergraph.py`](../bc2_frostbite_importer/core/shadergraph.py) |
 | Shader nodes from decoded shaders | [`expression_nodes.py`](../bc2_frostbite_importer/expression_nodes.py) |
 | DBX | [`core/dbx.py`](../bc2_frostbite_importer/core/dbx.py) |
 | Character/vehicle assembly links | [`core/assembly.py`](../bc2_frostbite_importer/core/assembly.py) |
 | Level resolution | [`core/level.py`](../bc2_frostbite_importer/core/level.py) |
 | PC DX11 and BF1943 Xbox shader databases | [`core/shaderdb.py`](../bc2_frostbite_importer/core/shaderdb.py) |
+| Reading of BF1943 Xbox shader programs | [`core/xenos.py`](../bc2_frostbite_importer/core/xenos.py) |
 | Blender conversion | [`blender_addon.py`](../bc2_frostbite_importer/blender_addon.py) |
-| Regression fixtures | [`tests/test_core.py`](../tests/test_core.py), [`tests/test_cache.py`](../tests/test_cache.py), [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), [`tests/test_weather.py`](../tests/test_weather.py) |
+| Regression fixtures | [`tests/test_core.py`](../tests/test_core.py), [`tests/test_cache.py`](../tests/test_cache.py), [`tests/test_visual_terrain.py`](../tests/test_visual_terrain.py), [`tests/test_xenos.py`](../tests/test_xenos.py), [`tests/test_weather.py`](../tests/test_weather.py) |
 | Blender smoke test | [`tests/blender_smoke.py`](../tests/blender_smoke.py), with made-up sources from [`tests/synthetic_sources.py`](../tests/synthetic_sources.py) |
 | Operator access for Blender tests | [`tests/blender_operators.py`](../tests/blender_operators.py) |
 | Automatic checks on GitHub | [`.github/workflows/tests.yml`](../.github/workflows/tests.yml) |

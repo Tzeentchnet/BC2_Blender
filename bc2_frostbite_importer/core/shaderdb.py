@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache, partial
 
+from . import xenos
 from .dxbc import (
     DxbcResourceBinding,
     alpha_sources,
@@ -18,6 +19,7 @@ from .dxbc import (
 )
 from .errors import CorruptDataError
 from .io import read_exact
+from .shadergraph import texture_mappings
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,32 @@ class ShaderTextureBinding:
     @property
     def slot(self) -> int:
         return self.index & 0xFF
+
+
+@dataclass(frozen=True)
+class ShaderConstant:
+    """A value that the running game writes into a shader's ``constants``.
+
+    ``element`` is the index in that array and ``count`` the number of used
+    components. ``default`` is the value stored in the database.
+    """
+
+    name: str
+    element: int
+    count: int
+    default: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class ShaderSampler:
+    """How a sampler register treats coordinates outside 0..1.
+
+    ``address`` holds "WRAP", "MIRROR", "CLAMP", or "BORDER" for U and V.
+    On Xbox 360, a texture and its sampler have the same register.
+    """
+
+    register: int
+    address: tuple[str, str]
 
 
 @dataclass(frozen=True)
@@ -62,6 +90,17 @@ class ShaderVertexLayout:
     def uv_offsets(self) -> tuple[int, ...]:
         return tuple(field.offset for field in self.fields if field.is_uv)
 
+    def usage_offset(self, usage: int) -> int | None:
+        """First byte of the mesh field with this usage code."""
+        return next(
+            (
+                field.offset
+                for field in self.fields
+                if field.code >> 8 == usage and field.stream == 0
+            ),
+            None,
+        )
+
     def uv_offset(
         self,
         semantic_index: int,
@@ -89,10 +128,11 @@ class ShaderTextureRoute:
 
 @dataclass(frozen=True)
 class ShaderRenderState:
-    """PC render-state word and alpha reference of one shader variant.
+    """Render-state word and alpha reference of one shader variant.
 
-    Bit meanings follow openbc2/bc2-exporter (GPL-3.0-or-later), which read
-    them from the retail client.
+    PC and Battlefield 1943 use the same bits. Their meanings follow
+    openbc2/bc2-exporter (GPL-3.0-or-later), which read them from the retail
+    PC client.
     """
 
     flags: int
@@ -185,12 +225,15 @@ class ShaderVariant:
 
 @dataclass(frozen=True)
 class ShaderProgram:
-    """DXBC programs of one variant and the textures bound to its registers."""
+    """Programs of one variant and the values bound to its registers."""
 
     vertex: bytes
     pixel: bytes
     textures: tuple[ShaderTextureBinding, ...]
     layout: ShaderVertexLayout | None
+    vertex_constants: tuple[ShaderConstant, ...] = ()
+    pixel_constants: tuple[ShaderConstant, ...] = ()
+    samplers: tuple[ShaderSampler, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -201,7 +244,7 @@ class ShaderMaterial:
     # (texture path, component) pairs that decide coverage in any variant.
     # Paths, because variants bind one texture to different registers.
     alpha_sources: tuple[tuple[str, int], ...] = ()
-    # PC only; see ``shadergraph``.
+    # See ``shadergraph``.
     programs: tuple[ShaderProgram, ...] = field(default=(), repr=False)
 
     def render_state(
@@ -280,6 +323,13 @@ class ShaderDatabase:
 
 
 @dataclass(frozen=True)
+class _ParameterGroup:
+    textures: tuple[ShaderTextureBinding, ...]
+    constants: tuple[ShaderConstant, ...]
+    samplers: tuple[ShaderSampler, ...]
+
+
+@dataclass(frozen=True)
 class _ShaderProgram:
     data: bytes
 
@@ -289,6 +339,7 @@ class _Block4Item:
     reference: bytes
     vertex_shader_index: int
     pixel_shader_index: int
+    vertex_parameter_group_index: int
     parameter_group_index: int
     render_state: ShaderRenderState
 
@@ -302,6 +353,7 @@ class _Block5Child:
 
 @dataclass(frozen=True)
 class _XboxShaderRecord:
+    code: bytes
     parameter_group_index: int
     binding_table_index: int
     register_table_index: int
@@ -314,6 +366,7 @@ class _XboxProgram:
     pixel_shader_index: int
     vertex_parameter_group_index: int
     parameter_group_index: int
+    render_state: ShaderRenderState
 
 
 @dataclass(frozen=True)
@@ -339,7 +392,19 @@ _VERTEX_FORMATS = {
     19: (4, 2),
     21: (8, 4),
 }
+# Xbox 360 only: packed 11/11/10-bit and 10/10/10-bit vectors, four bytes, and
+# an instance index.
+_XBOX_VERTEX_FORMATS = {
+    **_VERTEX_FORMATS,
+    13: (4, 4),
+    32: (4, 1),
+    39: (4, 3),
+    43: (4, 3),
+}
 _UNUSED_STREAM = 0xFF
+# Values of ``D3D11_TEXTURE_ADDRESS_MODE`` and of the Xbox 360 GPU.
+_PC_ADDRESS_MODES = {1: "WRAP", 2: "MIRROR", 3: "CLAMP", 4: "BORDER"}
+_XBOX_ADDRESS_MODES = {0: "WRAP", 1: "MIRROR", 2: "CLAMP"}
 
 
 def _i32(stream: io.BytesIO, context: str) -> int:
@@ -381,14 +446,18 @@ def _cstring(
     raise CorruptDataError(f"{context} exceeds {maximum:,} bytes")
 
 
-def _vertex_layout(raw: bytes) -> ShaderVertexLayout:
-    """Decode one 89-byte PC geometry record.
+def _vertex_layout(raw: bytes, *, xbox: bool = False) -> ShaderVertexLayout:
+    """Decode one 89-byte geometry record.
 
     ``+0x10`` holds 16 elements of format, usage, byte offset, and stream.
     ``+0x50`` is the element count, ``+0x51`` four stream ids, and ``+0x55``
     four strides. Stream 0 is the mesh's own vertex buffer. Most records with
-    a second stream use it for the rows of a per-instance transform.
+    a second stream use it for the rows of a per-instance transform. Xbox 360
+    records are the same, down to the byte order, but have other formats and
+    never pack two UVs into one shader input.
     """
+    formats = _XBOX_VERTEX_FORMATS if xbox else _VERTEX_FORMATS
+    joined = ([263, 1797],) if xbox else ([263, 1797], [6, 6])
     count = raw[80]
     stream_ids = raw[81:85]
     strides = raw[85:89]
@@ -406,16 +475,16 @@ def _vertex_layout(raw: bytes) -> ShaderVertexLayout:
         codes = [
             element[0] | element[1] << 8 for element in elements[index:index + 2]
         ]
-        packed = 2 if codes in ([263, 1797], [6, 6]) else 1
+        packed = 2 if codes in joined else 1
         first_component = 0
         for (kind, _, offset, stream), code in zip(
             elements[index:index + packed], codes
         ):
-            if kind not in _VERTEX_FORMATS:
+            if kind not in formats:
                 raise CorruptDataError(
                     f"Unsupported shader vertex field code: {code}"
                 )
-            size, components = _VERTEX_FORMATS[kind]
+            size, components = formats[kind]
             if stream > 3 or stream_ids[stream] == _UNUSED_STREAM:
                 raise CorruptDataError(
                     f"Shader vertex field uses undeclared stream {stream}"
@@ -448,50 +517,91 @@ def _vertex_layout(raw: bytes) -> ShaderVertexLayout:
     )
 
 
-def _param_groups(
+def _parameter_group(
     stream: io.BytesIO,
-) -> list[tuple[ShaderTextureBinding, ...]]:
-    groups = []
-    for group_index in range(_count(stream, "shader parameter-group count")):
-        start = stream.tell()
-        size = _i32(stream, "shader parameter-group size")
-        if size < 32:
-            raise CorruptDataError(
-                f"Shader parameter group {group_index} is too short: {size}"
+    byte_order: str,
+    label: str,
+) -> _ParameterGroup:
+    """Read one parameter group, which both platforms store alike.
+
+    The six bytes at ``+0x18`` are the group's register count, its first
+    register, zero, and the numbers of textures (140 bytes each), named
+    constants (56 bytes), and system textures (40 bytes). A named constant
+    holds a 32-byte name, a hash, its register at ``+0x24``, its component
+    count at ``+0x25``, and four default floats from ``+0x28``.
+
+    The number of samplers is at ``+0x1E`` and their records end the group. On
+    PC, each is a register and a ``D3D11_SAMPLER_DESC``, 60 bytes in all. On
+    Xbox 360, each is eight bytes: the register, three filter bytes, and the
+    address modes of U, V, and W.
+    """
+    start = stream.tell()
+    size = struct.unpack(
+        byte_order + "I", read_exact(stream, 4, f"{label} size")
+    )[0]
+    if size < 32:
+        raise CorruptDataError(f"{label} is too short: {size}")
+    end = start + size
+    if end > len(stream.getbuffer()):
+        raise CorruptDataError(f"{label} exceeds the database")
+    _skip(stream, 20, f"{label} header")
+    counts = read_exact(stream, 6, f"{label} counts")
+    first_register = counts[1]
+    texture_count, constant_count, system_texture_count = counts[3:6]
+    sampler_count = read_exact(stream, 2, f"{label} sampler count")[0]
+    textures = []
+    for _ in range(texture_count):
+        # Little-endian on Xbox 360 too.
+        index = _i32(stream, f"{label} texture index")
+        name = _fixed_text(
+            read_exact(stream, 136, f"{label} texture name")
+        )
+        if name:
+            textures.append(ShaderTextureBinding(index=index, path=name))
+    constants = []
+    for _ in range(constant_count):
+        raw = read_exact(stream, 56, f"{label} constant")
+        constants.append(
+            ShaderConstant(
+                name=_fixed_text(raw[:32]),
+                element=raw[36] - first_register,
+                count=raw[37],
+                default=struct.unpack_from(byte_order + "4f", raw, 40),
             )
-        _skip(stream, 20, "shader parameter-group header")
-        counts = read_exact(stream, 6, "shader parameter-group counts")
-        texture_count, property_count_56, property_count_40 = counts[3:6]
-        _skip(stream, 2, "shader parameter-group footer")
-        textures = []
-        for _ in range(texture_count):
-            index = _i32(stream, "shader texture binding index")
-            raw_name = read_exact(stream, 136, "shader texture binding name")
-            name = raw_name.split(b"\0", 1)[0].decode("utf-8", "replace")
-            if name:
-                textures.append(ShaderTextureBinding(index=index, path=name))
-        _skip(
-            stream,
-            property_count_56 * 56,
-            "shader 56-byte properties",
         )
-        _skip(
-            stream,
-            property_count_40 * 40,
-            "shader 40-byte properties",
-        )
-        end = start + size
-        if stream.tell() > end:
+    _skip(stream, system_texture_count * 40, f"{label} system textures")
+    samplers = []
+    for _ in range(sampler_count):
+        if byte_order == "<":
+            raw = read_exact(stream, 60, f"{label} sampler")
+            modes = _PC_ADDRESS_MODES
+            register, _, u, v = struct.unpack_from("<4I", raw)
+        else:
+            raw = read_exact(stream, 8, f"{label} sampler")
+            modes = _XBOX_ADDRESS_MODES
+            register, u, v = raw[0], raw[4], raw[5]
+        if u not in modes or v not in modes:
             raise CorruptDataError(
-                f"Shader parameter group {group_index} exceeds its size"
+                f"{label} has an unsupported texture address mode: {u}, {v}"
             )
-        _skip(
-            stream,
-            end - stream.tell(),
-            "shader parameter-group metadata",
-        )
-        groups.append(tuple(textures))
-    return groups
+        samplers.append(ShaderSampler(register, (modes[u], modes[v])))
+    if stream.tell() > end:
+        raise CorruptDataError(f"{label} exceeds its size")
+    _skip(stream, end - stream.tell(), f"{label} metadata")
+    return _ParameterGroup(
+        tuple(textures), tuple(constants), tuple(samplers)
+    )
+
+
+def _fixed_text(raw: bytes) -> str:
+    return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def _param_groups(stream: io.BytesIO) -> list[_ParameterGroup]:
+    return [
+        _parameter_group(stream, "<", f"Shader parameter group {index}")
+        for index in range(_count(stream, "shader parameter-group count"))
+    ]
 
 
 def _skip_block2_group(stream: io.BytesIO):
@@ -602,6 +712,7 @@ def _block4(stream: io.BytesIO) -> list[_Block4Item]:
                 reference=reference,
                 vertex_shader_index=values[4],
                 pixel_shader_index=values[5],
+                vertex_parameter_group_index=values[6],
                 parameter_group_index=values[7],
                 render_state=ShaderRenderState(
                     flags=values[0],
@@ -720,6 +831,12 @@ def _parse_pc_shader_database(
             or normalized.endswith("/" + partition)
             for partition in selected_partitions
         )
+
+    def vertex_constants_of(block4_index: int) -> tuple[ShaderConstant, ...]:
+        index = block4[block4_index].vertex_parameter_group_index
+        if not 0 <= index < len(parameter_groups):
+            return ()
+        return parameter_groups[index].constants
 
     def variant_layout(block4_index: int) -> ShaderVertexLayout | None:
         if not 0 <= block4_index < len(block5_children):
@@ -859,7 +976,6 @@ def _parse_pc_shader_database(
         texture_dimensions: dict[tuple[int, str], set[int]] = {}
         variants = []
         programs = []
-        coverage = {}
         block4_indices = block7.get(reference, ())
         # Instanced variants route textures exactly like the plain variants of
         # the same stride, so tracing them again would only cost time.
@@ -880,7 +996,7 @@ def _parse_pc_shader_database(
                 ),
             )
             variants.append(variant)
-            parameter_group_index = variant.parameter_group_index
+            group = parameter_groups[variant.parameter_group_index]
             if (
                 vertex_shaders
                 and pixel_shaders
@@ -893,17 +1009,14 @@ def _parse_pc_shader_database(
                             variant.vertex_shader_index
                         ].data,
                         pixel=pixel_shaders[variant.pixel_shader_index].data,
-                        textures=parameter_groups[parameter_group_index],
+                        textures=group.textures,
                         layout=layout,
+                        vertex_constants=vertex_constants_of(block4_index),
+                        pixel_constants=group.constants,
+                        samplers=group.samplers,
                     )
                 )
-            for texture in parameter_groups[parameter_group_index]:
-                for register, component in variant.alpha_sources:
-                    if register == texture.slot:
-                        coverage.setdefault(
-                            (texture.path.casefold(), component),
-                            texture.path,
-                        )
+            for texture in group.textures:
                 identity = (texture.index, texture.path.casefold())
                 if identity not in texture_parameters:
                     textures.append(texture)
@@ -955,10 +1068,7 @@ def _parse_pc_shader_database(
                     for texture in textures
                 ),
                 variants=tuple(variants),
-                alpha_sources=tuple(
-                    (path, component)
-                    for (_, component), path in sorted(coverage.items())
-                ),
+                alpha_sources=_covering_textures(variants, parameter_groups),
                 programs=tuple(programs),
             )
         )
@@ -968,6 +1078,29 @@ def _parse_pc_shader_database(
         trailing_bytes=len(data) - stream.tell(),
         layouts=tuple(layouts.values()),
         material_keys=tuple(all_material_keys),
+    )
+
+
+def _covering_textures(
+    variants: Iterable[ShaderVariant],
+    parameter_groups: list[_ParameterGroup],
+) -> tuple[tuple[str, int], ...]:
+    """Name the textures behind the coverage of a material's variants."""
+    coverage = {}
+    for variant in variants:
+        if not variant.alpha_sources:
+            continue
+        for texture in parameter_groups[
+            variant.parameter_group_index
+        ].textures:
+            for slot, component in variant.alpha_sources:
+                if slot == texture.slot:
+                    coverage.setdefault(
+                        (texture.path.casefold(), component), texture.path
+                    )
+    return tuple(
+        (path, component)
+        for (_, component), path in sorted(coverage.items())
     )
 
 
@@ -990,76 +1123,13 @@ def _be_count(
     return value
 
 
-def _xbox_parameter_groups(
-    stream: io.BytesIO,
-) -> list[tuple[ShaderTextureBinding, ...]]:
-    groups = []
-    count = _be_count(stream, "Xbox shader parameter-group count")
-    for group_index in range(count):
-        start = stream.tell()
-        size = _be_u32(stream, "Xbox shader parameter-group size")
-        if size < 32:
-            raise CorruptDataError(
-                f"Xbox shader parameter group {group_index} is too short: "
-                f"{size}"
-            )
-        end = start + size
-        if end > len(stream.getbuffer()):
-            raise CorruptDataError(
-                f"Xbox shader parameter group {group_index} exceeds the "
-                "database"
-            )
-        _skip(stream, 20, "Xbox shader parameter-group header")
-        counts = read_exact(
-            stream,
-            6,
-            "Xbox shader parameter-group counts",
+def _xbox_parameter_groups(stream: io.BytesIO) -> list[_ParameterGroup]:
+    return [
+        _parameter_group(stream, ">", f"Xbox shader parameter group {index}")
+        for index in range(
+            _be_count(stream, "Xbox shader parameter-group count")
         )
-        texture_count, property_count_56, property_count_40 = counts[3:6]
-        _skip(stream, 2, "Xbox shader parameter-group footer")
-        textures = []
-        for _ in range(texture_count):
-            index = struct.unpack(
-                "<I",
-                read_exact(
-                    stream,
-                    4,
-                    "Xbox shader texture binding index",
-                ),
-            )[0]
-            raw_name = read_exact(
-                stream,
-                136,
-                "Xbox shader texture binding name",
-            )
-            name = raw_name.split(b"\0", 1)[0].decode(
-                "latin-1",
-            )
-            if name:
-                textures.append(
-                    ShaderTextureBinding(index=index, path=name)
-                )
-        _skip(
-            stream,
-            property_count_56 * 56,
-            "Xbox shader 56-byte properties",
-        )
-        _skip(
-            stream,
-            property_count_40 * 40,
-            "Xbox shader 40-byte properties",
-        )
-        if stream.tell() > end:
-            raise CorruptDataError(
-                f"Xbox shader parameter group {group_index} exceeds its size"
-            )
-        _skip(
-            stream,
-            end - stream.tell(),
-            "Xbox shader parameter-group metadata",
-        )
-        groups.append(tuple(textures))
-    return groups
+    ]
 
 
 def _skip_xbox_binding_tables(stream: io.BytesIO) -> int:
@@ -1111,9 +1181,10 @@ def _xbox_shader_records(
             f"Xbox {label} shader code size",
             maximum=1 << 30,
         )
-        _skip(stream, code_size, f"Xbox {label} shader code")
+        code = read_exact(stream, code_size, f"Xbox {label} shader code")
         records.append(
             _XboxShaderRecord(
+                code=code,
                 parameter_group_index=_be_u32(
                     stream,
                     f"Xbox {label} shader parameter-group index",
@@ -1156,6 +1227,10 @@ def _xbox_programs(stream: io.BytesIO) -> list[_XboxProgram]:
                 pixel_shader_index=values[5],
                 vertex_parameter_group_index=values[6],
                 parameter_group_index=values[7],
+                render_state=ShaderRenderState(
+                    flags=values[0],
+                    alpha_reference=values[1],
+                ),
             )
         )
     return programs
@@ -1204,30 +1279,7 @@ def _xbox_vertex_layouts(
             raise CorruptDataError(
                 "Xbox shader vertex-layout reference is duplicated"
             )
-        stride = raw[85]
-        fields = []
-        semantic_index = 0
-        for element_offset in range(20, 80, 4):
-            code = raw[element_offset]
-            offset = raw[element_offset + 2]
-            if code != 6 or offset + 4 > stride:
-                continue
-            fields.append(
-                ShaderVertexField(
-                    code=code,
-                    offset=offset,
-                    size=4,
-                    semantic_index=semantic_index,
-                    semantic_components=(0, 1),
-                )
-            )
-            semantic_index += 1
-        layouts[reference] = ShaderVertexLayout(
-            reference=reference,
-            stride=stride,
-            layout_type=struct.unpack_from("<I", raw, 16)[0],
-            fields=tuple(fields),
-        )
+        layouts[reference] = _vertex_layout(raw, xbox=True)
     return layouts
 
 
@@ -1400,6 +1452,36 @@ def _validate_xbox_shader_graph(
         )
 
 
+# Variants of a material and materials of a level share programs.
+@lru_cache(maxsize=1024)
+def _xbox_texture_routes(
+    vertex_shader: bytes, pixel_shader: bytes, layout: ShaderVertexLayout
+) -> tuple[tuple[ShaderTextureRoute, ...], str | None]:
+    try:
+        return (
+            tuple(
+                ShaderTextureRoute(
+                    texture_index=register,
+                    uv_offset=uv_offset,
+                    source_semantic_index=next(
+                        field.semantic_index
+                        for field in layout.fields
+                        if field.offset == uv_offset and field.is_uv
+                    ),
+                    source_components=(0, 1),
+                    scale=scale,
+                    offset=offset,
+                )
+                for register, uv_offset, scale, offset in texture_mappings(
+                    vertex_shader, pixel_shader, layout
+                )
+            ),
+            None,
+        )
+    except CorruptDataError as exc:
+        return (), str(exc)
+
+
 def _parse_xbox_shader_database(
     data: bytes,
     *,
@@ -1474,6 +1556,27 @@ def _parse_xbox_shader_database(
             for partition in selected_partitions
         )
 
+    @lru_cache(maxsize=None)
+    def routes_of(program_index: int) -> ShaderRoutes:
+        program = programs[program_index]
+        return ShaderRoutes(
+            partial(
+                _xbox_texture_routes,
+                vertex_shaders[program.vertex_shader_index].code,
+                pixel_shaders[program.pixel_shader_index].code,
+                layouts[keys[program_index].layout_reference],
+            )
+        )
+
+    @lru_cache(maxsize=None)
+    def coverage_of(pixel_shader_index: int):
+        """Trace a program, which many variants share, only once."""
+        try:
+            code = pixel_shaders[pixel_shader_index].code
+            return xenos.alpha_sources(code), None
+        except CorruptDataError as exc:
+            return (), str(exc)
+
     materials = []
     all_material_keys = []
     for key, reference in entries:
@@ -1483,9 +1586,16 @@ def _parse_xbox_shader_database(
         textures = []
         seen_textures = set()
         variants = []
+        shader_programs = []
         for program_index in groups[reference]:
             program = programs[program_index]
             program_key = keys[program_index]
+            state = program.render_state
+            coverage, coverage_error = (
+                coverage_of(program.pixel_shader_index)
+                if state.alpha_test or state.transparent or state.decal
+                else ((), None)
+            )
             variants.append(
                 ShaderVariant(
                     table_index=program_index,
@@ -1493,21 +1603,38 @@ def _parse_xbox_shader_database(
                     pixel_shader_index=program.pixel_shader_index,
                     parameter_group_index=program.parameter_group_index,
                     layout=layouts.get(program_key.layout_reference),
+                    routes=routes_of(program_index),
+                    render_state=state,
+                    alpha_sources=coverage,
+                    coverage_error=coverage_error,
                 )
             )
-            parameter_group_index = programs[
-                program_index
-            ].parameter_group_index
-            for texture in parameter_groups[parameter_group_index]:
+            group = parameter_groups[program.parameter_group_index]
+            for texture in group.textures:
                 identity = (texture.index, texture.path.casefold())
                 if identity not in seen_textures:
                     seen_textures.add(identity)
                     textures.append(texture)
+            shader_programs.append(
+                ShaderProgram(
+                    vertex=vertex_shaders[program.vertex_shader_index].code,
+                    pixel=pixel_shaders[program.pixel_shader_index].code,
+                    textures=group.textures,
+                    layout=layouts.get(program_key.layout_reference),
+                    vertex_constants=parameter_groups[
+                        program.vertex_parameter_group_index
+                    ].constants,
+                    pixel_constants=group.constants,
+                    samplers=group.samplers,
+                )
+            )
         materials.append(
             ShaderMaterial(
                 key=key,
                 textures=tuple(textures),
                 variants=tuple(variants),
+                alpha_sources=_covering_textures(variants, parameter_groups),
+                programs=tuple(shader_programs),
             )
         )
 

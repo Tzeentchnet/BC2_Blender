@@ -14,7 +14,12 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from blender_operators import OperatorSession, mesh_objects_in
+from blender_operators import (
+    OperatorSession,
+    decoded_problems,
+    mesh_objects_in,
+    sampled_textures,
+)
 
 
 ARCHIVE_PATH = "Dist/win32/levels/mp_005/level-00.fbrb"
@@ -61,29 +66,6 @@ def _degenerate_uv_triangles(obj, layer_name):
         if area < 1e-10:
             count += 1
     return count
-
-
-def _texture_routes(material):
-    return {
-        node.get("bc2_binding_index"): (
-            node.get("bc2_uv_map"),
-            tuple(node.get("bc2_uv_scale")),
-        )
-        for node in material.node_tree.nodes
-        if node.type == "TEX_IMAGE"
-    }
-
-
-def _color_constants_match(material, prefix, dirt_bias, detail_factor):
-    nodes = material.node_tree.nodes
-    bias = nodes.get(f"BC2 {prefix} dirt bias")
-    detail = nodes.get(f"BC2 {prefix} detail modulation")
-    return (
-        bias is not None
-        and detail is not None
-        and abs(bias.inputs[1].default_value - dirt_bias) < 1e-6
-        and abs(detail.inputs["Fac"].default_value - detail_factor) < 1e-6
-    )
 
 
 def main():
@@ -166,8 +148,7 @@ def main():
             raise AssertionError(
                 "MI28 imported topology does not match retail LOD0"
             )
-        # The light decal's color and opacity depend on the running game.
-        if imported.only("root_collections")["bc2_diagnostic_count"] != 2:
+        if imported.only("root_collections")["bc2_diagnostic_count"]:
             raise AssertionError("MI28 import produced material diagnostics")
 
         windshield = next(
@@ -205,52 +186,33 @@ def main():
         glass = materials.get("BC2 Glass")
         if main is None or main_metal is None or glass is None:
             raise AssertionError("MI28 verified materials are missing")
-        expected_main_routes = {
-            1: ("UVMap", (1.0, 1.0)),
-            2: ("UV1", (1.0, 1.0)),
-            3: ("UV2", (1.0, 1.0)),
-            4: ("UV3", (1.0, 1.0)),
-            5: ("UVMap", (1.0, 1.0)),
-            6: ("UV1", (10.0, 10.0)),
+        expected_textures = {
+            "mi28havoc_n": {("UVMap", (1.0, 1.0))},
+            "mi28havoc_d": {("UVMap", (1.0, 1.0))},
+            "mi28havoc_c": {("UV1", (1.0, 1.0))},
+            "symbols_rus": {("UV2", (1.0, 1.0))},
+            "dirtmaskrgb": {("UV3", (1.0, 1.0))},
         }
-        expected_metal_routes = {
-            index + 1: route
-            for index, route in expected_main_routes.items()
-        }
-        expected_metal_routes[7] = ("UV1", (20.0, 20.0))
-        if (
-            main.get("bc2_material_family") != "MI28 main"
-            or _texture_routes(main) != expected_main_routes
-            or not _color_constants_match(main, "MI28 main", 0.045, 0.725)
-            or main_metal.get("bc2_material_family")
-            != "MI28 main metal"
-            or _texture_routes(main_metal) != expected_metal_routes
-            or not _color_constants_match(
-                main_metal, "MI28 main metal", 0.04, 1.0
-            )
-        ):
-            raise AssertionError(
-                "MI28 Main/MainMetal material decoding is incorrect: "
-                f"{_texture_routes(main)} {_texture_routes(main_metal)}"
-            )
+        for material, repeats in ((main, 10.0), (main_metal, 20.0)):
+            found = sampled_textures(material)
+            if found != expected_textures | {
+                "msk_generic": {("UV1", (repeats, repeats))}
+            }:
+                raise AssertionError(
+                    f"{material.name} samples its textures as {found}"
+                )
 
-        glass_shader = next(
-            node
-            for node in glass.node_tree.nodes
-            if node.type == "BSDF_PRINCIPLED"
-        )
-        if (
-            glass.get("bc2_material_family") != "MI28 glass"
-            or glass.get("bc2_material_status")
-            != "resolved verified MI28 glass graph"
-            or not glass_shader.inputs["Alpha"].is_linked
-            or glass_shader.inputs[
-                "Transmission Weight"
-            ].default_value
-            != 1.0
-            or glass.surface_render_method != "DITHERED"
-        ):
-            raise AssertionError("MI28 glass graph is incomplete")
+        problems = {
+            name: found
+            for name, material, options in (
+                ("Main", main, {}),
+                ("MainMetal", main_metal, {}),
+                ("Glass", glass, {"glass": True, "normal": False}),
+            )
+            if (found := decoded_problems(material, **options))
+        }
+        if problems:
+            raise AssertionError(f"MI28 shaders are not used: {problems}")
 
         bpy.ops.wm.save_as_mainfile(filepath=str(output))
         bpy.ops.wm.open_mainfile(filepath=str(output))
@@ -264,8 +226,7 @@ def main():
                 reopened_windshield.data["bc2_uv_offsets"]
             )
             != EXPECTED_UV_OFFSETS
-            or reopened_glass is None
-            or reopened_glass.get("bc2_material_family") != "MI28 glass"
+            or decoded_problems(reopened_glass, glass=True, normal=False)
         ):
             raise AssertionError(
                 "Saved scene lost MI28 UV or glass metadata"

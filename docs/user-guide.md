@@ -3,7 +3,8 @@
 [Back to the project overview and quick start](../README.md).
 
 This guide explains how to open a game, find and import assets, manage the
-cache, and solve common problems.
+cache, and solve common problems. New to the extension? [How to import
+assets](ui/USAGE.md) goes through it step by step, with pictures.
 
 - [Supported source media](#supported-source-media)
 - [Installation](#installation)
@@ -64,39 +65,44 @@ For a source checkout, install the repository root as an extension or add `bc2_f
 Open the **Frostbite** tab in the sidebar of the 3D View. Press **N** if the
 sidebar is hidden.
 
-1. Under **Source**, use **File** to choose an ISO, the BF1943 package, or a ZIP
-   that holds one of them. Use **Folder** to choose an installed PC game.
-   Scanning starts at once and runs in the background, also when you open another
-   file. **Cancel After Current Archive** stops it at the next safe point.
+1. Under **Source**, use **Open Installed Game** to choose the folder of an
+   installed PC game. Use **Open Disc Image or Package** to choose an ISO, the
+   BF1943 package, or a ZIP that holds one of them. Scanning starts at once and runs
+   in the background, also when you open another `.blend` file. The top of the sidebar
+   shows its progress. **Cancel** stops it after the current archive and keeps what
+   is already indexed.
 2. To import a whole PC or BF1943 map, choose a level under **Complete Map** and
    click **Import Map**. The add-on indexes the archives that the map needs.
    Blender does not respond until the import is done.
 3. To browse the objects of a PC map instead, choose the level and click **Index
    Map Objects**. This indexes the level's archive and the shared ones, but not
    its terrain.
-4. For anything else on PC, select an archive under **PC Frostbite Archives** and
-   click **Index Selected Archive**. **Index All (Slow)** makes every asset
-   searchable. Xbox 360 and BF1943 assets are already indexed by the scan.
-5. Under **Indexed Assets**, narrow the list:
-   - **Content group**: Characters, Vehicles, Weapons, Buildings, Props,
-     Vegetation, Levels & Terrain, Effects, UI & Movies, Audio, or Other.
-   - **Resource type**: Meshes, Textures, Terrain, Animation, Levels / DBX,
-     Audio, UI / Video, Data, or Other.
-   - The search field filters by name within both.
-   - **Collapse identical paths** shows one row for an asset that several
-     archives contain. **Hide LOD variants** hides the `*_lodN_data.res` meshes.
-     Both are on by default.
-   - **Sizes** shows file sizes.
-6. Select an asset and click **Import Selected**, or **Extract Raw** to save the
-   original file to the cache.
+4. For anything else on PC, click **Index All** to make every asset searchable. With
+   a disc image it is called **Index All (Slow)**, because every archive has to be
+   copied first. To index a single archive instead, select it under **PC Frostbite
+   Archives** and click **Index Selected**. Xbox 360 and BF1943 assets are already
+   indexed by the scan.
+5. Under **Indexed Assets**, narrow the list. It changes as soon as you set a filter:
+   - The search field finds text in the folder, the name, or the type of an asset. It
+     looks for the text exactly as typed, but ignores upper and lower case.
+   - **Content**: Characters, Vehicles, Weapons, Buildings, Props, Vegetation, Levels
+     & Terrain, Effects, UI & Movies, Audio, or Other. With **Characters** on PC, the
+     button **Show Complete Characters** lists the files that import whole soldiers.
+   - **Type**: Meshes, Textures, Terrain, Animation, Entities & Levels (DBX), Audio,
+     UI / Video, Data, or Other.
+   - **Hide duplicates** shows one row for an asset that several archives contain.
+     **Hide LOD data** hides the `*_lodN_data.res` meshes. Both are on by default.
+   - The button beside the search field shows file sizes.
+6. Select an asset. The box under the list shows its full path and what it will become
+   in Blender. Click **Import Selected**, or **Extract Raw** to save the original file
+   to the cache.
 
 **Import Selected** and **Import Map** can each be undone in one step. An import
 that fails removes everything it had created.
 
-**File > Import > Bad Company 2 / Frostbite 1** only covers part of this. It can
-open a source file, scan it, import the map that is chosen in the sidebar, and
-browse the indexed assets with the same settings. To open an installed game,
-choose a map, or index archives, use the sidebar.
+**File > Import > Bad Company 2 / Frostbite 1** can open and scan a source, import the
+map that is chosen in the sidebar, and browse the indexed assets in a window with the
+same filters and settings. To choose a map or index archives, use the sidebar.
 
 **Scan** can be repeated at any time and keeps what you have indexed. **Rebuild
 Catalog** starts over: archives must be indexed again, but files in the cache are
@@ -135,7 +141,7 @@ Add-on Preferences store machine-wide configuration:
 - the asset cache directory, with **Open Cache Folder** and
   [**Clean Up Cache**](#cache-behavior);
 - the defaults for all [import settings](#import-settings);
-- whether detailed diagnostics are saved as Text datablocks.
+- whether diagnostics are saved as text.
 
 Choosing a source marks the preferences as changed, so Blender saves it on exit
 if **Auto-Save Preferences** is on, the default. Otherwise save the preferences
@@ -146,10 +152,14 @@ Blender session. They stay when you open another file, and settings stored in
 that file are ignored. **Reset to Preference Defaults** in **Import Settings**
 discards your changes.
 
-Imports always count problems and show the total in the status. To see what they
-are, turn on **Create detailed diagnostics Text datablocks** in the preferences
-before importing. Each import then adds a JSON report, which you can read in
-Blender's Text Editor.
+Imports always count problems and show the total at the top of the sidebar. A problem
+is anything that could not be read or was only approximated, so an import with
+problems can still look right. To see what they are, turn on **Save diagnostics as
+text** in **Import Settings** or the preferences before importing. Each import then
+adds JSON reports, which you can read in Blender's Text Editor. Animations that could
+not be imported with a character or rigged mesh have their own report,
+`BC2_<armature>_Animation_Diagnostics.json`. This setting is stored with the
+preferences.
 
 ## Import settings
 
@@ -163,7 +173,7 @@ Blender's Text Editor.
 
 A texture that you select yourself is imported in every mode.
 
-**Destruction State** sets how destructible objects look in maps and in single
+**Destruction state** sets how destructible objects look in maps and in single
 building or prop meshes:
 
 - **Intact**, the default, shows objects undamaged.
@@ -177,19 +187,21 @@ made of one piece have no separate parts and stay whole, even in **Destroyed**.
 `destruction_state_unsupported` lists them, and
 `destroyed_part_names_unmatched` lists parts whose names were not found.
 
-**Composite Visibility** normally hides wrecked, damaged, and blurred parts.
+**Part visibility** normally hides wrecked, damaged, and blurred parts.
 **Show All Imported Parts** leaves them visible and overrides the destruction
 state.
 
-**Convert Y-up to Blender Z-up** turns Frostbite's axes into Blender's.
-**Flip texture V** converts DirectX texture coordinates. **Include Z-only
-subsets** adds geometry that the game only uses for shadows and depth. Lower
-**Terrain mesh resolution** for a coarser, lighter terrain; 1024 keeps every
-sample of the `MP_001` playable area.
+The closed **Geometry** section holds settings that you rarely need. At **Scale** 1,
+one game unit is one meter. Lower **Terrain mesh resolution** for a coarser, lighter
+terrain; 1024 keeps every sample of the `MP_001` playable area. **Convert Y-up to
+Blender Z-up** turns Frostbite's axes into Blender's. **Flip texture V** converts
+DirectX texture coordinates. **Include shadow-only geometry** adds geometry that the
+game only uses for shadows and depth.
 
 ## Characters, vehicles, and animations
 
-**PC characters:** select the soldier's `.dbx`, not a single mesh. The importer
+**PC characters:** select the soldier's `.dbx`, not a single mesh. **Show Complete
+Characters** under **Indexed Assets** lists these files. The importer
 creates one armature and puts the body, head, and headgear in separate visible
 collections.
 
@@ -197,8 +209,13 @@ collections.
 `T90_Mesh.res`. The result has named parts in their assembled positions, with
 damaged, destroyed, and blurred alternatives hidden. Geometry whose name contains
 `Wreck` twice is hidden too. Tracked vehicles get both tracks, each with its own
-armature. Turn off **Import linked vehicle assembly** to import only the mesh. A
+armature. Turn off **Import complete vehicles** to import only the mesh. A
 part such as `T90Tracks_Mesh.res` is always imported alone.
+
+**BF1943 vehicles:** select the vehicle's `.dbx`, such as `m4-sherman.dbx` or
+`type97-chiha.dbx`. Tanks then get both tracks. Their `_Mesh.res` has another name than the
+vehicle, so it imports only the hull and turret. Files that end in `_Wreck.dbx` are not
+vehicles and open as text.
 
 **Import related animations** is on by default for skinned meshes and PC
 characters. It adds:
@@ -241,16 +258,16 @@ created.
 | `CompositeMeshSet` | Imports named parts in their assembled positions, with source materials, and hides damaged, destroyed, and blurred parts. A vehicle's `_Mesh.res` imports the whole vehicle; see [above](#characters-vehicles-and-animations). |
 | `SkinnedMeshSet` | PC and BF1943: mesh, armature, vertex groups, source materials, and related animations. Xbox 360 BC2 and PS3 stay geometry only. |
 | PC soldier entity `.dbx` | The complete character: body, head, and headgear on one armature, with source materials and related animations. |
-| PC vehicle entity `.dbx` | The complete vehicle: named parts, source materials, default and damaged states, and separate tracks. Pivots and parenting are not created. |
+| PC or BF1943 vehicle entity `.dbx` | The complete vehicle: named parts, source materials, default and damaged states, and separate tracks. Pivots and parenting are not created. |
 | PC or BF1943 `GrannyModel` | A native armature with the complete bone hierarchy. |
 | PC or BF1943 `GrannyAnimation` | An Action on the matching armature, sampled at the clip's own rate, with root motion. On PC, 4,726 of 4,738 distinct clips can be read, and all 627 in BF1943. |
 | `WaterMesh` | Water geometry. |
 | `ITexture` | PC textures become a DDS image with a node material. |
-| `XenonTexture` | Xbox 360 textures become a DDS image with a node material. DXT1, DXT3, DXT5, BC4, ARGB8888, and L8 are supported; other formats are rejected. |
+| `XenonTexture` | Xbox 360 textures become a DDS image with a node material. DXT1, DXT3, DXT5, BC4, ARGB8888, RGB565, L8, and half-float cube maps are supported; other formats are rejected. |
 | `TerrainHeightfield` | A terrain mesh with adjustable resolution, on PC and BF1943. |
 | Other binary `.dbx` | An XML Text datablock for reading. Not every field is understood, and the text cannot be converted back. |
 | PC complete map | Objects, terrain layers, decals, water, and the starting sun and sky, in the selected destruction state. |
-| BF1943 complete map | Objects, terrain, water, and source textures. Colors are approximate, because most Xbox shader code is not decoded. |
+| BF1943 complete map | The same as for PC. |
 | Other resources | Extracts the original file to the cache and says so. |
 
 What each resource type contains, and how its data is read, is in the
@@ -282,34 +299,47 @@ are not created, because their source data is not understood.
 ## Complete-map organization
 
 A map import creates a `BC2_<LEVEL>` collection with these child collections:
-Direct, Forest, Middlegrowth, Rigid Group, Static Group, Terrain, Terrain Decals
-(PC only), Water, Lighting (PC only), and Diagnostics. Repeated objects share
+Direct, Forest, Middlegrowth, Rigid Group, Static Group, Terrain, Terrain Decals,
+Water, Lighting, and Diagnostics. Repeated objects share
 their mesh, so editing one mesh changes every copy.
 
-**Object colors (PC):** most colors are rebuilt from the game's own pixel
-shaders. The material property `bc2_color_model` then reads
-`decoded pixel shader`. Other materials combine their textures by name and are
-marked as approximate in their custom properties. Colors are unlit and have not
-been compared with the game.
+**Object materials (PC and BF1943):** color, transparency, and bumps are rebuilt from the
+game's own shaders. The material property `bc2_color_model` then reads
+`decoded pixel shader`. The few other materials combine their textures by name, and the
+property starts with `heuristic`. Highlights and reflections are approximate, and the
+result has not been compared with the game. Surfaces without any highlight in the game, such
+as leaves, wood, and plaster, have none in Blender either.
 
-**Terrain (PC):** the ground uses the game's own layer shaders, rebuilt as Blender
+Some surfaces are meant to look odd: a part that the game never draws is invisible, such as
+an invisible wall or the blurred rotor of the Zero Fighter, and lenses are black. Many
+BF1943 objects look dark on their own, because that game lights its maps with a very bright
+sun. Its maps bring that sun with them.
+
+**Terrain (PC and BF1943):** the ground uses the game's own layer shaders, rebuilt as Blender
 nodes. Roads, tracks, and other ground decals are separate objects in **Terrain
 Decals**. They sit 3 to 19 cm above the ground, multiplied by the import scale, so
 they do not flicker against it. Terrain normal maps, undergrowth, and craters made
 during play are missing. Some materials fade with distance to the active camera,
 as in the game.
 
-BF1943 terrain, and PC terrain whose shaders cannot be used, gets one detail
-texture for each ground type instead, or a plain color where no texture fits.
+Terrain whose shaders cannot be used gets one detail texture for each ground type
+instead, or a plain color where no texture fits.
 
-**Sun and sky (PC):** with **Import sun and sky** on, the default, a map brings the
+Trees cast many small shadows. If EEVEE cuts them off in straight lines and reports
+"Shadow buffer full", raise **Render > Performance > Memory > Shadow Pool**, or render
+with Cycles.
+
+**Sun and sky (PC and BF1943):** with **Import sun and sky** on, the default, a map brings the
 light it starts with: a sun lamp in **Lighting**, and a World with the map's sky.
 This replaces the scene's World, so turn the option off to keep your own. Only the
 camera sees the sky image; surfaces are lit by the game's simpler ambient colors.
 The picture is usually darker than in the game, which adapts its exposure. Raise
 **Render > Color Management > Exposure** to compensate. Fog is not drawn, but the
-World's Mist Pass range is set for compositing. Campaign maps change weather
+World's Mist Pass range is set for compositing on PC maps. Campaign maps change weather
 during play and show only their starting state.
+
+The sky of a BF1943 map has two parts: the World, and a dome object that adds its clouds to
+the World behind it. With another World, or a gray one, that sky looks pale.
 
 ### Map diagnostics
 
@@ -333,8 +363,8 @@ These codes describe colors, terrain, and light:
 
 | Code | Meaning |
 |---|---|
-| `object_shader_unsupported` | The color of an object is approximate |
-| `shader_alpha_unresolved` | A see-through surface was left opaque |
+| `object_shader_unsupported` | The shader of an object could not be read, so its color or bumps are approximate |
+| `shader_alpha_unresolved` | A see-through surface was left opaque, because its shader could not be read |
 | `visual_terrain_unsupported` | The layer file could not be read; terrain uses one texture for each ground type and has no decals |
 | `terrain_shader_unsupported` | One terrain shader could not be rebuilt |
 | `missing_shader_key` | The level's shader database lacks the shader |
@@ -344,7 +374,6 @@ These codes describe colors, terrain, and light:
 | `missing_terrain_texture`, `terrain_texture_import_failed` | A texture is missing or could not be loaded |
 | `weather_state_ambiguous` | The map starts several weather states at once |
 | `weather_unsupported`, `sky_shader_unsupported`, `missing_sky_texture`, `sky_texture_import_failed` | The light, the sky, or its image is missing |
-| `unsupported_xbox_shader_bytecode` | Every BF1943 map reports this once: its shader code is not decoded |
 
 ## Cache behavior
 
@@ -368,7 +397,7 @@ source gets its own folder in the cache.
 | Source and action | Cache size |
 |---|---:|
 | BF1943: scan and one map | about 0.3 GB |
-| Installed PC game: **Index All (Slow)** | about 0.2 GB |
+| Installed PC game: **Index All** | about 0.2 GB |
 | Installed PC game: `MP_001` | about 0.9 GB |
 | Installed PC game: all 20 Vietnam maps | about 2.3 GB |
 | PC retail disc: `MP_001` | about 1.5 GB |
@@ -403,7 +432,8 @@ The cleanup only deletes files that the add-on created. Files in use by another
 Blender window are kept and reported. It does not run during a scan. Temporary
 files older than a day are also deleted when you next open their source.
 
-Several Blender windows can import from the same cache at the same time.
+Several Blender windows can import from the same cache at the same time, also when it is
+still empty. A window can wait up to a minute while another one writes.
 
 The names of raw resources and textures include the archive or a hash of the
 content. The same path in two archives therefore gives two files. Unused files
@@ -415,7 +445,7 @@ from older versions are counted under **Textures and raw files**.
 
 | Message or problem | What to do |
 |---|---|
-| "The selected file is neither a supported PC ISO, Xbox 360 XDVDFS image, nor Xbox LIVE STFS package" | Choose the disc image, package, or ZIP itself. For an installed game, use **Folder** instead of **File**. |
+| "The selected file is neither a supported PC ISO, Xbox 360 XDVDFS image, nor Xbox LIVE STFS package" | Choose the disc image, package, or ZIP itself. For an installed game, use **Open Installed Game**. |
 | "The selected folder is not an installed Bad Company 2 PC game" | Choose the folder that contains `Dist`. |
 | "The asset cache is inside the game folder" | Set **Asset cache** in Add-on Preferences to a folder elsewhere. |
 | "PC ISO extraction currently requires Windows" | On other systems, use an installed game folder. |
@@ -430,8 +460,8 @@ from older versions are counted under **Textures and raw files**.
 | Problem | What to do |
 |---|---|
 | The lists are empty after a restart | Click **Scan**. Archives that you indexed before are still indexed. |
-| A PC asset cannot be found | Its archive is not indexed yet. Use **Index Map Objects**, **Index Selected Archive**, or **Index All (Slow)**. |
-| It still cannot be found | Clear the search field and set **Content group** and **Resource type** to show everything. For a second copy or a lower level of detail, turn off **Collapse identical paths** or **Hide LOD variants**. |
+| A PC asset cannot be found | Its archive is not indexed yet. Use **Index Map Objects**, **Index Selected**, or **Index All**. |
+| It still cannot be found | Clear the search field and set **Content** and **Type** to show everything. For a second copy or a lower level of detail, turn off **Hide duplicates** or **Hide LOD data**. |
 | There is no **Complete Map** panel | It appears once a PC or BF1943 source is scanned. Xbox 360 BC2 maps are not supported. |
 
 ### After an import
@@ -443,8 +473,10 @@ from older versions are counted under **Textures and raw files**.
 | Blender does not respond | Only scanning runs in the background. A map takes a while, most of all the first time. |
 | Distant parts of a map are cut off | Raise **View > Clip End** in the sidebar. Blender shows 1,000 m by default, and `MP_001` is 2,048 m wide. |
 | A map is too dark | Raise **Render > Color Management > Exposure**. |
+| A BF1943 object is too dark | Add a sun lamp with a strength of about 18, as on the game's maps. |
+| Objects are white or have no bumps, in a file from an older version | Import them again. Materials in saved files are not updated. |
 | Your own World is gone | Undo, turn off **Import sun and sky**, and import again. |
-| Objects are missing or look wrong | Turn on detailed diagnostics, import again, and look up the codes in [Map diagnostics](#map-diagnostics). |
+| Objects are missing or look wrong | Turn on **Save diagnostics as text**, import again, and look up the codes in [Map diagnostics](#map-diagnostics). |
 | Textures are missing in a saved file | The cache was deleted or moved. Import the same assets again with the same source and cache folder, or use **File > External Data > Find Missing Files** if you moved the cache. |
 | A character has no animations | Index more archives. If there are Actions, pick one in the Action Editor; only the last one is shown. |
 
@@ -463,23 +495,23 @@ Do not attach game files.
 
 - **Geometry and materials**
   - Only the highest level of detail is imported with a mesh set or map.
-  - PC meshes use the normals stored in the game data. Xbox 360 and BF1943 meshes
-    use smooth normals computed by Blender, because their stored layout is not
-    verified. Tangents are not imported.
-  - Most PC object materials take their color from the game's own pixel shader,
-    without lighting, reflections, or highlights. Glass, some foliage and bark,
-    and burning wrecks do not decode and keep an approximate color. Decoded
-    colors have not been compared with in-game images.
+  - PC and BF1943 meshes use the normals stored in the game data. The same rule is
+    unverified for Xbox 360 BC2. Tangents are not imported.
+  - PC and BF1943 object materials take color, transparency, and bumps from the game's
+    shaders. Highlights are Blender's own, reflections of the surroundings are missing, and
+    surfaces are seen as from close up. A few shaders cannot be read and use an approximation;
+    see [What cannot be followed](shaders-and-materials.md#what-cannot-be-followed).
+    Nothing has been compared with in-game images.
+  - BF1943 objects that are imported alone look darker than in the game unless your lights
+    are as strong as its sun.
+  - PC maps have their own versions of shared materials. A PC object that is imported alone
+    gets the version of one map, and of a map without snow if there is one. For the snowy
+    version, import that map, or index only that map in a separate cache folder.
   - Some colors, including most on Vietnam maps, depend on values stored with the
     vertices. These are imported as `BC2 Vertex Value` attributes; removing them
     from a mesh changes its color.
-  - PC materials take transparency, cutouts, and two-sidedness from the game's
-    shader data. Surfaces that combine several textures for opacity, including
-    most building glass, stay opaque and are listed in the diagnostics. Xbox 360
-    and BF1943 cutouts are still guessed from names.
-  - Characters, the AH60 and MI28, vehicle glass, and all BF1943 materials use
-    other material setups instead of decoded colors. These are approximations.
-  - Eleven BF1943 textures stay raw, because their formats are not verified there.
+  - Two BF1943 textures and its sky cube maps load only at full size, without their
+    smaller mip levels.
 - **Characters, vehicles, and animations**
   - Runtime pivots, part hierarchy, state switching, and vehicle rigs are not
     created.
@@ -488,11 +520,11 @@ Do not attach game files.
     rejected.
 - **Maps**
   - Xbox 360 BC2 maps are disabled.
-  - PC terrain layers and decals import as unlit color, without normal maps,
-    undergrowth, or craters, and additive decals are approximated. BF1943 terrain
-    has no decals, and straight gaps of up to 8 m show between its outer tiles.
-  - PC maps import their starting sun and sky, without moving clouds, fog,
-    exposure, or weather changes. BF1943 maps import no light.
+  - Terrain layers and decals import as unlit color, without normal maps,
+    undergrowth, or craters. On BF1943, straight gaps of up to 8 m show between the
+    outer terrain tiles.
+  - Maps import their starting sun and sky, without moving clouds, fog,
+    exposure, or weather changes.
   - The Blender material for water is an approximation.
   - Effects, game logic, collision, audio, local lights, and animation are not
     imported. One destruction state applies to the whole import, and collapse and
@@ -532,7 +564,7 @@ Format behavior was studied and validated against:
 - [openbc2/bc2-exporter](https://github.com/openbc2/bc2-exporter)
 - Local Frostbite research tools supplied for this project
 
-The PC render-state bit meanings, the PC `VisualTerrain` layout, and the way maps
+The PC render-state bit meanings, the `VisualTerrain` layout, and the way maps
 choose their weather come from bc2-exporter. The extension is a Python 3
 implementation designed for Blender and does not bundle code, executables, or
 copyrighted game assets from those projects.
