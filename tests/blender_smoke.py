@@ -2452,6 +2452,22 @@ def _test_linked_map_geometry(context):
         ("WoodPlanks", "contained"),
     ]:
         raise AssertionError("Longest surface-name matching failed")
+    database_assignments = blender_addon._surface_assignments(
+        naming_mesh,
+        replace(
+            naming_definition,
+            surfaces=(
+                SurfaceShader("Env_Leaves", "", "Mesh/Shaders/Env_Leaves"),
+                SurfaceShader("WoodPlanks", "", "Mesh/Shaders/WoodPlanks"),
+            ),
+            surfaces_from_database=True,
+        ),
+    )
+    if [
+        (surface and surface.name, method)
+        for surface, method in database_assignments
+    ] != [("Env_Leaves", "database_name"), (None, "unresolved")]:
+        raise AssertionError("A database surface was assigned without its name")
     mesh = blender_addon._combined_level_mesh(
         parsed,
         "LinkedMapMesh",

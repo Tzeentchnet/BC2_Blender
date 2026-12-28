@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Callable, Iterable
 
@@ -286,11 +286,44 @@ class MeshDefinition:
     shader_set_reference: str | None
     surfaces: tuple[SurfaceShader, ...]
     part_states: PartStates = ()
+    # The descriptor names no surfaces; see ``with_database_surfaces``.
+    surfaces_from_database: bool = False
 
     @property
     def source_key(self) -> str:
         """The key without part states: the mesh and its shader set."""
         return self.key.partition(_PART_STATES_KEY)[0]
+
+
+def with_database_surfaces(
+    definition: MeshDefinition,
+    material_keys: Iterable[str],
+) -> MeshDefinition:
+    """Give a mesh without any surface those that a shader database has for it.
+
+    A database key is the mesh name followed by the shader partition. Nothing
+    in the source links a subset to one of these, only the names do.
+    """
+    if definition.surfaces:
+        return definition
+    prefix = definition.name.casefold() + "/"
+    surfaces = tuple(
+        SurfaceShader(
+            name=PurePosixPath(key).name,
+            reference="",
+            database_key=key,
+            shader_partition=key[len(prefix) :],
+        )
+        for key in material_keys
+        if key.casefold().startswith(prefix)
+    )
+    if not surfaces:
+        return definition
+    return replace(
+        definition,
+        surfaces=surfaces,
+        surfaces_from_database=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -665,6 +698,16 @@ class LevelResolver:
         self._blueprints[key] = blueprint
         return blueprint
 
+    def _shader_set(
+        self,
+        mesh_document: DbxDocument,
+        reference: str,
+    ) -> DbxElement | None:
+        """Find a shader set in the mesh's own document or in another one."""
+        if "/" in reference:
+            return self._external_instance(reference)[1]
+        return mesh_document.instance(reference)
+
     def _shader_sets(
         self,
         mesh_document: DbxDocument,
@@ -675,15 +718,20 @@ class LevelResolver:
         default_reference = shader_sets[0] if shader_sets else None
         resolved = []
         if default_reference:
-            default_set = mesh_document.instance(default_reference)
+            try:
+                default_set = self._shader_set(
+                    mesh_document,
+                    default_reference,
+                )
+            except _REFERENCE_ERRORS as exc:
+                # The geometry and any override are still usable.
+                self._skip("shader_set_unresolved", default_reference, exc)
+                default_set = None
             if default_set is not None:
                 resolved.append(default_set)
         selected_reference = override_reference or default_reference
         if override_reference:
-            if "/" in override_reference:
-                _, override_set = self._external_instance(override_reference)
-            else:
-                override_set = mesh_document.instance(override_reference)
+            override_set = self._shader_set(mesh_document, override_reference)
             if override_set is not None and override_set not in resolved:
                 resolved.append(override_set)
         return selected_reference, tuple(resolved)

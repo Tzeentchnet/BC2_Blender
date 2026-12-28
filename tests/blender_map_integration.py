@@ -244,7 +244,7 @@ def _validate_bf1943_saved_scene(
             )
         expected_evidence = {
             "CORAL_SEA": (71, 90),
-            "IWO_JIMA_S": (263, 206),
+            "IWO_JIMA_S": (263, 210),
         }.get(expected["level"])
         if expected_evidence is not None:
             observed_evidence = (

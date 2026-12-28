@@ -137,8 +137,8 @@ production audit reported:
 | `CORAL_SEA` | 79 | 78 | 0 | 1 | 352 | 0 |
 | `GUADAL_CANAL` | 257 | 253 | 0 | 4 | 1,307 | 0 |
 | `IWO_JIMA_S` | 288 | 277 | 2 | 9 | 1,407 | 0 |
-| `WAKE_ISLAND_S` | 237 | 228 | 1 | 8 | 1,176 | 0 |
-| `WAKE_ISLAND_TUTORIAL` | 241 | 232 | 1 | 8 | 1,196 | 0 |
+| `WAKE_ISLAND_S` | 245 | 236 | 1 | 8 | 1,192 | 0 |
+| `WAKE_ISLAND_TUTORIAL` | 249 | 240 | 1 | 8 | 1,212 | 0 |
 
 Missing or ambiguous keys are preserved as source diagnostics; no
 last-name-only fuzzy match is used.
@@ -149,14 +149,15 @@ previews and full source materials. These two also have recorded counts:
 | Scene | Placements | Linked variants | Unique MeshData | Terrain tiles | Water | Source materials | Source images |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Coral Sea | 2,889 | 29 | 28 | 1 | 1 | 71 | 90 |
-| Iwo Jima | 3,672 | 111 | 109 | 13 | 1 | 263 | 206 |
+| Iwo Jima | 3,672 | 111 | 109 | 13 | 1 | 263 | 210 |
 
 Both retained linked instancing, nonempty terrain/water geometry, and the
 explicit `unsupported_xbox_shader_bytecode` diagnostic. Each retained two
 explicit texture-conversion failures, one for the still-unknown format code `5`
 and one for the code-13 sky.
 Iwo Jima additionally retained one source `missing_surface_shaders`
-diagnostic and two corresponding unresolved subset assignments. These runs
+diagnostic, for a gas cylinder whose two subsets are matched to database keys by
+name. These runs
 verify static scene construction, source material identity, texture
 selection, and persistence, not visual parity or exporter-safe Xbox shader
 semantics.

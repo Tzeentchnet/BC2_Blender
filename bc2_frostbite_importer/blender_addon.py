@@ -77,6 +77,7 @@ from .core.level import (
     mesh_part_states,
     select_destruction_parts,
     split_reference,
+    with_database_surfaces,
 )
 from .core.mesh import (
     CompositePart,
@@ -4149,7 +4150,14 @@ def _surface_assignments(
         subset_name = _normalized_surface_name(subset.name)
         matches = by_name.get(subset_name, ())
         if len(matches) == 1:
-            assignments.append((matches[0], "name"))
+            assignments.append(
+                (
+                    matches[0],
+                    "database_name"
+                    if definition.surfaces_from_database
+                    else "name",
+                )
+            )
             continue
         suffix = longest_match(
             [
@@ -4158,6 +4166,12 @@ def _surface_assignments(
                 if normalized and subset_name.endswith(normalized)
             ]
         )
+        if definition.surfaces_from_database:
+            # Names are the only link here, so do not fall back to order.
+            assignments.append(
+                (suffix, "database_name" if suffix else "unresolved")
+            )
+            continue
         if suffix is not None:
             assignments.append((suffix, "suffix"))
             continue
@@ -7001,6 +7015,24 @@ def _ensure_source_shader_materials(
         )
 
 
+def _names_surfaces_in_database(repository) -> bool:
+    """Whether meshes without surfaces may take them from the database.
+
+    Only BF1943 data has shown that the names agree.
+    """
+    return repository.kind == "XBOX360_STFS"
+
+
+def _archive_shader_keys(repository, archive_path: str) -> tuple[str, ...]:
+    """The material keys of the shader databases in one archive."""
+    keys = []
+    for asset in repository.catalog.shader_database_assets(include_dx9=True):
+        if str(asset["archive_path"]).casefold() == archive_path.casefold():
+            _, database = repository.read_shader_database(int(asset["id"]))
+            keys.extend(database.material_keys)
+    return tuple(dict.fromkeys(keys))
+
+
 def _resolve_mesh_subset_materials(
     repository,
     mesh_set_asset,
@@ -7083,6 +7115,18 @@ def _resolve_mesh_subset_materials(
         mesh_reference,
         shader_set_override,
     )
+    if (
+        not definition.surfaces
+        and material_context.import_textures
+        and _names_surfaces_in_database(repository)
+    ):
+        definition = with_database_surfaces(
+            definition,
+            _archive_shader_keys(
+                repository,
+                str(mesh_set_asset["archive_path"]),
+            ),
+        )
     _ensure_source_shader_materials(
         repository,
         material_context,
@@ -8385,8 +8429,14 @@ def _create_level_scene(
     geometry_cache = {}
     mesh_by_key = {}
     mesh_by_variant = {}
+    definitions = level_scene.meshes
+    if shader_database is not None and _names_surfaces_in_database(repository):
+        definitions = tuple(
+            with_database_surfaces(definition, shader_database.material_keys)
+            for definition in definitions
+        )
     shader_uv_offsets = _shader_uv_offsets_by_mesh(
-        level_scene.meshes,
+        definitions,
         shader_database,
     )
     mesh_count = max(1, len(level_scene.meshes))
@@ -8551,7 +8601,7 @@ def _create_level_scene(
         return mesh
 
     missing_meshes = set()
-    for index, definition in enumerate(level_scene.meshes):
+    for index, definition in enumerate(definitions):
         if progress:
             progress(
                 0.05 + 0.35 * (index / mesh_count),

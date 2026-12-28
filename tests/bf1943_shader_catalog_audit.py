@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from bc2_frostbite_importer.core.level import (
     LevelResolver,
     index_level_archives,
+    with_database_surfaces,
 )
 from bc2_frostbite_importer.core.repository import AssetRepository
 
@@ -34,18 +35,21 @@ EXPECTED_MAPS = {
         "placements": 2889,
         "meshes": 29,
         "surfaces": 79,
+        "database_surfaces": 0,
         "matches": {"exact": 78, "missing": 1},
     },
     "GUADAL_CANAL": {
         "placements": 5265,
         "meshes": 103,
         "surfaces": 257,
+        "database_surfaces": 0,
         "matches": {"exact": 253, "missing": 4},
     },
     "IWO_JIMA_S": {
         "placements": 3672,
         "meshes": 111,
         "surfaces": 288,
+        "database_surfaces": 2,
         "matches": {
             "exact": 277,
             "shader_reference_suffix": 2,
@@ -55,9 +59,10 @@ EXPECTED_MAPS = {
     "WAKE_ISLAND_S": {
         "placements": 4328,
         "meshes": 98,
-        "surfaces": 237,
+        "surfaces": 245,
+        "database_surfaces": 4,
         "matches": {
-            "exact": 228,
+            "exact": 236,
             "shader_reference_suffix": 1,
             "missing": 8,
         },
@@ -65,9 +70,10 @@ EXPECTED_MAPS = {
     "WAKE_ISLAND_TUTORIAL": {
         "placements": 4419,
         "meshes": 101,
-        "surfaces": 241,
+        "surfaces": 249,
+        "database_surfaces": 4,
         "matches": {
-            "exact": 232,
+            "exact": 240,
             "shader_reference_suffix": 1,
             "missing": 8,
         },
@@ -214,6 +220,17 @@ def main():
                 "placements": len(scene.placements),
                 "meshes": len(scene.meshes),
                 "surfaces": len(surfaces),
+                # Of meshes whose descriptor names no surface.
+                "database_surfaces": sum(
+                    len(
+                        with_database_surfaces(
+                            definition,
+                            database.material_keys,
+                        ).surfaces
+                    )
+                    for definition in scene.meshes
+                    if not definition.surfaces
+                ),
                 "matches": dict(matches),
             }
             if actual != expected:

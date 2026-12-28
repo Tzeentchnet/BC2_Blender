@@ -47,6 +47,9 @@ What changed for users in each version. Downloads and checksums are on the
 - PC terrain had gaps between its outer tiles.
 - Many weapon animations failed to import.
 - A clip imported onto an existing armature ignored its scale and axes.
+- Boulders and gas cylinders on Battlefield 1943's Wake Island maps, and gas
+  cylinders on Iwo Jima, were magenta. The cylinders are gray, because their color is
+  not decoded.
 - Battlefield 1943 terrain had spikes, and 160 textures were decoded in the wrong
   format.
 - Patched and original versions of a file could replace each other in the cache.

@@ -76,14 +76,14 @@ Two Blender 5.2.2 factory-startup runs used 128-edge terrain previews and
 | BF1943 validation scene | Placements | Linked mesh variants | Terrain tiles | Water | Source materials | Source images |
 |---|---:|---:|---:|---:|---:|---:|
 | `CORAL_SEA` | 2,889 | 29 | 1 | 1 | 71 | 90 |
-| `IWO_JIMA_S` | 3,672 | 111 | 13 | 1 | 263 | 206 |
+| `IWO_JIMA_S` | 3,672 | 111 | 13 | 1 | 263 | 210 |
 
 The Coral Sea result used 28 unique MeshData paths; Iwo Jima used 109.
 Collection membership, linked mesh reuse, nonempty terrain/water geometry,
 material binding metadata, file-backed source images, diagnostics, and
 persistence after reopen were checked. Iwo Jima retains one
-`missing_surface_shaders` source limitation and two corresponding unresolved
-subset assignments. Both scenes retain the explicit
+`missing_surface_shaders` source limitation; its two subsets are
+[matched by name](#direct-placement-chain). Both scenes retain the explicit
 `unsupported_xbox_shader_bytecode` diagnostic and two texture failures, one
 with format code `5` and one with code `13`. The reduced terrain setting validates scene construction and tile
 placement, not full-resolution terrain fidelity. See
@@ -442,6 +442,30 @@ Glass, Template, Wall, Metal Light, grate, Wood, Metal Diamond, Concrete,
 Ground, Corrugated Metal, and their LOD variants. Replacing the default set
 left eight of eleven visible LOD0 subsets magenta. Merging the sparse override
 resolves all eleven while retaining the intended metal substitutions.
+
+**Verified and implemented:** the default set, which is the first `ShaderSets[]`
+entry of the mesh, can be in another DBX partition. A reference with a path is
+read from that partition, and a bare GUID from the mesh's own document.
+`Boulder_10` to `Boulder_17` in BF1943 name `Boulder_10/Boulder_Ryss` as their
+default, which maps `BoulderBeachHead` to `Boulder_wake`. The two Wake Island maps
+place these meshes without an override, 139 times each, and their shader databases
+hold the exact key of each mesh. `CORAL_SEA`, `GUADAL_CANAL`, and `IWO_JIMA_S`
+override the set. No placed mesh changed its surfaces on those three maps or on
+the 74 maps of an installed PC game. A default set that cannot be read is reported
+as `shader_set_unresolved`; the mesh and any override are kept.
+
+**Heuristic, BF1943 only:** `Gascylinder_large` and `Gascylinder_small` on the Wake
+Island maps, and `Gascylinder_small` on `IWO_JIMA_S`, have empty `ShaderSets[]` and
+`SurfaceShaders[]` arrays. The shader database of each map has two keys that start
+with the exact mesh name, and their last names, such as `Gascylinder_large_metal`,
+end the names of the two subsets. For a mesh without any surface, the importer
+takes the keys with its exact mesh name and assigns a subset only when its name
+ends with the last name of one key; the longest name wins, and a tie or no match
+leaves the subset magenta. The match is recorded as `database_name`, and
+`missing_surface_shaders` is still reported, because nothing in the descriptor
+confirms the link. These keys bind normal, mask, occlusion, and decal textures but
+no color texture, so the cylinders are neutral gray. An exporter must not treat
+the assignment as source data.
 
 ## Compact model groups
 

@@ -338,6 +338,8 @@ These codes describe colors, terrain, and light:
 | `visual_terrain_unsupported` | The layer file could not be read; terrain uses one texture for each ground type and has no decals |
 | `terrain_shader_unsupported` | One terrain shader could not be rebuilt |
 | `missing_shader_key` | The level's shader database lacks the shader |
+| `missing_surface_shaders` | The game data names no shaders for the mesh. Its parts are matched by name where possible, otherwise magenta |
+| `shader_set_unresolved` | The default shaders of a mesh could not be read; its parts can be magenta |
 | `terrain_texture_unbound` | A shader reads a texture the game never assigns; 50% gray is used |
 | `missing_terrain_texture`, `terrain_texture_import_failed` | A texture is missing or could not be loaded |
 | `weather_state_ambiguous` | The map starts several weather states at once |

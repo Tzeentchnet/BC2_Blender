@@ -145,13 +145,15 @@ The production all-map audit resolves the source DBX key
 | `CORAL_SEA` | 79 | 78 | 0 | 1 | 352 |
 | `GUADAL_CANAL` | 257 | 253 | 0 | 4 | 1,307 |
 | `IWO_JIMA_S` | 288 | 277 | 2 | 9 | 1,407 |
-| `WAKE_ISLAND_S` | 237 | 228 | 1 | 8 | 1,176 |
-| `WAKE_ISLAND_TUTORIAL` | 241 | 232 | 1 | 8 | 1,196 |
+| `WAKE_ISLAND_S` | 245 | 236 | 1 | 8 | 1,192 |
+| `WAKE_ISLAND_TUTORIAL` | 249 | 240 | 1 | 8 | 1,212 |
 
 Every binding on every resolved surface points to an indexed `XenonTexture`
 resource in the selected level/common archive family. Missing or ambiguous
 material keys remain explicit magenta diagnostics; the importer does not use
-last-name fuzzy matching. Texture roles, Blender node arithmetic, UV channel,
+last-name fuzzy matching across meshes. Two gas cylinder meshes name no surface at
+all and are [matched by name](formats/levels-and-maps.md#direct-placement-chain)
+within the keys of their exact mesh. Texture roles, Blender node arithmetic, UV channel,
 and repeat scale remain clearly labeled preview heuristics when Xbox bytecode
 does not supply verified semantics. Each BF1943 map records one
 `unsupported_xbox_shader_bytecode` diagnostic for that narrower limitation;
@@ -162,7 +164,7 @@ Blender 5.2.2 full-material save/reopen validation produced:
 | Scene | Source materials | Source images | Explicit texture failures |
 |---|---:|---:|---:|
 | Coral Sea | 71 | 90 | 2 |
-| Iwo Jima | 263 | 206 | 2 |
+| Iwo Jima | 263 | 210 | 2 |
 
 The two failures in each scene are a format-code-5 texture, whose 16-bit
 channel layout remains unknown, and the RGBA16F sky cube map (code `13`), which

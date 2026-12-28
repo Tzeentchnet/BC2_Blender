@@ -64,6 +64,8 @@ from bc2_frostbite_importer.core.installed import (
 from bc2_frostbite_importer.core.level import (
     FrostbiteTransform,
     LevelResolver,
+    MeshDefinition,
+    SurfaceShader,
     _unique_virtual_paths,
     discover_levels,
     discover_pc_levels,
@@ -72,6 +74,7 @@ from bc2_frostbite_importer.core.level import (
     pc_level_archive_paths,
     repository_level_archive_paths,
     select_destruction_parts,
+    with_database_surfaces,
     xbox360_level_archive_paths,
 )
 from bc2_frostbite_importer.core.mesh import (
@@ -4331,6 +4334,131 @@ class LevelTests(unittest.TestCase):
             definition.surfaces[1].reference.endswith(
                 "/Cheap_Metal/GUID"
             )
+        )
+
+    def _mesh_with_external_default(self, documents, override=None):
+        """Resolve a mesh whose first shader set is in another document."""
+
+        def surface(name: str, reference: str) -> DbxElement:
+            return element(
+                "complex",
+                element("field", value=name, name="Name"),
+                element("field", name="Shader", ref=reference),
+            )
+
+        def shader_set(guid: str, reference: str) -> DbxElement:
+            return element(
+                "instance",
+                element(
+                    "array", surface("Rock", reference), name="SurfaceShaders"
+                ),
+                guid=guid,
+            )
+
+        available = {
+            "objects/test/mesh.dbx": DbxDocument(
+                element(
+                    "partition",
+                    element(
+                        "instance",
+                        element(
+                            "field", value="Objects/Test/Mesh", name="Name"
+                        ),
+                        element(
+                            "array",
+                            element("item", ref="objects/test/shared/SHARED"),
+                            element("item", ref="LOCAL"),
+                            name="ShaderSets",
+                        ),
+                        guid="MESH",
+                    ),
+                    shader_set("LOCAL", "objects/test/shaders/other/GUID"),
+                )
+            ),
+            "objects/test/shared.dbx": DbxDocument(
+                element(
+                    "partition",
+                    shader_set("SHARED", "objects/test/shaders/rock/GUID"),
+                )
+            ),
+        }
+
+        def read(path):
+            if path not in documents:
+                raise ExtractionError(f"{path} is not indexed")
+            return available[path]
+
+        repository = SimpleNamespace(
+            catalog=SimpleNamespace(
+                find_mesh_data=lambda *_: {
+                    "path": "Objects/Test/Mesh_lod0_data.res"
+                }
+            )
+        )
+        resolver = LevelResolver(repository, "TEST")
+        with mock.patch.object(resolver, "_document", side_effect=read):
+            definition = resolver.resolve_mesh(
+                "objects/test/mesh/MESH", override
+            )
+        return definition, [issue.code for issue in resolver.issues]
+
+    def test_default_shader_set_in_another_document_is_followed(self):
+        definition, issues = self._mesh_with_external_default(
+            {"objects/test/mesh.dbx", "objects/test/shared.dbx"}
+        )
+        self.assertEqual(
+            [surface.database_key for surface in definition.surfaces],
+            ["Objects/Test/Mesh/objects/test/shaders/rock"],
+        )
+        self.assertEqual(
+            definition.shader_set_reference, "objects/test/shared/SHARED"
+        )
+        self.assertEqual(issues, [])
+
+    def test_unreadable_default_shader_set_keeps_mesh_and_override(self):
+        documents = {"objects/test/mesh.dbx"}
+        definition, issues = self._mesh_with_external_default(documents)
+        self.assertEqual(definition.surfaces, ())
+        self.assertEqual(
+            issues, ["shader_set_unresolved", "missing_surface_shaders"]
+        )
+
+        definition, issues = self._mesh_with_external_default(
+            documents, "LOCAL"
+        )
+        self.assertEqual(
+            [surface.shader_partition for surface in definition.surfaces],
+            ["objects/test/shaders/other"],
+        )
+        self.assertEqual(issues, ["shader_set_unresolved"])
+
+    def test_only_a_mesh_without_surfaces_takes_them_from_the_database(self):
+        definition = MeshDefinition(
+            key="mesh",
+            reference="objects/test/tank_mesh/GUID",
+            name="Objects/Test/Tank_Mesh",
+            mesh_data_path="Objects/Test/Tank_Mesh_lod0_data.res",
+            shader_set_reference=None,
+            surfaces=(),
+        )
+        keys = (
+            "objects/test/tank_mesh/Objects/Shaders/Tank_metal",
+            "Objects/Test/Tank_Mesh_02/Objects/Shaders/Tank_copper",
+            "Objects/Other/Tank_Mesh/Objects/Shaders/Tank_copper",
+        )
+        named = with_database_surfaces(definition, keys)
+        self.assertTrue(named.surfaces_from_database)
+        self.assertEqual(
+            named.surfaces,
+            (
+                SurfaceShader(
+                    "Tank_metal", "", keys[0], "Objects/Shaders/Tank_metal"
+                ),
+            ),
+        )
+        self.assertIs(with_database_surfaces(named, keys[1:]), named)
+        self.assertIs(
+            with_database_surfaces(definition, keys[1:]), definition
         )
 
     def test_blueprint_reports_only_lower_health_parts(self):
